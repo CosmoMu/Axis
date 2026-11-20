@@ -57,9 +57,9 @@ class MoomooActivityCog(commands.Cog):
                     await asyncio.wait_for(
                         report_system_recovery(
                             self.bot,
-                            service="Moomoo 1K Challenge Mirror",
+                            service="Moomoo Real Account Mirror",
                             error_type="MOOMOO_ACTIVITY_MIRROR_FAILED",
-                            affected="1K challenge read-only synchronization",
+                            affected="Real account read-only synchronization",
                         ),
                         timeout=15,
                     )
@@ -73,9 +73,9 @@ class MoomooActivityCog(commands.Cog):
                         report_system_failure(
                             self.bot,
                             severity="ERROR",
-                            service="Moomoo 1K Challenge Mirror",
+                            service="Moomoo Real Account Mirror",
                             error_type="MOOMOO_ACTIVITY_MIRROR_FAILED",
-                            affected="1K challenge read-only synchronization",
+                            affected="Real account read-only synchronization",
                             detail=code,
                         ),
                         timeout=15,
@@ -111,9 +111,9 @@ class MoomooActivityCog(commands.Cog):
             await report_system_failure(
                 self.bot,
                 severity="ERROR",
-                service="Moomoo 1K Challenge Mirror",
+                service="Moomoo Real Account Mirror",
                 error_type="MOOMOO_ACTIVITY_SUMMARY_FAILED",
-                affected="1K challenge close summary",
+                affected="Real account close summary",
                 detail=str(getattr(exc, "code", type(exc).__name__))[:200],
             )
 

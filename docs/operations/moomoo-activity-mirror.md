@@ -1,4 +1,8 @@
-# Moomoo 1K Challenge Activity Mirror
+# Moomoo Real Account Activity Mirror
+
+After an operator reset, the first broker snapshot establishes a silent ID baseline. Existing
+broker orders and fills are not recreated in AXIS activity tables or replayed to Discord; only
+orders and fills first observed after that baseline become new AXIS records.
 
 ## Runtime
 

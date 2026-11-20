@@ -198,7 +198,7 @@ def _strategy_event_embed(event: MoomooActivityEvent) -> discord.Embed:
         embed.add_field(name="组合结构", value=structure, inline=False)
     if event.occurred_at is not None:
         embed.timestamp = event.occurred_at
-    embed.set_author(name="AXIS · 1K 账户挑战")
+    embed.set_author(name="AXIS · 真实账户记录")
     embed.set_footer(text="Moomoo 只读同步 · 多腿组合已合并")
     return embed
 
@@ -256,7 +256,7 @@ def activity_event_embed(event: MoomooActivityEvent) -> discord.Embed:
             embed.add_field(name="仓位", value=f"**{fraction}**")
     if event.occurred_at is not None:
         embed.timestamp = event.occurred_at
-    embed.set_author(name="AXIS · 1K 账户挑战")
+    embed.set_author(name="AXIS · 真实账户记录")
     embed.set_footer(text="Moomoo 只读同步")
     return embed
 
@@ -346,11 +346,11 @@ def daily_summary_embeds(snapshot: dict[str, Any]) -> list[discord.Embed]:
     loss_count = max(0, closed_count - win_count)
     color = GREEN if change is None or change >= 0 else RED
     first = discord.Embed(
-        title=f"1K 挑战 · 收盘总结 · {session_date}",
+        title=f"真实账户记录 · 收盘总结 · {session_date}",
         color=color,
         description=(f"今日完整交易 **{closed_count}** 笔　·　**{win_count} 胜 {loss_count} 负**"),
     )
-    first.set_author(name="AXIS · 1K 账户挑战")
+    first.set_author(name="AXIS · 真实账户记录")
     if accounts:
         lines = []
         for item in accounts:
@@ -406,7 +406,7 @@ def daily_summary_embeds(snapshot: dict[str, Any]) -> list[discord.Embed]:
             color=NEUTRAL,
         )
         embed.description = "\n\n".join(position_lines[offset : offset + 5])
-        embed.set_author(name="AXIS · 1K 账户挑战")
+        embed.set_author(name="AXIS · 真实账户记录")
         embed.set_footer(text="Moomoo 只读同步")
         embeds.append(embed)
     return embeds
@@ -432,7 +432,7 @@ def daily_summary_messages(snapshot: dict[str, Any]) -> list[str]:
         if performance.get("average_loss") is not None
         else "—"
     )
-    sections = [f"**1K 挑战 · 收盘汇总 · {session_date}**\n当前持仓 {len(positions)} 项"]
+    sections = [f"**真实账户记录 · 收盘汇总 · {session_date}**\n当前持仓 {len(positions)} 项"]
     if accounts:
         sections.append(
             "**账户状态**\n"

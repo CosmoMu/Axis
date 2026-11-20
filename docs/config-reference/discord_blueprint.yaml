@@ -157,7 +157,7 @@ categories:
         manager_manage_messages: true
         bot_send: true
       - key: one_k_challenge
-        name: "💰・1k账户挑战"
+        name: "💰・真实账户记录"
         type: text
         topic: "AXIS 只读同步 Moomoo 真实账户委托、成交、持仓与每日收盘汇总。"
         everyone_view: false

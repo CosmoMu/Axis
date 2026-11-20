@@ -444,8 +444,20 @@ class MoomooActivityService:
                 session.add(state)
                 await session.flush()
             initialized = state.initialized_at is not None
+            previous_snapshot = dict(state.latest_snapshot or {})
+            baseline_order_ids = {
+                str(value) for value in previous_snapshot.get("baseline_order_ids", [])
+            }
+            baseline_fill_ids = {
+                str(value) for value in previous_snapshot.get("baseline_fill_ids", [])
+            }
+            if not initialized:
+                baseline_order_ids.update(order.broker_order_id for order in snapshot.orders)
+                baseline_fill_ids.update(fill.broker_fill_id for fill in snapshot.fills)
 
             for order in snapshot.orders:
+                if order.broker_order_id in baseline_order_ids:
+                    continue
                 current = await session.scalar(
                     select(MoomooActivityOrder).where(
                         MoomooActivityOrder.guild_id == self.guild_id,
@@ -487,6 +499,8 @@ class MoomooActivityService:
                 current.notified_at = current.notified_at or now
 
             for fill in snapshot.fills:
+                if fill.broker_fill_id in baseline_fill_ids:
+                    continue
                 current = await session.scalar(
                     select(MoomooActivityFill).where(
                         MoomooActivityFill.guild_id == self.guild_id,
@@ -512,6 +526,11 @@ class MoomooActivityService:
                 )
 
             serialized = self._serialize_snapshot(snapshot)
+            serialized["baseline_order_ids"] = sorted(baseline_order_ids)
+            serialized["baseline_fill_ids"] = sorted(baseline_fill_ids)
+            serialized["baseline_started_at"] = previous_snapshot.get(
+                "baseline_started_at"
+            ) or now.isoformat()
             state.initialized_at = state.initialized_at or now
             state.last_reconciled_at = now
             state.latest_snapshot = serialized
@@ -707,6 +726,18 @@ class MoomooActivityService:
             )
             state = await session.get(MoomooActivityState, self.guild_id)
             latest = dict(state.latest_snapshot if state is not None else {})
+            baseline_started_raw = latest.get("baseline_started_at")
+            baseline_started = (
+                datetime.fromisoformat(str(baseline_started_raw))
+                if baseline_started_raw
+                else None
+            )
+            if (
+                baseline_started is not None
+                and baseline_started.astimezone(ET).date() == session_date
+                and not fills
+            ):
+                return None
             previous = await session.scalar(
                 select(MoomooActivityDailySummary)
                 .where(

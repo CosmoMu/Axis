@@ -6,8 +6,10 @@ import uuid
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import pytest
+from sqlalchemy import select
 
 from app.bot.cogs.moomoo_activity import MoomooActivityCog
 from app.bot.moomoo_activity_cards import (
@@ -17,7 +19,13 @@ from app.bot.moomoo_activity_cards import (
     daily_summary_messages,
 )
 from app.db.base import Base
-from app.db.models import GuildConfig, MoomooActivityDailySummary, MoomooActivityState
+from app.db.models import (
+    GuildConfig,
+    MoomooActivityDailySummary,
+    MoomooActivityFill,
+    MoomooActivityOrder,
+    MoomooActivityState,
+)
 from app.db.session import Database
 from app.domain.personal_execution import PersonalBrokerEnvironment
 from app.integrations.moomoo_activity import (
@@ -136,6 +144,11 @@ async def test_first_reconcile_is_quiet_then_new_fill_is_notified_once() -> None
     service = MoomooActivityService(database, reader, guild_id=GUILD_ID)  # type: ignore[arg-type]
     await service.reconcile()
     assert await service.pending_events() == ()
+    async with database.session() as session:
+        assert tuple(await session.scalars(select(MoomooActivityFill))) == ()
+        state = await session.get(MoomooActivityState, GUILD_ID)
+        assert state is not None
+        assert state.latest_snapshot["baseline_fill_ids"] == ["old"]
 
     new_fill = ActivityFill(
         account_ref=ACCOUNT_REF,
@@ -155,6 +168,52 @@ async def test_first_reconcile_is_quiet_then_new_fill_is_notified_once() -> None
     assert events[0].instrument_code == "US.AAPL"
     await service.mark_notified(events[0])
     assert await service.pending_events() == ()
+    await database.dispose()
+
+
+@pytest.mark.asyncio
+async def test_first_reconcile_keeps_existing_orders_out_of_reset_tables() -> None:
+    database = await make_database()
+    old_order = ActivityOrder(
+        account_ref=ACCOUNT_REF,
+        broker_order_id="old-order",
+        instrument_code="US.SPY",
+        side="BUY",
+        quantity=Decimal("1"),
+        filled_quantity=Decimal("1"),
+        limit_price=Decimal("700"),
+        average_fill_price=Decimal("700"),
+        status="FILLED_ALL",
+        updated_at=datetime(2026, 10, 7, 14, 0, tzinfo=UTC),
+    )
+    reader = FakeActivityReader(make_snapshot(orders=(old_order,)))
+    service = MoomooActivityService(database, reader, guild_id=GUILD_ID)  # type: ignore[arg-type]
+    await service.reconcile()
+
+    async with database.session() as session:
+        assert tuple(await session.scalars(select(MoomooActivityOrder))) == ()
+        state = await session.get(MoomooActivityState, GUILD_ID)
+        assert state is not None
+        assert state.latest_snapshot["baseline_order_ids"] == ["old-order"]
+    await service.reconcile()
+    async with database.session() as session:
+        assert tuple(await session.scalars(select(MoomooActivityOrder))) == ()
+    await database.dispose()
+
+
+@pytest.mark.asyncio
+async def test_reset_day_does_not_publish_summary_without_new_fills() -> None:
+    database = await make_database()
+    reader = FakeActivityReader(
+        make_snapshot(observed_at=datetime(2026, 10, 7, 20, 15, tzinfo=UTC))
+    )
+    service = MoomooActivityService(database, reader, guild_id=GUILD_ID)  # type: ignore[arg-type]
+    await service.reconcile()
+
+    reset_date = datetime.now(UTC).astimezone(ZoneInfo("America/New_York")).date()
+    assert await service.prepare_daily_summary(reset_date) is None
+    async with database.session() as session:
+        assert tuple(await session.scalars(select(MoomooActivityDailySummary))) == ()
     await database.dispose()
 
 
@@ -483,13 +542,13 @@ async def test_daily_summary_deducts_public_fees_and_rolls_net_equity_forward() 
         fill_price=Decimal("3.00"),
         executed_at=datetime(2026, 10, 7, 15, 2, tzinfo=UTC),
     )
-    reader = FakeActivityReader(
-        make_snapshot(
-            fills=(previous_fill, fill, sell),
-            observed_at=datetime(2026, 10, 7, 13, 0, tzinfo=UTC),
-        )
-    )
+    reader = FakeActivityReader(make_snapshot())
     service = MoomooActivityService(database, reader, guild_id=GUILD_ID)  # type: ignore[arg-type]
+    await service.reconcile()
+    reader.snapshot = make_snapshot(
+        fills=(previous_fill, fill, sell),
+        observed_at=datetime(2026, 10, 7, 13, 0, tzinfo=UTC),
+    )
     await service.reconcile()
     async with database.session() as session:
         state = await session.get(MoomooActivityState, GUILD_ID)
@@ -700,7 +759,7 @@ def test_activity_embeds_use_axis_visual_hierarchy() -> None:
     embed = activity_event_embed(sell)
     assert embed.title == "卖出 · MSTR 10/09 155P"
     assert "+39.34%" in (embed.description or "")
-    assert embed.author.name == "AXIS · 1K 账户挑战"
+    assert embed.author.name == "AXIS · 真实账户记录"
     assert [field.name for field in embed.fields] == ["本次卖出", "仓位"]
 
 
@@ -752,7 +811,7 @@ def test_daily_summary_embeds_are_paginated_and_readable() -> None:
     }
     embeds = daily_summary_embeds(snapshot)
     assert len(embeds) == 2
-    assert embeds[0].title == "1K 挑战 · 收盘总结 · 2026-10-07"
+    assert embeds[0].title == "真实账户记录 · 收盘总结 · 2026-10-07"
     assert "日初净值**　$1,000" in embeds[0].fields[0].value
     assert "收盘净值 · 扣费前**　$1,250.8" in embeds[0].fields[0].value
     assert "佣金及交易费**　-$6.51" in embeds[0].fields[0].value

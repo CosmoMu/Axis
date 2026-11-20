@@ -92,7 +92,7 @@ Review 只影响当天 Public Results display；Exclude 不删除真实历史。
 - `FEATURE_MODEL_AB_ENABLED=false`
 - `FEATURE_MOOMOO_ENABLED=false`：旧 Moomoo 行情健康开关；不启动 Model Scanning。
 - `FEATURE_PERSONAL_EXECUTION_ENABLED=false`：Owner-only Personal Execution 总开关，模板默认关。
-- `FEATURE_MOOMOO_ACTIVITY_MIRROR_ENABLED=false`：`1k挑战` 只读同步总开关；不授权 broker write。
+- `FEATURE_MOOMOO_ACTIVITY_MIRROR_ENABLED=false`：`真实账户记录` 只读同步总开关；不授权 broker write。
 - `MOOMOO_ACTIVITY_ENV=REAL` / `MOOMOO_ACTIVITY_SECURITY_FIRM=FUTUCA` /
   `MOOMOO_ACTIVITY_ACCOUNT_TYPE=MARGIN`：锁定 Owner 指定的唯一 8070 保证金账户；排除 CASH、
   TFSA 与 SIMULATE。
