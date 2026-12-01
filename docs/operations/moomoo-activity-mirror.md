@@ -4,6 +4,10 @@ After an operator reset, the first broker snapshot establishes a silent ID basel
 broker orders and fills are not recreated in AXIS activity tables or replayed to Discord; only
 orders and fills first observed after that baseline become new AXIS records.
 
+The background loops use wall-clock throttles after macOS sleep/wake so missed polling intervals
+cannot replay in a burst. Once a session summary is published, later summary checks return from
+the database without refreshing OpenD.
+
 ## Runtime
 
 The mirror is strictly read-only and uses the existing local OpenD endpoint.

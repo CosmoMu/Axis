@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from contextlib import suppress
 from datetime import UTC, datetime
 
@@ -36,6 +37,8 @@ class MoomooActivityCog(commands.Cog):
         self.reconcile_seconds = reconcile_seconds
         self.calendar = TradingCalendarService()
         self._failure_active = False
+        self._last_reconcile_attempt = 0.0
+        self._last_summary_attempt = 0.0
         self.reconcile_loop.change_interval(seconds=reconcile_seconds)
         self.reconcile_loop.start()
         self.summary_loop.start()
@@ -46,6 +49,10 @@ class MoomooActivityCog(commands.Cog):
 
     @tasks.loop(seconds=15)
     async def reconcile_loop(self) -> None:
+        now = time.monotonic()
+        if now - self._last_reconcile_attempt < max(1.0, self.reconcile_seconds * 0.8):
+            return
+        self._last_reconcile_attempt = now
         try:
             await asyncio.wait_for(
                 self.service.reconcile(),
@@ -88,6 +95,10 @@ class MoomooActivityCog(commands.Cog):
 
     @tasks.loop(seconds=60)
     async def summary_loop(self) -> None:
+        now = time.monotonic()
+        if now - self._last_summary_attempt < 55:
+            return
+        self._last_summary_attempt = now
         session_date = scheduled_session_date(datetime.now(UTC), self.summary_hhmm)
         if session_date is None or not self.calendar.is_trading_day(session_date):
             return

@@ -687,6 +687,17 @@ class MoomooActivityService:
     async def prepare_daily_summary(
         self, session_date: date, *, force: bool = False
     ) -> MoomooDailySummaryClaim | None:
+        if not force:
+            async with self.database.session() as session:
+                published = await session.scalar(
+                    select(MoomooActivityDailySummary.id).where(
+                        MoomooActivityDailySummary.guild_id == self.guild_id,
+                        MoomooActivityDailySummary.session_date == session_date,
+                        MoomooActivityDailySummary.published_at.is_not(None),
+                    )
+                )
+                if published is not None:
+                    return None
         await self.reconcile()
         start_et = datetime.combine(session_date, time.min, tzinfo=ET)
         end_et = start_et + timedelta(days=1)

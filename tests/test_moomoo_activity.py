@@ -505,6 +505,11 @@ async def test_orders_are_not_notified_and_daily_summary_is_idempotent() -> None
     assert first is not None
     assert first.snapshot["positions"][0]["code"] == "US.SPY"
     await service.mark_summary_published(first.id, [123])
+
+    async def fail_if_called() -> ActivitySnapshot:
+        raise AssertionError("published summary must not refresh OpenD")
+
+    reader.read_snapshot = fail_if_called  # type: ignore[method-assign]
     assert await service.prepare_daily_summary(date(2026, 10, 7)) is None
     await database.dispose()
 
