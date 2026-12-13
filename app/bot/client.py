@@ -12,6 +12,7 @@ from app.bot.cogs.card_testing import CardTestingCog
 from app.bot.cogs.daily_results_review import DailyResultsReviewCog
 from app.bot.cogs.daily_summary import DailySummaryCog
 from app.bot.cogs.draft_worker import DraftWorkerCog
+from app.bot.cogs.flow import FlowCog
 from app.bot.cogs.general_control import GeneralControlCog
 from app.bot.cogs.gex_explorer import GexExplorerCog
 from app.bot.cogs.manager_control import ManagerControlCog
@@ -28,6 +29,7 @@ from app.bot.cogs.system_alerts import SystemAlertsCog
 from app.bot.intents import axis_intents
 from app.config import ConfigurationError, Settings
 from app.domain.public_identity import PublicIdentityPolicy
+from app.integrations.flow_quotes import FlowQuotes
 from app.integrations.stripe_gateway import StripeGateway
 from app.market_intelligence.research_engine.service import ResearchService
 from app.market_intelligence.trade_plan import SwingLeapsTradePlanService
@@ -109,6 +111,17 @@ class AxisBot(commands.Bot):
         channels = discord_ids.get("channels")
         if not isinstance(roles, dict) or not isinstance(channels, dict):
             raise ConfigurationError("Discord ID 文件缺少 roles 或 channels。")
+        self._flow_cog = None
+        if settings.flow_simulation_enabled:
+            if discord_ids.get("guild_id") != settings.discord_guild_id:
+                raise ConfigurationError("FLOW 服务器 ID 不匹配。")
+            self._flow_cog = FlowCog(
+                self, signal_input_service.database, discord_ids,
+                FlowQuotes(settings.moomoo_host, settings.moomoo_port),
+            )
+        self._legacy_alerts = all(
+            channels.get(k) for k in ("short_term_alerts", "swing_alerts", "leaps_alerts")
+        )
         self._signal_cog = SignalInputCog(
             self,
             service=signal_input_service,
@@ -146,9 +159,7 @@ class AxisBot(commands.Bot):
             mentor_channel_id=_required_snowflake(channels, "mentor_control"),
             member_channel_id=_required_snowflake(channels, "member_control"),
             member_lounge_channel_id=_required_snowflake(channels, "member_chat"),
-            short_term_channel_id=_required_snowflake(channels, "short_term_alerts"),
-            swing_channel_id=_required_snowflake(channels, "swing_alerts"),
-            leaps_channel_id=_required_snowflake(channels, "leaps_alerts"),
+            manual_alerts_channel_id=_required_snowflake(channels, "manual_alerts"),
             mentor_service=mentor_service,
             membership_service=membership_service,
             results_service=results_service,
@@ -164,9 +175,7 @@ class AxisBot(commands.Bot):
             join_review_channel_id=_required_snowflake(channels, "join_review"),
             lobby_channel_id=_required_snowflake(channels, "lobby"),
             member_lounge_channel_id=_required_snowflake(channels, "member_chat"),
-            short_term_channel_id=_required_snowflake(channels, "short_term_alerts"),
-            swing_channel_id=_required_snowflake(channels, "swing_alerts"),
-            leaps_channel_id=_required_snowflake(channels, "leaps_alerts"),
+            manual_alerts_channel_id=_required_snowflake(channels, "manual_alerts"),
             system_alerts_channel_id=_required_snowflake(channels, "system_alerts"),
             service=newcomer_access_service,
             access_service=membership_access_service,
@@ -183,9 +192,6 @@ class AxisBot(commands.Bot):
             results_channel_id=results_channel_id,
             lobby_channel_id=_required_snowflake(channels, "lobby"),
             member_wins_channel_id=_required_snowflake(channels, "member_wins"),
-            short_term_channel_id=_required_snowflake(channels, "short_term_alerts"),
-            swing_channel_id=_required_snowflake(channels, "swing_alerts"),
-            leaps_channel_id=_required_snowflake(channels, "leaps_alerts"),
             member_chat_channel_id=_required_snowflake(channels, "member_chat"),
             access_service=membership_access_service,
             acknowledgements=membership_acknowledgements,
@@ -286,6 +292,9 @@ class AxisBot(commands.Bot):
                 member_role_id=_required_snowflake(roles, "member"),
                 manager_role_id=_required_snowflake(roles, "manager"),
                 mode=settings.research_mode,
+                private_research_channel_id=(
+                    _required_snowflake(channels, "flow_research") if self._flow_cog else None
+                ),
             )
             if research_service is not None and settings.discord_owner_user_id is not None
             else None
@@ -368,12 +377,15 @@ class AxisBot(commands.Bot):
         self._guild_commands_synced = False
 
     async def setup_hook(self) -> None:
-        await self.add_cog(self._signal_cog)
-        if self._draft_worker_cog is not None:
-            await self.add_cog(self._draft_worker_cog)
-        await self.add_cog(self._card_review_cog)
-        await self.add_cog(self._short_term_tracking_cog)
-        await self.add_cog(self._swing_tracking_cog)
+        if self._flow_cog is not None:
+            await self.add_cog(self._flow_cog)
+        if self._legacy_alerts:
+            await self.add_cog(self._signal_cog)
+            if self._draft_worker_cog is not None:
+                await self.add_cog(self._draft_worker_cog)
+            await self.add_cog(self._card_review_cog)
+            await self.add_cog(self._short_term_tracking_cog)
+            await self.add_cog(self._swing_tracking_cog)
         if self._personal_execution_cog is not None:
             await self.add_cog(self._personal_execution_cog)
         if self._moomoo_activity_cog is not None:
@@ -392,9 +404,9 @@ class AxisBot(commands.Bot):
             await self.add_cog(self._research_cog)
         if self._analysis_cog is not None:
             await self.add_cog(self._analysis_cog)
-        if self._daily_summary_cog is not None:
+        if self._legacy_alerts and self._daily_summary_cog is not None:
             await self.add_cog(self._daily_summary_cog)
-        if self._daily_results_review_cog is not None:
+        if self._legacy_alerts and self._daily_results_review_cog is not None:
             await self.add_cog(self._daily_results_review_cog)
         self.tree.copy_global_to(guild=self._guild_command_target)
         await self._sync_guild_commands()

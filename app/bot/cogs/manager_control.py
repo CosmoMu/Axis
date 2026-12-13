@@ -37,9 +37,7 @@ class ManagerControlCog(commands.Cog):
         mentor_channel_id: int,
         member_channel_id: int,
         member_lounge_channel_id: int,
-        short_term_channel_id: int,
-        swing_channel_id: int,
-        leaps_channel_id: int,
+        manual_alerts_channel_id: int,
         mentor_service: MentorManagementService,
         membership_service: MembershipManagementService,
         results_service: OfficialResultsService,
@@ -53,9 +51,7 @@ class ManagerControlCog(commands.Cog):
         self.mentor_channel_id = mentor_channel_id
         self.member_channel_id = member_channel_id
         self.member_lounge_channel_id = member_lounge_channel_id
-        self.short_term_channel_id = short_term_channel_id
-        self.swing_channel_id = swing_channel_id
-        self.leaps_channel_id = leaps_channel_id
+        self.manual_alerts_channel_id = manual_alerts_channel_id
         self.mentor_service = mentor_service
         self.membership_service = membership_service
         self.results_service = results_service
@@ -299,9 +295,7 @@ class ManagerControlCog(commands.Cog):
                 message = await channel.send(
                     member_lounge_welcome_message(
                         user_id,
-                        short_term_channel_id=self.short_term_channel_id,
-                        swing_channel_id=self.swing_channel_id,
-                        leaps_channel_id=self.leaps_channel_id,
+                        manual_alerts_channel_id=self.manual_alerts_channel_id,
                     ),
                     allowed_mentions=discord.AllowedMentions(
                         everyone=False,

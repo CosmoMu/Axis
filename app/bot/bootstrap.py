@@ -390,8 +390,16 @@ async def _create_or_reuse_channels(
                 # inherits the fail-closed visibility boundary. Discord can reject a
                 # create request that includes the complete overwrite matrix even
                 # when the same overwrites are accepted individually afterwards.
+                options = {}
+                if spec.key.startswith("flow_"):
+                    # Members can see the category. Set private overrides atomically.
+                    options["overwrites"] = {
+                        subjects[key]: discord.PermissionOverwrite(**permissions)
+                        for key, permissions in desired_channel_permissions(spec).items()
+                    }
                 channel = await guild.create_text_channel(
                     spec.name,
+                    **options,
                     category=category,
                     topic=spec.topic,
                     reason="AXIS Bootstrap：创建缺失频道",

@@ -61,9 +61,7 @@ async def test_member_role_activation_sends_one_premium_lounge_welcome() -> None
     controller.owner_user_id = None
     controller.member_role_id = 55
     controller.member_lounge_channel_id = 77
-    controller.short_term_channel_id = 201
-    controller.swing_channel_id = 202
-    controller.leaps_channel_id = 203
+    controller.manual_alerts_channel_id = 201
     controller.membership_service = SimpleNamespace(database=database)
     controller._role_expectations = {}
     controller._welcome_locks = {}
@@ -80,8 +78,6 @@ async def test_member_role_activation_sends_one_premium_lounge_welcome() -> None
         assert "保持独立判断" in channel.messages[0][0]
         assert "尊重风险，尊重市场" in channel.messages[0][0]
         assert "<#201>" in channel.messages[0][0]
-        assert "<#202>" in channel.messages[0][0]
-        assert "<#203>" in channel.messages[0][0]
         async with database.session() as session:
             audits = list(await session.scalars(select(AuditLog)))
         assert [item.action_type for item in audits] == [

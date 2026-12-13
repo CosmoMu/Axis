@@ -1,0 +1,146 @@
+from datetime import date, datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import discord
+import pytest
+
+from app.bot.cogs import flow
+from app.bot.cogs.research import research_authorization_error
+from app.bot.flow_delivery import ROOMS, private_room
+from app.db.models import FlowSession, GuildConfig
+from app.db.session import Database
+from app.integrations.flow_quotes import SYMBOLS, OptionQuote
+from app.services.flow_strategy import Bar
+from app.services.trading_calendar import ET
+
+
+def test_research_room_is_private_and_existing_lounge_unchanged():
+    base = dict(
+        guild_id=1,
+        expected_guild_id=1,
+        user_id=10,
+        owner_user_id=11,
+        card_testing_channel_id=2,
+        member_lounge_channel_id=3,
+        private_research_channel_id=4,
+        mode="MEMBER_LOUNGE",
+        has_lounge_access=True,
+    )
+    assert research_authorization_error(channel_id=3, **base) is None
+    assert research_authorization_error(channel_id=4, **base) == "PERMISSION_DENIED"
+    assert research_authorization_error(channel_id=4, is_manager=True, **base) is None
+    assert research_authorization_error(channel_id=4, **{**base, "user_id": 11}) is None
+    assert research_authorization_error(channel_id=4, is_manager=True, **{**base, "guild_id": 2})
+
+
+def test_no_delivery_when_role_or_member_gains_visibility():
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.name = ROOMS["flow_results"]
+    channel.category_id = 55
+    channel.overwrites = {}
+    guild = MagicMock(id=1)
+    roles = {k: MagicMock(id=k) for k in [1, 2, 3, 4]}
+    guild.roles = list(roles.values())
+    guild.get_role.side_effect = roles.get
+    guild.get_channel.return_value = channel
+    guild.me.roles = [roles[3]]
+    flags = {
+        role: discord.Permissions.all() if k in (2, 3) else discord.Permissions.none()
+        for k, role in roles.items()
+    }
+    flags[guild.me] = discord.Permissions.all()
+    channel.permissions_for.side_effect = flags.get
+    ids = dict(
+        guild_id=1,
+        roles=dict(manager=2, bot=3),
+        categories=dict(members=55),
+        channels=dict(flow_results=8),
+    )
+    assert private_room(guild, ids, "flow_results") == channel
+    flags[roles[4]].view_channel = True
+    with pytest.raises(PermissionError):
+        private_room(guild, ids, "flow_results")
+    flags[roles[4]].view_channel = False
+    channel.overwrites = {MagicMock(id=11): discord.PermissionOverwrite(view_channel=True)}
+    with pytest.raises(PermissionError):
+        private_room(guild, ids, "flow_results")
+    with pytest.raises(ValueError):
+        private_room(guild, ids, "flow_futures")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("proxy", [False, True])
+async def test_sqlite_restart_same_signal_single_dashboard_and_close(monkeypatch, proxy):
+    db = Database("sqlite+aiosqlite:///:memory:")
+    async with db.engine.begin() as conn:
+        await conn.run_sync(GuildConfig.__table__.create)
+        await conn.run_sync(FlowSession.__table__.create)
+    now = datetime(2026, 12, 11, 10, 40, 8, tzinfo=ET)
+    end = now.replace(second=0)
+    minute = timedelta(minutes=1)
+    before = [Bar(end - i * minute, 100, 100.3, 99.7, 100, 1000) for i in range(69, 0, -1)]
+    bars = {s: before + [Bar(end, 100, 100.3, 99.7, 100, 1000)] for s in SYMBOLS}
+    symbol = "GLD" if proxy else "SPY"
+    bars[symbol][-1] = Bar(end, 100, 100.8, 99.9, 100.6, 1500)
+    feed = AsyncMock()
+    feed.bars.return_value = bars
+    code = f"US.{symbol}261218C101000"
+    feed.select.return_value = OptionQuote(
+        code, 1.50 if proxy else 1.95, 2, now, symbol, date(2026, 12, 18), 101, "CALL"
+    )
+    feed.quotes.return_value = {
+        code: OptionQuote(code, 2.5, 2.55, now + minute, "SPY", date(2026, 12, 18), 101, "CALL")
+    }
+    bot = MagicMock()
+    bot.get_guild.return_value = SimpleNamespace(id=1)
+    posts = []
+
+    async def publish(channel, card, image, existing):
+        posts.append((channel, card, image, existing))
+        return SimpleNamespace(id=existing or len(posts))
+
+    monkeypatch.setattr(flow, "private_room", lambda guild, ids, key: key)
+    monkeypatch.setattr(flow, "deliver", publish)
+
+    def restart():
+        return flow.FlowCog(bot, db, dict(guild_id=1), feed)
+
+    try:
+        await restart().tick(now)
+        assert len(posts) == 5
+        assert "开盘区间首破" in posts[0][1].description
+        assert posts[1][0] == flow.TRACKER and "跟踪中 **1**" in posts[1][1].description
+        assert "剩余 15 分钟" in posts[1][1].fields[0].name
+        assert posts[0][0] == "flow_index_options" and posts[0][2].startswith(b"\x89PNG")
+        await restart().tick(now)
+        assert len(posts) == 5
+        for series in bars.values():
+            series.append(Bar(end + minute, 100, 110, 100, 110, 1000))
+        cog = restart()
+        await cog.tick(now + minute)
+        assert len(posts) == 8 and posts[-1][0] == "flow_radar" and posts[-1][-1]
+        assert "模拟离场" in posts[-3][1].title
+        assert posts[-2][0] == flow.TRACKER and posts[-2][-1] == 2
+        await cog.tick(now.replace(hour=16))
+        await restart().tick(now.replace(hour=17))
+        assert len(posts) == 10 and posts[-1][0] == "flow_results"
+        assert posts[-2][0] == flow.TRACKER and "今日跟踪结束" in posts[-2][1].description
+        async with db.session() as session:
+            payload = (await session.get(FlowSession, (1, now.date()))).payload
+        assert payload["shadow"]["finished"] and len(payload["shadow"]["plans"]) == 7
+        assert len(payload["trades"]) == 1
+        if proxy:
+            feed.quotes.assert_not_awaited()
+            assert "GLD → MGC / GC" in posts[0][1].title
+            assert "GLD → MGC / GC" in posts[5][1].title
+            assert "触及目标 1 次" in posts[-1][1].fields[-1].value
+            assert "已计 0 笔" in posts[-1][1].description
+        else:
+            assert "+48.00" in posts[-1][1].description
+            assert "100.0%" in posts[-1][1].description
+        assert feed.select.await_count == 1
+        await restart().tick(now + timedelta(days=1))
+        assert len(posts) == 10 and feed.bars.await_count == 3
+    finally:
+        await db.dispose()

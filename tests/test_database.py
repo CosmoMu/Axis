@@ -11,6 +11,7 @@ from app.db.session import Database
 from app.domain.enums import OptionSide, TradeCategory, TradeState
 
 EXPECTED_TABLES = {
+    "flow_sessions",
     "research_runs",
     "research_agent_outputs",
     "research_outcomes",

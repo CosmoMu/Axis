@@ -76,7 +76,7 @@ def welcome_application_embed(*, trial_days: int = 3) -> discord.Embed:
     )
     embed.add_field(
         name="会员权限",
-        value="⚡ 短线\n〽️ 波段\n♾️ 长期\n🛋️ 会员交流区",
+        value="📣 人工喊单\n🛋️ 会员交流区",
         inline=False,
     )
     embed.add_field(
@@ -361,9 +361,7 @@ class NewcomerAccessCog(commands.Cog):
         join_review_channel_id: int,
         lobby_channel_id: int,
         member_lounge_channel_id: int,
-        short_term_channel_id: int,
-        swing_channel_id: int,
-        leaps_channel_id: int,
+        manual_alerts_channel_id: int,
         system_alerts_channel_id: int,
         service: NewcomerAccessService,
         access_service: MembershipAccessService,
@@ -380,9 +378,7 @@ class NewcomerAccessCog(commands.Cog):
         self.join_review_channel_id = join_review_channel_id
         self.lobby_channel_id = lobby_channel_id
         self.member_lounge_channel_id = member_lounge_channel_id
-        self.short_term_channel_id = short_term_channel_id
-        self.swing_channel_id = swing_channel_id
-        self.leaps_channel_id = leaps_channel_id
+        self.manual_alerts_channel_id = manual_alerts_channel_id
         self.system_alerts_channel_id = system_alerts_channel_id
         self.service = service
         self.access_service = access_service
@@ -898,9 +894,7 @@ class NewcomerAccessCog(commands.Cog):
                         if destination == "LOBBY"
                         else member_lounge_welcome_message(
                             current.user_id,
-                            short_term_channel_id=self.short_term_channel_id,
-                            swing_channel_id=self.swing_channel_id,
-                            leaps_channel_id=self.leaps_channel_id,
+                            manual_alerts_channel_id=self.manual_alerts_channel_id,
                         )
                     )
                     message = await channel.send(

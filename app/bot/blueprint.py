@@ -325,7 +325,16 @@ def desired_channel_permissions(channel: ChannelSpec) -> dict[str, dict[str, boo
         ),
         "bot": (True, channel.permissions.get("bot_send", True)),
     }
-    if channel.permissions.get("bot_inherit", False):
+    if channel.key.startswith("flow_"):
+        defaults.pop("bot")
+        result["bot"] = {
+            "view_channel": True,
+            "send_messages": True,
+            "read_message_history": True,
+        }
+        if channel.permissions.get("bot_attach"):
+            result["bot"]["attach_files"] = True
+    elif channel.permissions.get("bot_inherit", False):
         # A pure human-posting channel can inherit the Bot's already-reconciled
         # category and guild capabilities. This avoids attempting to edit the
         # Discord-managed integration Role at channel scope.

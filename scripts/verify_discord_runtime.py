@@ -27,7 +27,6 @@ GUIDE_TITLES = {
     "subscriptions": ("subscription_message_id", "AXIS MEMBERSHIP"),
     "official_results": ("results_guide_message_id", "AXIS RESULTS"),
     "member_wins": ("member_wins_guide_message_id", "COMMUNITY WINS"),
-    "short_term_alerts": ("short_term_notice_message_id", "RISK NOTICE"),
 }
 TEST_COMMANDS = {
     "test-signal-card",
@@ -110,7 +109,6 @@ async def verify() -> list[str]:
         member_wins = channel("member_wins")
         member_lounge = channel("member_chat")
         manual_alerts = channel("manual_alerts")
-        short_term = channel("short_term_alerts")
         system_alerts = channel("system_alerts")
         card_testing = channel("card_testing")
         results_review = channel("results_review")
@@ -240,13 +238,22 @@ async def verify() -> list[str]:
             "member_lounge_manager_interact",
             failures,
         )
-        _check(short_term.permissions_for(member).view_channel, "member_signal_view", failures)
-        _check(not short_term.permissions_for(member).send_messages, "member_signal_send", failures)
-        _check(
-            short_term.permissions_for(bot_member).pin_messages,
-            "bot_short_term_pin",
-            failures,
-        )
+        for key in [
+            "flow_market",
+            "flow_radar",
+            "flow_futures",
+            "flow_index_options",
+            "flow_stock_options",
+            "flow_research",
+            "flow_results",
+        ]:
+            private = channel(key)
+            for role in (guild.default_role, member, newcomer):
+                _check(not private.permissions_for(role).view_channel, f"{key}_private", failures)
+            for actor in (manager, bot_member):
+                _check(private.permissions_for(actor).send_messages, f"{key}_send", failures)
+            if key in {"flow_index_options", "flow_stock_options", "flow_research"}:
+                _check(private.permissions_for(bot_member).attach_files, f"{key}_attach", failures)
         for key, owner_only in (
             ("system_alerts", system_alerts),
             ("card_testing", card_testing),
@@ -413,7 +420,7 @@ async def verify() -> list[str]:
                         "manage_membership_button_missing",
                         failures,
                     )
-                if channel_key in {"member_wins", "short_term_alerts"} and matching:
+                if channel_key == "member_wins" and matching:
                     _check(matching[0].pinned, f"{channel_key}_guide_not_pinned", failures)
             lobby = channel("lobby")
             _check(

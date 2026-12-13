@@ -50,7 +50,7 @@ def welcome_embed(
     )
     embed.add_field(
         name="会员权限",
-        value="⚡ 短线\n〽️ 波段\n♾️ 长期\n🛋️ 会员交流",
+        value="📣 人工喊单\n🛋️ 会员交流",
         inline=False,
     )
     embed.add_field(
@@ -109,7 +109,7 @@ def subscription_embed(
     )
     embed.add_field(
         name="ACCESS INCLUDES",
-        value=("短线 · 波段 · 长期\n市场分析 · 当前持仓 · 会员交流"),
+        value=("人工喊单 · 会员交流 · 市场研究指令"),
         inline=False,
     )
     embed.add_field(

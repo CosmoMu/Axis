@@ -82,6 +82,18 @@ class UuidPrimaryKeyMixin:
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
 
 
+class FlowSession(Base):
+    """Intraday simulation only. No links to orders or account funds."""
+
+    __tablename__ = "flow_sessions"
+
+    guild_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("guild_config.guild_id"), primary_key=True
+    )
+    session_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+
+
 class GuildConfig(TimestampMixin, Base):
     __tablename__ = "guild_config"
 

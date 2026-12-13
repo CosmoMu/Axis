@@ -33,6 +33,8 @@ def research_authorization_error(
     mode: str,
     member_lounge_channel_id: int | None = None,
     has_lounge_access: bool = False,
+    private_research_channel_id: int | None = None,
+    is_manager: bool = False,
 ) -> str | None:
     if guild_id != expected_guild_id:
         return "PERMISSION_DENIED"
@@ -41,6 +43,8 @@ def research_authorization_error(
             return "PERMISSION_DENIED"
         return None if channel_id == card_testing_channel_id else "TEST_CHANNEL_REQUIRED"
     if mode == "MEMBER_LOUNGE":
+        if private_research_channel_id and channel_id == private_research_channel_id:
+            return None if is_manager or user_id == owner_user_id else "PERMISSION_DENIED"
         if user_id == owner_user_id and channel_id == card_testing_channel_id:
             return None
         if channel_id != member_lounge_channel_id:
@@ -229,6 +233,7 @@ class ResearchCog(commands.Cog):
         member_role_id: int,
         manager_role_id: int,
         mode: str,
+        private_research_channel_id: int | None = None,
     ) -> None:
         self.bot = bot
         self.service = service
@@ -236,6 +241,7 @@ class ResearchCog(commands.Cog):
         self.owner_user_id = owner_user_id
         self.card_testing_channel_id = card_testing_channel_id
         self.member_lounge_channel_id = member_lounge_channel_id
+        self.private_research_channel_id = private_research_channel_id
         self.member_role_id = member_role_id
         self.manager_role_id = manager_role_id
         self.mode = mode
@@ -261,6 +267,8 @@ class ResearchCog(commands.Cog):
             card_testing_channel_id=self.card_testing_channel_id,
             mode=self.mode,
             member_lounge_channel_id=self.member_lounge_channel_id,
+            private_research_channel_id=self.private_research_channel_id,
+            is_manager=interaction.user.id == guild_owner_id or self.manager_role_id in role_ids,
             has_lounge_access=(
                 member is not None
                 and has_research_lounge_access(

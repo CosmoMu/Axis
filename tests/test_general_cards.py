@@ -72,9 +72,9 @@ def test_general_cards_are_minimal_single_membership_and_correctly_scoped() -> N
     assert "填写简短的加入申请" in welcome
     assert "3 个美国股票市场交易日" in welcome
     assert "无需信用卡，不会自动续费" in welcome
-    assert "⚡ 短线" in welcome
-    assert "〽️ 波段" in welcome
-    assert "♾️ 长期" in welcome
+    assert "📣 人工喊单" in welcome
+    assert "〽️ 波段" not in welcome
+    assert "♾️ 长期" not in welcome
     assert "🛋️ 会员交流" in welcome
     assert "请独立判断并自行承担风险" in welcome
     assert "AXIS 工作人员绝不会主动私信" in welcome
@@ -183,9 +183,7 @@ def test_approval_welcomes_mention_the_member_in_both_destinations() -> None:
     lobby = community_welcome_message(123)
     member_lounge = member_lounge_welcome_message(
         123,
-        short_term_channel_id=201,
-        swing_channel_id=202,
-        leaps_channel_id=203,
+        manual_alerts_channel_id=201,
     )
 
     assert "<@123>" in lobby
@@ -194,12 +192,8 @@ def test_approval_welcomes_mention_the_member_in_both_destinations() -> None:
     assert "AXIS 会员交流区" in member_lounge
     assert "保持独立判断" in member_lounge
     assert "尊重风险，尊重市场" in member_lounge
-    assert "⚡ 短线 · <#201>" in member_lounge
-    assert "〽️ 波段 · <#202>" in member_lounge
-    assert "♾️ 长期 · <#203>" in member_lounge
-    assert "`/gex ticker:SPY`" in member_lounge
-    assert "`/stock ticker:SPY`" in member_lounge
-    assert "Gamma 支撑、压力与加速区" in member_lounge
+    assert "📣 人工喊单 · <#201>" in member_lounge
+    assert "`/research`" in member_lounge
 
 
 def test_card_testing_previews_are_pure_dtos() -> None:

@@ -15,9 +15,10 @@ if str(PROJECT_ROOT) not in sys.path:
 from app.config import Settings  # noqa: E402
 from app.db.session import Database  # noqa: E402
 
-EXPECTED_REVISION = "20260913_0033"
+EXPECTED_REVISION = "20261212_0035"
 
 COUNTED_TABLES = (
+    "flow_sessions",
     "input_code_counters",
     "source_messages",
     "trade_drafts",

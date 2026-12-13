@@ -38,7 +38,7 @@ def empty_guild() -> GuildState:
 def test_blueprint_has_exact_mvp_shape() -> None:
     blueprint = load_blueprint(ROOT / "config" / "discord_blueprint.yaml")
 
-    assert blueprint.version == 7
+    assert blueprint.version == 8
     assert blueprint.server_name == "AXIS"
     assert [role.name for role in blueprint.roles] == [
         "AXIS BOT",
@@ -59,12 +59,16 @@ def test_blueprint_has_exact_mvp_shape() -> None:
         "📊・官方战绩",
         "💬・公共交流",
         "🏆・会员分享",
-        "⚡・短线",
-        "〽️・波段",
-        "♾️・长期",
+        "🧭・大盘看板",
+        "📡・突破雷达",
+        "📋・信号追踪",
+        "⚡・指数与黄金",
+        "🎯・个股期权",
+        "🧠・多周期研究",
+        "🏆・交易战绩",
+        "💰・真实账户记录",
         "📣・人工喊单",
         "🛋️・会员交流",
-        "💰・真实账户记录",
         "📥・信号输入",
         "✅・信号审核",
         "💭・观点输入",
@@ -82,7 +86,7 @@ def test_blueprint_has_exact_mvp_shape() -> None:
         "🗂️・历史订单",
     ]
     assert len(blueprint.categories) == 4
-    assert blueprint.channel_count == 26
+    assert blueprint.channel_count == 30
     assert blueprint.categories[-1].feature_flag == "FEATURE_LAB_ENABLED"
     assert [category.position for category in blueprint.categories] == [0, 1, 2, 3]
     assert blueprint.categories[0].channels[0].key == "welcome"
@@ -95,7 +99,7 @@ def test_empty_server_plan_creates_only_missing_axis_resources() -> None:
     creates = [action for action in plan.actions if action.status == "CREATE"]
     assert sum(action.resource_type == "role" for action in creates) == 3
     assert sum(action.resource_type == "category" for action in creates) == 4
-    assert sum(action.resource_type == "channel" for action in creates) == 26
+    assert sum(action.resource_type == "channel" for action in creates) == 30
     assert not plan.blockers
 
 
@@ -166,6 +170,15 @@ def test_blueprint_encodes_member_upload_and_manager_moderation() -> None:
         channel.key: channel for category in blueprint.categories for channel in category.channels
     }
 
+    flow = [item for key, item in channels.items() if key.startswith("flow_")]
+    assert len(flow) == 7
+    for item in flow:
+        permissions = desired_channel_permissions(item)
+        if item.key in {"flow_index_options", "flow_stock_options", "flow_research"}:
+            assert permissions["bot"]["attach_files"] is True
+        for role in ("everyone", "member", "newcomer"):
+            assert permissions[role]["view_channel"] is False
+        assert permissions["manager"]["view_channel"] is True
     member_wins = desired_channel_permissions(channels["member_wins"])
     lobby = desired_channel_permissions(channels["lobby"])
     manual_alerts = desired_channel_permissions(channels["manual_alerts"])

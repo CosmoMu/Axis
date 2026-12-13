@@ -203,6 +203,7 @@ class Settings:
     llm_max_retries: int
     llm_prompt_path: Path
     llm_analysis_prompt_path: Path
+    flow_simulation_enabled: bool = False
     signal_auto_publish_enabled: bool = False
     signal_auto_publish_max_price_deviation_pct: Decimal = Decimal("25")
     stock_market_data_provider: str = "massive"
@@ -343,6 +344,7 @@ class Settings:
             apply_changes=_parse_bool("APPLY_CHANGES", False),
             dry_run=_parse_bool("DRY_RUN", True),
             analysis_enabled=_parse_bool("FEATURE_ANALYSIS_ENABLED", False),
+            flow_simulation_enabled=_parse_bool("FEATURE_FLOW_SIMULATION_ENABLED", False),
             moomoo_enabled=_parse_bool("FEATURE_MOOMOO_ENABLED", False),
             daily_summary_enabled=_parse_bool("FEATURE_DAILY_SUMMARY_ENABLED", True),
             short_term_tracking_enabled=_parse_bool("FEATURE_SHORT_TERM_TRACKING_ENABLED", False),

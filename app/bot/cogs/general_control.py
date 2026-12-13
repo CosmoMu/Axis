@@ -17,7 +17,6 @@ from app.bot.cogs.newcomer_access import (
 from app.bot.general_cards import (
     member_wins_guide_embed,
     results_guide_embed,
-    short_term_risk_notice_embed,
     subscription_embed,
 )
 from app.db.models import GuildConfig
@@ -126,9 +125,6 @@ class GeneralControlCog(commands.Cog):
         results_channel_id: int,
         lobby_channel_id: int,
         member_wins_channel_id: int,
-        short_term_channel_id: int,
-        swing_channel_id: int,
-        leaps_channel_id: int,
         member_chat_channel_id: int,
         access_service: MembershipAccessService,
         acknowledgements: MembershipAcknowledgementService,
@@ -149,9 +145,6 @@ class GeneralControlCog(commands.Cog):
         self.results_channel_id = results_channel_id
         self.lobby_channel_id = lobby_channel_id
         self.member_wins_channel_id = member_wins_channel_id
-        self.short_term_channel_id = short_term_channel_id
-        self.swing_channel_id = swing_channel_id
-        self.leaps_channel_id = leaps_channel_id
         self.member_chat_channel_id = member_chat_channel_id
         self.access_service = access_service
         self.acknowledgements = acknowledgements
@@ -277,7 +270,6 @@ class GeneralControlCog(commands.Cog):
                 ),
                 results_guide_embed(),
                 member_wins_guide_embed(),
-                short_term_risk_notice_embed(),
             )
             for index, embed in enumerate(cards):
                 self.public_identity.assert_public(embed.to_dict(), field=f"general_card_{index}")
@@ -311,14 +303,7 @@ class GeneralControlCog(commands.Cog):
                 None,
                 pin=True,
             )
-            await self._ensure_message(
-                self.short_term_channel_id,
-                "short_term_notice_message_id",
-                "AXIS Short-Term Risk Notice v1",
-                cards[4],
-                None,
-                pin=True,
-            )
+
             self._ready = True
         except discord.HTTPException as exc:
             logger.warning(

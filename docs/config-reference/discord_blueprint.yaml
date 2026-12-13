@@ -1,4 +1,4 @@
-version: 7
+version: 8
 # AXIS Current Spec v2.1. Stable keys intentionally preserve existing saved Discord IDs.
 brand:
   server_name: "AXIS"
@@ -103,37 +103,124 @@ categories:
     position: 1
     default_visibility: member
     channels:
-      - key: short_term_alerts
-        name: "⚡・短线"
+      - key: flow_market
+        name: "🧭・大盘看板"
         type: text
-        topic: "短线交易信号。仅 Bot 发布。"
+        topic: "每 5 分钟更新 SPY、QQQ、GLD 的开盘区间、日内均价与市场方向。美东 09:30–10:00 建立开盘区间。"
         everyone_view: false
-        member_view: true
+        everyone_send: false
+        newcomer_view: false
+        newcomer_send: false
+        member_view: false
         member_send: false
         manager_view: true
-        manager_send: false
+        manager_send: true
+        manager_attach: true
         bot_send: true
-        bot_pin_messages: true
-      - key: swing_alerts
-        name: "〽️・波段"
+      - key: flow_radar
+        name: "📡・突破雷达"
         type: text
-        topic: "波段交易信号。仅 Bot 发布。"
+        topic: "每分钟观察 8 个标的。开盘 30 分钟后关注每个方向首次收盘突破。W1 门槛 65 分，匹配分不代表胜率。"
         everyone_view: false
-        member_view: true
+        everyone_send: false
+        newcomer_view: false
+        newcomer_send: false
+        member_view: false
         member_send: false
         manager_view: true
-        manager_send: false
+        manager_send: true
+        manager_attach: true
         bot_send: true
-      - key: leaps_alerts
-        name: "♾️・长期"
+      # Stable Discord ID, repurposed as the live signal tracker. No futures feed.
+      - key: flow_futures
+        name: "📋・信号追踪"
         type: text
-        topic: "长期和 LEAPS 交易信号。仅 Bot 发布。"
+        topic: "盘中汇总正在跟踪的信号、标的现价、目标、失效位与剩余时间。原地更新，收盘后查看交易战绩。"
         everyone_view: false
-        member_view: true
+        everyone_send: false
+        newcomer_view: false
+        newcomer_send: false
+        member_view: false
         member_send: false
         manager_view: true
-        manager_send: false
+        manager_send: true
+        manager_attach: true
         bot_send: true
+      - key: flow_index_options
+        name: "⚡・指数与黄金"
+        type: text
+        topic: "SPY、QQQ、GLD 期权的盘中模拟进出场。成本不合适时只提示 ETF 方向。所有价格按标的标注，无期货报价或自动下单。"
+        everyone_view: false
+        everyone_send: false
+        newcomer_view: false
+        newcomer_send: false
+        member_view: false
+        member_send: false
+        manager_view: true
+        manager_send: true
+        manager_attach: true
+        bot_send: true
+        bot_attach: true
+      - key: flow_stock_options
+        name: "🎯・个股期权"
+        type: text
+        topic: "NVDA、AMD、TSLA、AAPL、MSFT 的 W1 期权模拟进出场。按真实盘口估算，每次一张，最长观察 15 分钟，不执行券商交易。"
+        everyone_view: false
+        everyone_send: false
+        newcomer_view: false
+        newcomer_send: false
+        member_view: false
+        member_send: false
+        manager_view: true
+        manager_send: true
+        manager_attach: true
+        bot_send: true
+        bot_attach: true
+      - key: flow_research
+        name: "🧠・多周期研究"
+        type: text
+        topic: "每半小时观察 5、15、60 分钟走势。可使用 /research ticker:NVDA 查询个股结构与风险。"
+        everyone_view: false
+        everyone_send: false
+        newcomer_view: false
+        newcomer_send: false
+        member_view: false
+        member_send: false
+        manager_view: true
+        manager_send: true
+        manager_attach: true
+        bot_send: true
+        bot_attach: true
+      - key: flow_results
+        name: "🏆・交易战绩"
+        type: text
+        topic: "收盘后复盘 W1 盘中模拟。按有效期权买卖盘扣费统计净额和胜率，另列缺价、未投递及 ETF 方向提示。后台对照策略不计入。"
+        everyone_view: false
+        everyone_send: false
+        newcomer_view: false
+        newcomer_send: false
+        member_view: false
+        member_send: false
+        manager_view: true
+        manager_send: true
+        manager_attach: true
+        bot_send: true
+
+      - key: one_k_challenge
+        name: "💰・真实账户记录"
+        type: text
+        topic: "AXIS 只读同步 Moomoo 真实账户委托、成交、持仓与每日收盘汇总。"
+        everyone_view: false
+        everyone_send: false
+        member_view: false
+        member_send: false
+        newcomer_view: false
+        newcomer_send: false
+        manager_view: true
+        manager_send: true
+        manager_attach: true
+        manager_interact: true
+        bot_inherit: true
       - key: manual_alerts
         name: "📣・人工喊单"
         type: text
@@ -156,21 +243,6 @@ categories:
         manager_send: true
         manager_manage_messages: true
         bot_send: true
-      - key: one_k_challenge
-        name: "💰・真实账户记录"
-        type: text
-        topic: "AXIS 只读同步 Moomoo 真实账户委托、成交、持仓与每日收盘汇总。"
-        everyone_view: false
-        everyone_send: false
-        member_view: false
-        member_send: false
-        newcomer_view: false
-        newcomer_send: false
-        manager_view: true
-        manager_send: true
-        manager_attach: true
-        manager_interact: true
-        bot_inherit: true
 
   - key: manager
     name: "⚙️・管理后台"
