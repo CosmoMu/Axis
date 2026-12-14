@@ -63,12 +63,13 @@ def test_market_tracks_first_thirty_minutes_and_session_vwap():
 def test_early_session_does_not_present_provisional_levels_as_a_breakout():
     data = {"SPY": UP, "QQQ": DOWN, "GLD": UP}
     card = radar(data, NOW)
-    assert "突破雷达" in card.title and "等待首破时段" in card.description
-    assert len(card.fields) == len(SYMBOLS) == 8
+    assert "突破雷达" in card.title and "还在形成" in card.description
+    assert "等待首破时段" in card.fields[-1].value
+    assert len(card.fields[:-1]) == len(SYMBOLS) == 8
     assert "暂高 $104.00" in card.fields[0].value and "21/30" in card.fields[0].value
     assert "暂低 $96.00" in card.fields[1].value
-    assert all("首次" not in field.name for field in card.fields)
-    assert all("不可用" in item.value for item in card.fields[2:-1])
+    assert all("首次" not in field.name for field in card.fields[:-1])
+    assert all("不可用" in item.value for item in card.fields[2:-2])
     assert "开盘区间形成中" in market(data, NOW).fields[0].value
 
 
@@ -77,11 +78,13 @@ def test_radar_matches_real_w1_candidate_in_both_directions(price, direction):
     end = NOW.replace(hour=10, minute=40)
     data = {s: _session(end, price) for s in SYMBOLS}
     card = radar(data, end)
-    assert "OpenD 真实行情" in card.description and "盘中模拟" in card.description
-    assert "W1" in card.description and "65 分起" in card.description
-    assert "10:01–11:30 / 13:30–15:20 ET · 观察中" in card.description
-    assert all(f"{direction} · 匹配 80/100" in field.name for field in card.fields)
-    assert all("10:40 首破" in field.value for field in card.fields)
+    assert "OpenD 真实行情" in card.footer.text and "盘中模拟" in card.description
+    assert "W1" not in card.description and "首破" not in card.description
+    assert card.fields[-1].name == "判断规则"
+    assert "W1" in card.fields[-1].value and "65 分起" in card.fields[-1].value
+    assert "10:01–11:30 / 13:30–15:20 ET · 观察中" in card.fields[-1].value
+    assert all(f"{direction} · 匹配 80/100" in field.name for field in card.fields[:-1])
+    assert all("10:40 首破" in field.value for field in card.fields[:-1])
     assert len(card) < 6000 and "OpenD" not in radar(data, end, True).description
 
 
@@ -109,14 +112,14 @@ def test_out_of_window_first_break_does_not_reset_at_afternoon_open_or_short_ses
     noon = NOW.replace(hour=12, minute=0)
     bars = _session(noon, 100.7)
     paused = radar({"SPY": bars}, noon)
-    assert "午间暂停" in paused.description and "时段外" in paused.fields[0].name
+    assert "午间暂停" in paused.fields[-1].value and "时段外" in paused.fields[0].name
     later = noon + timedelta(minutes=90)
     bars.extend(_session(later, 101.5)[-90:])
     resumed = radar({"SPY": bars}, later)
-    assert "观察中" in resumed.description and "12:00 首破" in resumed.fields[0].value
+    assert "观察中" in resumed.fields[-1].value and "12:00 首破" in resumed.fields[0].value
     assert "匹配" not in resumed.fields[0].name
     short = radar({}, noon.replace(month=11, day=27))
-    assert "13:30" not in short.description and "今日观察结束" in short.description
+    assert "13:30" not in short.fields[-1].value and "今日观察结束" in short.fields[-1].value
 
 
 def test_research_uses_distinct_rolling_open_prices_and_never_invents_longer_history():
@@ -149,4 +152,20 @@ def test_research_uses_distinct_rolling_open_prices_and_never_invents_longer_his
 )
 def test_radar_et_minute_boundaries(hour, minute, phase):
     stamp = NOW.replace(hour=hour, minute=minute, second=12).astimezone(UTC)
-    assert phase in radar({}, stamp).description
+    assert phase in radar({}, stamp).fields[-1].value
+
+
+def test_radar_groups_current_prices_and_separates_opening_range_from_watch():
+    end = NOW.replace(hour=10, minute=40)
+    data = {"SPY": _session(end, 101), "QQQ": _session(end, 99), "GLD": _session(end, 100.3)}
+    card = radar(data, end)
+    assert "高于区间　**SPY**" in card.description
+    assert "低于区间　**QQQ**" in card.description
+    assert "区间内　**GLD**" in card.description
+    assert "缺少行情　NVDA" in card.description
+    assert "短线观察" in card.fields[-1].value
+    assert "暂无完整行情" in radar({}, end).description
+    # A price returning inside the range belongs to the inside group even after an earlier break.
+    data["QQQ"].append(Bar(end + timedelta(minutes=1), 99, 100.1, 98.9, 100, 1000))
+    back = radar(data, end + timedelta(minutes=1))
+    assert "区间内　**QQQ**" in back.description and "10:40 首破" in back.fields[1].value

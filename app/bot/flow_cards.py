@@ -140,22 +140,53 @@ def _radar_row(symbol: str, rows: list[Bar], active: bool) -> tuple[str, str]:
     return f"{name} · {direction} · {result}", levels
 
 
+def _opening_summary(sessions: dict[str, list[Bar]], now: datetime) -> str:
+    """Summarize current location, without implying a fresh breakout or a trade."""
+    when = _et(now)
+    close = _close(when.date())
+    if not close:
+        return "今日休市"
+    ready = {s: rows for s, rows in sessions.items() if rows}
+    if not ready:
+        return "暂无完整行情，等待更新。"
+    if when.time() < time(10):
+        lines = ["开盘区间还在形成，10:00 确定高低点。"]
+    else:
+        groups = {"高于区间": [], "低于区间": [], "区间内": []}
+        for symbol, rows in ready.items():
+            low, high = _opening(rows)
+            price = rows[-1].close
+            location = "高于区间" if price > high else "低于区间" if price < low else "区间内"
+            groups[location].append(symbol)
+        lines = ["**开盘区间** · 09:30–10:00 ET"]
+        lines.extend(f"{label}　**{'、'.join(names)}**" for label, names in groups.items() if names)
+    missing = [s for s in sessions if s not in ready]
+    if missing:
+        lines.append("缺少行情　" + "、".join(missing))
+    return "\n".join(lines)
+
+
 def radar(bars: dict[str, list[Bar]], now: datetime, demo: bool = False) -> discord.Embed:
     card = _card("突破雷达", now, demo)
     window, active = _window(now)
-    card.description += (
-        f"\n{ACTIVE.label}\n{window}\n开盘 30 分钟后，每侧只看首次 1 分钟收盘越界，错过不补。"
-    )
-    if not demo:
-        card.description += (
-            "\n**短线观察** · 09:36 起看 5 / 15 分钟首破和滚动 20 分钟突破。"
-            "午间继续，每张跟踪 5 分钟，不计战绩。"
-        )
-    card.set_footer(text="匹配分不代表胜率 · 模拟入场还需通过报价和风控检查")
-    for symbol in SYMBOLS:
-        rows = _rows(bars, symbol, now)
+    sessions = {s: _rows(bars, s, now) for s in SYMBOLS}
+    summary = _opening_summary(sessions, now)
+    if demo:
+        card.description += f"\n{summary}"
+    else:
+        card.description = f"{summary}\n`{_et(now):%H:%M} ET` · 盘中模拟"
+    for symbol, rows in sessions.items():
         name, value = _radar_row(symbol, rows, active) if rows else (symbol, _MISSING)
         card.add_field(name=name, value=value, inline=False)
+    detail = f"{ACTIVE.label}\n{window}\n只看首次收在开盘区间外的 1 分钟线，上下各一次。"
+    if not demo:
+        detail += (
+            "\n**短线观察** · 09:36 起看开盘 5 / 15 分钟和此前 20 分钟的高低点。"
+            "午间继续，每张观察 5 分钟，不计战绩。"
+        )
+    card.add_field(name="判断规则", value=detail, inline=False)
+    source = "" if demo else f"OpenD 真实行情 · {_et(now):%Y-%m-%d} · "
+    card.set_footer(text=source + "匹配分不代表胜率 · 模拟入场另查报价和风险")
     return card
 
 
@@ -194,48 +225,68 @@ def _price(number: float) -> str:
     )
 
 
-def watch_card(item: dict, event: WatchEvent, radar_link: str | None) -> discord.Embed:
-    """A single, silent underlying observation, edited in place through minute five."""
-    up = event.side == "CALL"
-    direction = "上破" if up else "下破"
-    slot = item["slot"]
+def _watch_status(item: dict, event: WatchEvent) -> str:
     last = item["last"]
-    beyond = last is not None and (last > event.level if up else last < event.level)
-    if item.get("gap"):
-        status = "行情不完整，未判定"
-    elif not slot:
-        status = "等待下一根分钟线"
-    elif not beyond:
-        status = "收在边界或已回到区间内"
-    elif item["retest"]:
-        status = "回测边界后再次越界"
-    else:
-        status = "每分钟收盘均在突破一侧"
-    period = "观察结束" if slot == LIFETIME else "跟踪中"
+    if item.get("gap") or last is None:
+        return "行情不完整，无法确认结果"
+    if not item["slot"]:
+        return "等待下一分钟收盘"
+    if last == event.level:
+        return "回到突破价"
+    if event.side == "CALL":
+        if last < event.level:
+            return "已跌回下方"
+        return "再次站上" if item["retest"] else "仍在上方"
+    if last > event.level:
+        return "已涨回上方"
+    return "再次跌破" if item["retest"] else "仍在下方"
+
+
+def watch_card(item: dict, event: WatchEvent, radar_link: str | None) -> discord.Embed:
+    """Put the price and outcome before the evidence behind the original alert."""
+    up = event.side == "CALL"
+    direction = "突破" if up else "跌破"
+    slot = item["slot"]
+    last = None if item.get("gap") else item["last"]
+    level = event.level
+
+    # Retain sub-cent precision when rounding would make a crossing look like a tie.
+    def price(value: float) -> str:
+        if round(value, 2) == round(level, 2):
+            return _price(value)
+        return f"${value:,.2f}"
+
+    trigger = _et(event.ts)
+    stamp = trigger + timedelta(minutes=slot)
+    status = _watch_status(item, event)
+    prefix = f"{slot} 分钟后" if slot else "刚收于"
+    lead = f"{prefix} **{price(last)}** · {status}" if last is not None else status
+    period = "观察结束" if slot == LIFETIME else f"观察中 {slot}/{LIFETIME}"
+    beyond = last is not None and (last > level if up else last < level)
     card = discord.Embed(
-        title=f"{event.symbol} · {NAMES[event.kind]}区间{direction}",
-        description=(
-            f"**短线观察 · 非入场**　`{event.ts:%Y-%m-%d %H:%M} ET`\n"
-            f"区间{'上沿' if up else '下沿'} **{_price(event.level)}**　"
-            f"突破收盘 **{_price(event.price)}**"
-        ),
+        title=f"{event.symbol} {direction} {_price(level)}",
+        description=f"{lead}\n{stamp:%H:%M} ET · {period} · 非入场信号",
         colour=0x79CABF if beyond else 0x8994A2,
     )
 
-    def direction_text(value):
-        return "形成中" if value is None else "同向" if value else "未同向"
+    def direction_text(value: bool | None) -> str:
+        if value is None:
+            return "形成中"
+        return ("跟涨" if up else "跟跌") if value else ("未跟涨" if up else "未跟跌")
 
+    span = "此前 20 分钟" if event.kind == "R20" else NAMES[event.kind]
+    extreme = "高点" if up else "低点"
     card.add_field(
-        name="触发时的量价",
-        value=f"相对量 {event.volume_ratio:.2f} 倍　日内均价 {_price(event.vwap)}\n"
-        f"5 分钟 {direction_text(event.aligned_5)}　·　15 分钟 {direction_text(event.aligned_15)}",
+        name=f"触发详情 · {trigger:%H:%M} ET",
+        value=(
+            f"{span}{extreme} {_price(level)} · 当分钟收于 {price(event.price)}\n"
+            f"成交量为前 {min(event.index, 10)} 分钟中位数的 {event.volume_ratio:.2f} 倍\n"
+            f"日内均价 ${event.vwap:,.2f}\n"
+            f"5 分钟{direction_text(event.aligned_5)} · 15 分钟{direction_text(event.aligned_15)}"
+        ),
         inline=False,
-    )
-    price = f"{_price(last)}　" if slot and last is not None else ""
-    card.add_field(
-        name=f"{period} · {slot}/{LIFETIME} 分钟", value=f"{price}{status}", inline=False
     )
     if radar_link:
         card.add_field(name="盘面", value=f"[查看今日突破雷达]({radar_link})", inline=False)
-    card.set_footer(text="AXIS · 仅观察标的分钟收盘 · 不计战绩")
+    card.set_footer(text=f"AXIS · {trigger:%Y-%m-%d} · 按分钟收盘观察 · 不计战绩")
     return card

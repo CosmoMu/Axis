@@ -86,7 +86,7 @@ def test_data_gaps_retry_and_only_original_five_closes():
     final = observe_watch(state, {"SPY": minutes(6)}, TRIGGER + 6 * MIN, ["SPY"])
     item = final["events"][0]
     assert item["last"] == 100.55 and item["slot"] == 5 and item["retest"]
-    assert "再次越界" in watch_card(item, unpack(item), None).fields[1].value
+    assert "再次站上" in watch_card(item, unpack(item), None).description
     assert state["watch"] == fresh()
     assert (
         observe_watch({"trades": [{"symbol": "SPY"}]}, {"SPY": series}, TRIGGER, ["SPY"])["events"]
@@ -160,9 +160,10 @@ async def test_private_watch_one_message_no_execution_on_restart(monkeypatch, ca
         marker = watch_marker(unpack(data["watch"]["events"][0]))
         if case == "ok":
             assert [mid for mid, _ in watch] == [None, 88, 88, 88, 88, 88]
-            assert "5/5" in watch[-1][1].fields[1].name
+            assert "5 分钟后" in watch[-1][1].description and "观察结束" in watch[-1][1].description
+            assert "观察中 2/5" in watch[2][1].description
             assert "形成中" in watch[0][1].fields[0].value
-            assert "channels/1/23/" in watch[0][1].fields[2].value
+            assert "channels/1/23/" in watch[0][1].fields[-1].value
             assert data["receipts"][marker] == 88
         elif case == "deleted":
             assert len(watch) == 2 and data["receipts"][marker] == "deleted"
@@ -174,3 +175,46 @@ async def test_private_watch_one_message_no_execution_on_restart(monkeypatch, ca
         feed.quotes.assert_not_awaited()
     finally:
         await db.dispose()
+
+
+@pytest.mark.parametrize(
+    "side,price,retest,expected",
+    [
+        ("CALL", 100.4, False, "仍在上方"),
+        ("PUT", 99.5, False, "仍在下方"),
+        ("CALL", 99.5, True, "已跌回下方"),
+        ("PUT", 100.5, True, "已涨回上方"),
+        ("CALL", 100.4, True, "再次站上"),
+        ("PUT", 99.5, True, "再次跌破"),
+        ("PUT", 100, True, "回到突破价"),
+        ("CALL", None, False, "行情不完整"),
+    ],
+)
+def test_watch_leads_with_what_happened_then_shows_trigger_details(side, price, retest, expected):
+    event = replace(
+        unpack(fresh()["events"][0]),
+        symbol="AMD",
+        side=side,
+        level=100,
+        price=100.6 if side == "CALL" else 99.4,
+    )
+    item = dict(slot=5, last=price, retest=retest, gap=price is None)
+    card = watch_card(item, event, None)
+    assert card.title == ("AMD 突破 $100.00" if side == "CALL" else "AMD 跌破 $100.00")
+    assert expected in card.description.splitlines()[0]
+    if price is None:
+        assert "$" not in card.description
+    else:
+        assert f"5 分钟后 **${price:.2f}**" in card.description
+    assert "09:41" in card.description and "09:36" in card.fields[0].name
+    assert "成交量" not in card.description and "成交量" in card.fields[0].value
+    assert "15 分钟形成中" in card.fields[0].value
+    assert "不计战绩" in card.footer.text
+
+
+def test_watch_does_not_round_a_small_break_to_a_tie():
+    item = fresh()["events"][0]
+    event = replace(unpack(item), price=100.251)
+    card = watch_card({**item, "last": event.price}, event, None)
+    assert "$100.25" in card.title and "$100.251" in card.description
+    assert "等待下一分钟收盘" in card.description
