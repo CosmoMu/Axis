@@ -1,0 +1,176 @@
+"""Observe underlying prices without creating simulated or real trades."""
+
+from dataclasses import replace
+from datetime import datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import discord
+import pytest
+
+from app.bot.cogs import flow
+from app.bot.flow_cards import watch_card
+from app.bot.flow_delivery import deliver
+from app.db.models import FlowSession, GuildConfig
+from app.db.session import Database
+from app.integrations.flow_quotes import SYMBOLS
+from app.services.flow_strategy import Bar
+from app.services.flow_watch import (
+    choose,
+    observe_watch,
+    unpack,
+    watch_candidates,
+    watch_marker,
+)
+from app.services.trading_calendar import ET
+
+MIN = timedelta(minutes=1)
+TRIGGER = datetime(2026, 12, 14, 9, 36, tzinfo=ET)
+
+
+def sample():
+    prefix = [Bar(TRIGGER - i * MIN, 100, 100.25, 99.75, 100, 1000) for i in range(5, 0, -1)]
+    return [*prefix, Bar(TRIGGER, 100, 100.8, 99.95, 100.7, 1500)]
+
+
+def minutes(extra=0):
+    return sample() + [
+        Bar(TRIGGER + i * MIN, 100, 101, 99, 100.1 if i in (1, 6) else 100.55, 900)
+        for i in range(1, extra + 1)
+    ]
+
+
+def fresh():
+    return observe_watch({}, {"SPY": sample()}, TRIGGER, ["SPY"])
+
+
+def test_separate_morning_midday_late_budgets():
+    e = next(watch_candidates("SPY", sample()))
+    h = []
+    for start, n in (((9, 36), 5), ((11, 31), 3), ((13, 30), 4)):
+        for i in range(n + 1):
+            event = replace(
+                e,
+                symbol=f"T{len(h)}",
+                ts=TRIGGER.replace(hour=start[0], minute=start[1]) + i * 5 * MIN,
+            )
+            assert choose([event], h) == ([event] if i < n else [])
+            if i < n:
+                h.append(event)
+    assert len(h) == 12
+
+
+def test_data_gaps_retry_and_only_original_five_closes():
+    series = sample()
+    early = observe_watch({}, {}, TRIGGER, ["SPY"])
+    assert early == {"events": []}
+    for bad in (
+        series[1:],
+        series[:-1],
+        series + [series[-1]],
+        minutes(1),
+        [*series[:-1], replace(series[-1], low=-1)],
+    ):
+        assert not observe_watch({}, {"SPY": bad}, TRIGGER, ["SPY"])["events"]
+    assert not observe_watch({}, {"SPY": series}, TRIGGER.replace(second=26), ["SPY"])["events"]
+    state = {"watch": early}
+    state["watch"] = observe_watch(state, {"SPY": series}, TRIGGER.replace(second=12), ["SPY"])
+    assert state["watch"] == fresh()
+    missing = observe_watch(state, {}, TRIGGER + 5 * MIN, ["SPY"])
+    assert not missing["events"][0].get("gap")
+    missing = observe_watch(state, {}, TRIGGER.replace(second=20) + 5 * MIN, ["SPY"])
+    assert missing["events"][0]["gap"] and missing["events"][0]["last"] is None
+    assert observe_watch({**state, "finished": True}, {}, TRIGGER + timedelta(days=1), ["SPY"])[
+        "events"
+    ][0]["gap"]
+    final = observe_watch(state, {"SPY": minutes(6)}, TRIGGER + 6 * MIN, ["SPY"])
+    item = final["events"][0]
+    assert item["last"] == 100.55 and item["slot"] == 5 and item["retest"]
+    assert "再次越界" in watch_card(item, unpack(item), None).fields[1].value
+    assert state["watch"] == fresh()
+    assert (
+        observe_watch({"trades": [{"symbol": "SPY"}]}, {"SPY": series}, TRIGGER, ["SPY"])["events"]
+        == []
+    )
+
+
+@pytest.mark.asyncio
+async def test_silent_dispatch_and_no_mentions():
+    item = fresh()["events"][0]
+    card = watch_card(item, unpack(item), None)
+    channel = MagicMock()
+    channel.send = AsyncMock()
+    await deliver(channel, card, silent=True)
+    assert channel.send.await_args.kwargs["silent"]
+    mentions = channel.send.await_args.kwargs["allowed_mentions"]
+    assert mentions.to_dict() == discord.AllowedMentions.none().to_dict()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["ok", "deleted", "missed", "slow"])
+async def test_private_watch_one_message_no_execution_on_restart(monkeypatch, case):
+    db = Database("sqlite+aiosqlite:///:memory:")
+    async with db.engine.begin() as conn:
+        await conn.run_sync(GuildConfig.__table__.create)
+        await conn.run_sync(FlowSession.__table__.create)
+    bot = MagicMock()
+    bot.get_guild.return_value = SimpleNamespace(id=1)
+    feed = AsyncMock()
+    ids = {"guild_id": 1, "channels": {"flow_radar": 23}}
+    watch = []
+    posts = []
+
+    async def publish(channel, card, image, existing, silent=False):
+        if silent:
+            assert channel == "flow_radar" and image is None and "非入场" in card.description
+            watch.append((existing, card))
+            if case == "deleted" and existing:
+                raise discord.NotFound(SimpleNamespace(status=404, reason="gone"), "gone")
+            if case == "missed":
+                raise RuntimeError("no connection")
+            return SimpleNamespace(id=88)
+        posts.append((channel, card))
+        return SimpleNamespace(id=existing or len(posts))
+
+    monkeypatch.setattr(flow, "private_room", lambda guild, ids, key: key)
+    monkeypatch.setattr(flow, "deliver", publish)
+    if case == "slow":
+        ticks = iter([0, 61])
+        monkeypatch.setattr(flow, "monotonic", lambda: next(ticks, 61))
+
+    async def tick(i):
+        feed.bars.return_value = {s: minutes(i) for s in SYMBOLS}
+        cog = flow.FlowCog(bot, db, ids, feed)
+        await cog.tick(TRIGGER.replace(second=8) + i * MIN)
+
+    try:
+        if case == "missed":
+            with pytest.raises(RuntimeError, match="Incomplete"):
+                await tick(0)
+        else:
+            await tick(0)
+            await tick(0)
+        for i in range(1, 7):
+            await tick(i)
+        await flow.FlowCog(bot, db, ids, feed).tick(TRIGGER.replace(hour=16))
+        async with db.session() as session:
+            data = (await session.get(FlowSession, (1, TRIGGER.date()))).payload
+        assert not data["trades"]
+        assert len(data["watch"]["events"]) == 1
+        marker = watch_marker(unpack(data["watch"]["events"][0]))
+        if case == "ok":
+            assert [mid for mid, _ in watch] == [None, 88, 88, 88, 88, 88]
+            assert "5/5" in watch[-1][1].fields[1].name
+            assert "形成中" in watch[0][1].fields[0].value
+            assert "channels/1/23/" in watch[0][1].fields[2].value
+            assert data["receipts"][marker] == 88
+        elif case == "deleted":
+            assert len(watch) == 2 and data["receipts"][marker] == "deleted"
+        else:
+            assert len(watch) == int(case == "missed") and marker not in data["receipts"]
+        assert posts[-1][0] == "flow_results" and "已计 0 笔" in posts[-1][1].description
+        assert all(not room.endswith("_options") for room, _ in posts)
+        feed.select.assert_not_awaited()
+        feed.quotes.assert_not_awaited()
+    finally:
+        await db.dispose()

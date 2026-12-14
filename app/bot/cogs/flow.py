@@ -6,6 +6,7 @@ import asyncio
 import logging
 from copy import deepcopy
 from datetime import date, datetime, time, timedelta
+from time import monotonic
 
 import discord
 from discord.ext import commands, tasks
@@ -28,6 +29,7 @@ from app.db.session import Database
 from app.integrations.flow_quotes import SYMBOLS, FlowQuotes
 from app.services.flow import advance, finish, restore_signal
 from app.services.flow_shadow import PLANS, observe, settle_shadow
+from app.services.flow_watch import observe_watch, unpack, watch_marker
 from app.services.flow_weighted import ACTIVE
 from app.services.trading_calendar import ET, TradingCalendarService
 
@@ -136,6 +138,7 @@ class FlowCog(commands.Cog):
             return
         if now.second < 4 or self.last == minute:
             return
+        started = monotonic()
         bars = await self.feed.bars(now)
         async with self.database.session() as session:
             identity = (self.ids["guild_id"], today)
@@ -166,7 +169,7 @@ class FlowCog(commands.Cog):
         pending = any(
             "reason" in t and "exit_at" not in t and not t.get("proxy") for t in state["trades"]
         )
-        await self.publish(today, bars, now, dashboard=not retry)
+        await self.publish(today, bars, now, dashboard=not retry, started=started)
         if not (retry or pending):
             self.last = minute
 
@@ -182,7 +185,7 @@ class FlowCog(commands.Cog):
             await session.commit()
         await self.publish(day, {}, datetime.now(ET), dashboard=False)
 
-    async def publish(self, day, bars, now, *, dashboard):
+    async def publish(self, day, bars, now, *, dashboard, started=None):
         guild = self.bot.get_guild(self.ids["guild_id"])
         if not guild:
             raise RuntimeError("FLOW guild unavailable")
@@ -192,7 +195,7 @@ class FlowCog(commands.Cog):
             receipts = state.setdefault("receipts", {})
             failed = False
 
-            async def send(key, marker, card, image=None, slot=None):
+            async def send(key, marker, card, image=None, slot=None, *, silent=False):
                 nonlocal failed
                 existing = receipts.get(marker)
                 if existing == "deleted" or (
@@ -201,7 +204,10 @@ class FlowCog(commands.Cog):
                     return
                 try:
                     channel = private_room(guild, self.ids, key)
-                    message = await deliver(channel, card, image=image, existing=existing)
+                    options = {"silent": True} if silent else {}
+                    message = await deliver(
+                        channel, card, image=image, existing=existing, **options
+                    )
                     receipts[marker] = message.id
                     if slot is not None:
                         receipts[marker + "_slot"] = slot
@@ -268,6 +274,36 @@ class FlowCog(commands.Cog):
                     if receipts.get(key) != "deleted" and receipts.get(key + "_slot") != slot:
                         card = fn(bars, now)
                         await send(key, key, card, slot=slot)
+
+            # Preserve the W1 dispatch order and keep observations out of every trade ledger.
+            if dashboard or state.get("finished"):
+                try:
+                    state["watch"] = await asyncio.to_thread(
+                        observe_watch, state, bars, now, SYMBOLS
+                    )
+                    radar_id = receipts.get("flow_radar")
+                    room_id = self.ids.get("channels", {}).get("flow_radar")
+                    link = None
+                    if room_id and isinstance(radar_id, int):
+                        link = f"https://discord.com/channels/{guild.id}/{room_id}/{radar_id}"
+                    for item in state["watch"]["events"]:
+                        if item.get("missed"):
+                            continue
+                        event = unpack(item)
+                        marker = watch_marker(event)
+                        elapsed = monotonic() - started if started is not None else 0
+                        if marker not in receipts and (
+                            state.get("finished")
+                            or now + timedelta(seconds=elapsed) >= event.ts + timedelta(minutes=1)
+                        ):
+                            item["missed"] = True
+                            continue
+                        if receipts.get(marker + "_slot") == item["slot"]:
+                            continue
+                        card = flow_cards.watch_card(item, event, link)
+                        await send("flow_radar", marker, card, slot=item["slot"], silent=True)
+                except Exception as exc:
+                    logger.warning("event=flow_watch_failed error_type=%s", type(exc).__name__)
             row.payload = state
             await session.commit()
             if failed:

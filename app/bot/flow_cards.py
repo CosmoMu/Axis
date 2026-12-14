@@ -8,6 +8,7 @@ import discord
 
 from app.integrations.flow_quotes import ETF_FUTURES, SYMBOLS
 from app.services.flow_strategy import Bar, _close, _sessions
+from app.services.flow_watch import LIFETIME, NAMES, WatchEvent
 from app.services.flow_weighted import ACTIVE, candidates
 from app.services.trading_calendar import ET
 
@@ -145,6 +146,11 @@ def radar(bars: dict[str, list[Bar]], now: datetime, demo: bool = False) -> disc
     card.description += (
         f"\n{ACTIVE.label}\n{window}\n开盘 30 分钟后，每侧只看首次 1 分钟收盘越界，错过不补。"
     )
+    if not demo:
+        card.description += (
+            "\n**短线观察** · 09:36 起看 5 / 15 分钟首破和滚动 20 分钟突破。"
+            "午间继续，每张跟踪 5 分钟，不计战绩。"
+        )
     card.set_footer(text="匹配分不代表胜率 · 模拟入场还需通过报价和风控检查")
     for symbol in SYMBOLS:
         rows = _rows(bars, symbol, now)
@@ -177,4 +183,59 @@ def research(bars: dict[str, list[Bar]], now: datetime, demo: bool = False) -> d
         inline=False,
     )
     card.set_footer(text="仅用当日已收盘的分钟行情 · — 表示时长不足")
+    return card
+
+
+def _price(number: float) -> str:
+    return (
+        f"${number:,.4f}".rstrip("0").rstrip(".")
+        if number != round(number, 2)
+        else f"${number:,.2f}"
+    )
+
+
+def watch_card(item: dict, event: WatchEvent, radar_link: str | None) -> discord.Embed:
+    """A single, silent underlying observation, edited in place through minute five."""
+    up = event.side == "CALL"
+    direction = "上破" if up else "下破"
+    slot = item["slot"]
+    last = item["last"]
+    beyond = last is not None and (last > event.level if up else last < event.level)
+    if item.get("gap"):
+        status = "行情不完整，未判定"
+    elif not slot:
+        status = "等待下一根分钟线"
+    elif not beyond:
+        status = "收在边界或已回到区间内"
+    elif item["retest"]:
+        status = "回测边界后再次越界"
+    else:
+        status = "每分钟收盘均在突破一侧"
+    period = "观察结束" if slot == LIFETIME else "跟踪中"
+    card = discord.Embed(
+        title=f"{event.symbol} · {NAMES[event.kind]}区间{direction}",
+        description=(
+            f"**短线观察 · 非入场**　`{event.ts:%Y-%m-%d %H:%M} ET`\n"
+            f"区间{'上沿' if up else '下沿'} **{_price(event.level)}**　"
+            f"突破收盘 **{_price(event.price)}**"
+        ),
+        colour=0x79CABF if beyond else 0x8994A2,
+    )
+
+    def direction_text(value):
+        return "形成中" if value is None else "同向" if value else "未同向"
+
+    card.add_field(
+        name="触发时的量价",
+        value=f"相对量 {event.volume_ratio:.2f} 倍　日内均价 {_price(event.vwap)}\n"
+        f"5 分钟 {direction_text(event.aligned_5)}　·　15 分钟 {direction_text(event.aligned_15)}",
+        inline=False,
+    )
+    price = f"{_price(last)}　" if slot and last is not None else ""
+    card.add_field(
+        name=f"{period} · {slot}/{LIFETIME} 分钟", value=f"{price}{status}", inline=False
+    )
+    if radar_link:
+        card.add_field(name="盘面", value=f"[查看今日突破雷达]({radar_link})", inline=False)
+    card.set_footer(text="AXIS · 仅观察标的分钟收盘 · 不计战绩")
     return card

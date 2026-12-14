@@ -243,6 +243,7 @@ async def deliver(
     *,
     image: bytes | None = None,
     existing: int | None = None,
+    silent: bool = False,
 ) -> discord.Message:
     """Edit dashboards in place. Reconcile a lost receipt before creating a new message."""
     if existing:
@@ -256,11 +257,15 @@ async def deliver(
             and old.embeds[0].to_dict().get("fields") == card.to_dict().get("fields")
         ):
             return old
+    options = {"silent": True} if silent else {}
     if image:
         card.set_image(url="attachment://axis.png")
         return await channel.send(
             embed=card,
             file=discord.File(BytesIO(image), "axis.png"),
             allowed_mentions=discord.AllowedMentions.none(),
+            **options,
         )
-    return await channel.send(embed=card, allowed_mentions=discord.AllowedMentions.none())
+    return await channel.send(
+        embed=card, allowed_mentions=discord.AllowedMentions.none(), **options
+    )
