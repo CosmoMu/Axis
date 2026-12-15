@@ -20,12 +20,16 @@ sys.path.insert(0, str(ROOT))
 from app.config import Settings  # noqa: E402
 from app.db.models import FlowSession  # noqa: E402
 from app.db.session import Database  # noqa: E402
+from app.integrations.flow_quotes import commission  # noqa: E402
 from app.services.flow import comparison_legs  # noqa: E402
 from app.services.trading_calendar import ET  # noqa: E402
 
 GUILD_ID = 1543309921066684567
+NEW_CONTROLS = {"risk30", "confirm20"}
 LABELS = {
-    "risk20": "加仓风险受限＋提前移动",
+    "risk20": "受限加仓＋提前移动 20%",
+    "risk30": "受限加仓＋提前移动 30%",
+    "confirm20": "受限加仓＋提前移动＋两根确认 20%",
     "base20": "原版 20%",
     "base25": "初始 25%",
     "base30": "初始 30%",
@@ -53,6 +57,11 @@ async def read_sessions(db: Database, start: date, end: date) -> list[tuple[date
 class Score:
     gross: Decimal
     stressed: Decimal
+    fees: Decimal
+
+    @property
+    def net(self) -> Decimal:
+        return self.gross - self.fees
 
 
 def _price(value) -> Decimal:
@@ -83,6 +92,7 @@ def _score(day: date, primary: dict, leg: dict, finished: bool) -> Score | str:
             return "missing" if finished or "exit" in leg else "open"
         end = _stamp(day, leg["exit_at"])
         cost = entry * bought * 100
+        fees = commission(bought)
         proceeds = Decimal(0)
         for event in plan["events"]:
             ts = _stamp(day, event["at"])
@@ -101,16 +111,19 @@ def _score(day: date, primary: dict, leg: dict, finished: bool) -> Score | str:
                 return "missing"
             if event.get("remaining", left) != left:
                 return "missing"
+            if qty:
+                fees += commission(qty)
         # A plan stop moves all remaining units to exit_qty. Underlying exits do not.
         if end <= last or left != plan["remaining"] + plan.get("exit_qty", 0):
             return "missing"
         if _price(plan["spent"]) != cost:
             return "missing"
         proceeds += left * _price(leg["exit"]) * 100
+        fees += commission(left)
     except (KeyError, TypeError, ValueError, ArithmeticError):
         return "missing"
     gross = proceeds - cost
-    return Score(gross, gross - (proceeds + cost) * Decimal("0.01") - 2 * bought)
+    return Score(gross, gross - (proceeds + cost) * Decimal("0.01") - 2 * bought, fees)
 
 
 def _entries(state: dict, counts: Counter):
@@ -139,11 +152,14 @@ def _entries(state: dict, counts: Counter):
 
 def _summary(label: str, scores: list[Score]) -> str:
     if not scores:
-        return f"{label} · 胜率 — · 毛额 — · 加压后 —"
+        return f"{label} · 胜率 — · 毛额 — · 加压后 — · 估算佣金 — · 扣佣后 — · 扣佣胜率 —"
     rate = sum(s.gross > 0 for s in scores) / len(scores)
+    net_rate = sum(s.net > 0 for s in scores) / len(scores)
     return (
         f"{label} · 胜率 {rate:.2%} · 毛额 {sum(s.gross for s in scores):+,.2f}"
         f" · 加压后 {sum(s.stressed for s in scores):+,.2f}"
+        f" · 估算佣金 {sum(s.fees for s in scores):,.2f}"
+        f" · 扣佣后 {sum(s.net for s in scores):+,.2f} · 扣佣胜率 {net_rate:.2%}"
     )
 
 
@@ -179,7 +195,8 @@ def _compare_30(entries) -> list[str]:
             [
                 _summary(f"{label} · 初始止损 30%", [a for a, _ in sample]),
                 _summary(f"{label} · 重新评分", [b for _, b in sample]),
-                f"{label} · 重评版减原版 {sum(b.gross - a.gross for a, b in sample):+,.2f}",
+                f"{label} · 重评版减原版 {sum(b.gross - a.gross for a, b in sample):+,.2f}"
+                f" · 扣佣后差额 {sum(b.net - a.net for a, b in sample):+,.2f}",
             ]
         )
     return lines
@@ -195,7 +212,9 @@ def summarize(rows: Sequence[tuple[date, dict]]) -> str:
     lines = [
         "AXIS · 期权方案配对观察（美元）",
         "按计划张数和买卖报价统计加仓、分批减仓和退出。胜率按毛额大于零计算。",
-        "每组仅比较共同定价的信号。加压后每侧扣金额的 1% 和每张 1 美元。结果不代表实际成交。",
+        "报价已含买卖价差。按 Moomoo 加拿大美股期权每张 0.65 美元、每笔最低 1 美元估算佣金，"
+        "不含第三方费用。扣佣胜率按扣佣后金额大于零计算。",
+        "仅比较共同定价的信号。加压后单独从毛额扣每侧金额的 1% 和每张 1 美元。结果不代表实际成交。",
         f"独立入场 {sum(map(len, groups.values()))} · 合并重复 {counts['shared']}"
         f" · 未投递或已删除 {counts['undelivered']}",
     ]
@@ -214,13 +233,20 @@ def summarize(rows: Sequence[tuple[date, dict]]) -> str:
         if not comparisons:
             lines.append("缺少对照记录")
         if key == "risk20":
-            # A short bar history can omit both reversal variants for the whole sample.
+            # Historical alerts predate the new controls. Do not flag them as missing.
+            comparisons.update(LABELS.keys() - {key} - NEW_CONTROLS)
+            if not NEW_CONTROLS.isdisjoint(comparisons):
+                comparisons.update(NEW_CONTROLS)
+        elif key in NEW_CONTROLS:
             comparisons.update(LABELS.keys() - {key})
         for i, name in enumerate(sorted(comparisons), 1):
             main, alt = [], []
             statuses = Counter()
             for day, first, trade, finished in entries:
-                leg = comparison_legs(trade).get(name)
+                controls = comparison_legs(trade)
+                if key == "risk20" and name in NEW_CONTROLS and NEW_CONTROLS.isdisjoint(controls):
+                    continue
+                leg = controls.get(name)
                 other = _score(day, trade, leg, finished)
                 if "missing" in (first, other):
                     statuses["missing"] += 1
@@ -230,6 +256,7 @@ def summarize(rows: Sequence[tuple[date, dict]]) -> str:
                     main.append(first)
                     alt.append(other)
             diff = sum(b.gross - a.gross for a, b in zip(main, alt, strict=True))
+            net_diff = sum(b.net - a.net for a, b in zip(main, alt, strict=True))
             lines.extend(
                 [
                     "",
@@ -237,7 +264,9 @@ def summarize(rows: Sequence[tuple[date, dict]]) -> str:
                     f" · 跟踪中 {statuses['open']} · 缺数据 {statuses['missing']}",
                     _summary("正式", main),
                     _summary("对照", alt),
-                    f"对照减正式 {diff:+,.2f}" if main else "对照减正式 —",
+                    f"对照减正式 {diff:+,.2f} · 扣佣后差额 {net_diff:+,.2f}"
+                    if main
+                    else "对照减正式 — · 扣佣后差额 —",
                 ]
             )
     return "\n".join(lines)

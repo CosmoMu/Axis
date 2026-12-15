@@ -11,6 +11,7 @@ from app.services.flow_strategy import Bar, Signal, _sessions, _signals, equity_
 from app.services.trading_calendar import ET
 
 VERSION = "W1"
+MIN_BREAKOUT_VOLUME = 1.25
 FAMILIES = {
     "trend": "区间突破",
     "first": "开盘区间首破",
@@ -257,6 +258,14 @@ def candidates(
         if require_equity_cost and not equity_cost_ok(s.reference, abs(s.reference - s.stop)):
             continue
         yield Candidate(i, s, _features(rows, i, s))
+
+
+def breakout_volume(rows: Sequence[Bar], index: int) -> float:
+    """Trigger minute relative to the prior 20 complete minutes, excluding itself."""
+    if index < 20:
+        return 0.0
+    baseline = fmean(b.volume for b in rows[index - 20 : index])
+    return rows[index].volume / baseline if baseline > 0 else 0.0
 
 
 def continuation_score(

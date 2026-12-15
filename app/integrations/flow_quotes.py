@@ -84,6 +84,107 @@ def _budget_distance(symbol: str) -> Decimal:
     return Decimal("0.015") if symbol in ETF_FUTURES else Decimal("0.04")
 
 
+def near_codes(
+    symbol: str, side: str, spot: float, day: date, *, expiry: date | None = None
+) -> tuple[str, ...]:
+    """Near ATM only. A generated search key is never evidence of a listing."""
+    symbol, side = symbol.strip().upper(), side.strip().upper()
+    candidates = budget_codes(symbol, side, spot, day, expiry=expiry)
+    if not candidates:
+        return ()
+    price = Decimal(str(spot))
+    expiry = expiry or day + timedelta(days=(4 - day.weekday()) % 7 or 7)
+    keys = [
+        code
+        for code in candidates
+        if abs(Decimal(_OPTION.fullmatch(code)[4]) / 1000 - price) <= price / 100
+    ]
+    if symbol not in ETF_FUTURES and price < 200:
+        up = side == "CALL"
+        strike = price.to_integral_value(rounding=ROUND_CEILING if up else ROUND_FLOOR)
+        while strike > 0 and abs(price - strike) <= price / 100:
+            keys.append(moomoo_option_code(massive_option_ticker(symbol, expiry, strike, side)))
+            strike += 1 if up else -1
+    return tuple(dict.fromkeys(keys))
+
+
+def commission(qty: int) -> Decimal:
+    """Moomoo CA US option estimate per order, excluding third-party charges."""
+    return max(Decimal("1"), Decimal("0.65") * qty) if qty else Decimal(0)
+
+
+def entry_codes(
+    symbol: str, side: str, spot: float, day: date, *, expiry: date | None = None
+) -> tuple[str, ...]:
+    """Keep the original search range and also check nearby whole-dollar strikes."""
+    original = budget_codes(symbol, side, spot, day, expiry=expiry)
+    extra = near_codes(symbol, side, spot, day, expiry=expiry)
+    return tuple(dict.fromkeys(original + extra))
+
+
+def entry_rank(
+    spot: float,
+    strike: float,
+    price: float,
+    minimum: Decimal,
+    budget: Decimal | None,
+    *,
+    book: OptionQuote | None = None,
+    signal: Signal | None = None,
+    total: Decimal | None = None,
+) -> float | None:
+    """Prioritize budget fit and low friction. No book means a print-only replay."""
+    unit = Decimal(str(price)) * _CONTRACT_SIZE
+    if not unit.is_finite() or unit < 50 or minimum <= 0 or not 0 < spot < math.inf:
+        return None
+    distance = abs(Decimal(str(strike)) / Decimal(str(spot)) - 1)
+    qty = math.ceil(minimum / unit)
+    spent = qty * unit
+    if budget is not None and spent > budget:
+        return None
+    fees = 2 * commission(qty)
+    score = float(50 * distance + 100 * fees / spent + 10 * (spent - minimum) / minimum)
+    if total and total > spent:
+        gap = total - spent
+        score += 3 * max(
+            float((math.ceil(gap / c) * c - gap) / total)
+            for c in (unit * Decimal("1.08"), unit * Decimal("1.15"))
+        )
+    if qty == 1:
+        score += 0.75
+    if book is None:
+        return score
+    if book.ask != price or book.strike != strike or not entry_spread_ok(book):
+        return None
+    if any(size is not None and size < qty for size in (book.bid_size, book.ask_size)):
+        return None
+    spread = Decimal(str(book.ask)) - Decimal(str(book.bid))
+    relative = 2 * spread / (Decimal(str(book.ask)) + Decimal(str(book.bid)))
+    if relative > Decimal("0.04"):
+        return None
+    score += 100 * float(relative)
+    if book.delta is not None:
+        if not 0.30 <= abs(book.delta) <= 0.60:
+            return None
+        score += abs(abs(book.delta) - 0.45) / 0.15
+    else:
+        score += 1
+    costs = target_costs(signal, book) if signal else None
+    if costs:
+        move, decay = costs
+        drag = spread + decay + fees / (qty * _CONTRACT_SIZE)
+        if move < 3 * drag:
+            return None
+        score += float(drag / move)
+    else:
+        score += 1
+    return score - sum(
+        0.25 * math.log1p(min(n, 10000)) / math.log1p(10000)
+        for n in (book.volume, book.open_interest)
+        if n is not None and n > 0
+    )
+
+
 def budget_codes(
     symbol: str, side: str, spot: float, day: date, *, expiry: date | None = None
 ) -> tuple[str, ...]:
@@ -562,6 +663,7 @@ class PollQuotes:
         minimum: float = 300.0,
         signal: Signal | None = None,
         total_target: float | None = None,
+        quality: bool = False,
     ) -> OptionQuote | None:
         """A missing cap allows a conditional quote only with a positive minimum."""
         local = _local(now)
@@ -569,7 +671,8 @@ class PollQuotes:
             return None
         if budget is not None and not max(minimum, 0.50 * _CONTRACT_SIZE) <= budget < math.inf:
             return None
-        codes = budget_codes(symbol, side, spot, local.date())
+        generate = entry_codes if quality else budget_codes
+        codes = generate(symbol, side, spot, local.date())
         if not codes:
             return None
         if signal is not None:
@@ -578,7 +681,7 @@ class PollQuotes:
                 code
                 for expiry in dates
                 if isinstance(expiry, date)
-                for code in budget_codes(symbol, side, spot, local.date(), expiry=expiry)
+                for code in generate(symbol, side, spot, local.date(), expiry=expiry)
             )
             codes = listed or codes
         books = await self.quotes(list(codes), now)
@@ -588,7 +691,19 @@ class PollQuotes:
         ranked = []
         for code, book in books.items():
             if _budget_book_ok(code, book, local):
-                rank = _budget_rank(book, float(spot), cap, floor, signal, total)
+                if quality:
+                    rank = entry_rank(
+                        spot,
+                        book.strike,
+                        book.ask,
+                        floor,
+                        cap,
+                        book=book,
+                        signal=signal,
+                        total=total,
+                    )
+                else:
+                    rank = _budget_rank(book, float(spot), cap, floor, signal, total)
                 if rank is not None:
                     ranked.append((rank, book))
         return min(ranked, key=lambda item: item[0])[1] if ranked else None

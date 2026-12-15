@@ -23,9 +23,11 @@ class ExitPolicy:
 
 
 # Version keys are persisted for the lifetime of an alert. Never reinterpret an old plan.
-PRIMARY = "risk20"
+PRIMARY = "risk30"
 POLICIES = {
-    PRIMARY: ExitPolicy(limit_add=True, early_trail=True),
+    "risk20": ExitPolicy(limit_add=True, early_trail=True),
+    "risk30": ExitPolicy(initial_loss=30, limit_add=True, early_trail=True),
+    "confirm20": ExitPolicy(limit_add=True, early_trail=True, reversal=True),
     "base20": ExitPolicy(),
     "base25": ExitPolicy(initial_loss=25),
     "base30": ExitPolicy(initial_loss=30),

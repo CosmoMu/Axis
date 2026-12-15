@@ -13,7 +13,7 @@ import discord
 from app.bot.flow_cards import _et
 from app.integrations.flow_quotes import ETF_FUTURES, SYMBOLS
 from app.services.flow import EXIT_LABELS, restore_signal
-from app.services.flow_plan import PRIMARY
+from app.services.flow_plan import POLICIES
 from app.services.flow_strategy import _close
 
 # Both channel strategies share the existing tracker ID and underlying minute bars.
@@ -134,16 +134,17 @@ def _option_notice(trade: dict, strategy: str, closed: bool, shared: bool) -> di
         status = "缺少有效买价，不计涨跌" if trade.get("unpriced") else "等待有效买价"
         line = f"{EXIT_LABELS[trade['reason']]} · {status}\n入场参考 ${price:.2f}"
     plan = trade.get("plan")
-    risk20 = plan and plan.get("policy") == PRIMARY
+    policy = POLICIES.get(plan.get("policy")) if plan else None
+    protected = policy and policy.limit_add
     if plan and not closed:
         # Reconstruct the original notice even after the plan has changed. Discord
         # receipt recovery compares these exact fields with the published message.
         initial_cost = _premium(price, plan["qty"])
         if "entry_target" in plan:
-            initial_sl = plan["initial_sl"] if risk20 else price * 0.8
+            initial_sl = plan["initial_sl"] if protected else price * 0.8
             line += f"\n首笔目标 ${plan['entry_target']:,.2f} · 初始 SL ${initial_sl:.2f}"
-            if risk20:
-                line += "（−20%）"
+            if protected:
+                line += f"（−{policy.initial_loss}%）"
             line += f"\n计划 {plan['qty']} 张 · 权利金 ${initial_cost:,.2f}"
             if plan.get("conditional"):
                 line += "\n条件提醒 · 按基础目标估算，请核对张数"
@@ -172,13 +173,13 @@ def _option_notice(trade: dict, strategy: str, closed: bool, shared: bool) -> di
     else:
         times += f" · 最长跟踪 {signal.max_minutes} 分钟"
     if plan and not closed:
-        if risk20:
+        if protected:
             summary += "（触及即提醒离场）"
         summary += f"\n期权 TP1 ${price * 1.2:.2f} · TP2 ${price * 1.4:.2f}"
-        if risk20:
+        if protected:
             summary += "\n浮盈达 10% 启动移动 SL · 最高买一 × 85%，只升不降"
         if "total_target" in plan:
-            if risk20 and plan.get("allow_add"):
+            if protected and plan.get("allow_add"):
                 summary += f"\n顺势加仓一次 · 合计目标 ${plan['total_target']:,.2f}"
                 summary += "\n追加权利金不超过首笔，SL 至少为新均价的 90%"
             elif plan.get("allow_add"):
@@ -242,7 +243,7 @@ def plan_card(trade: dict, event: dict, *, trend: bool, shared: bool) -> discord
             detail += "\n条件提醒 · 未加仓时沿用原计划"
     elif action == "TP2":
         detail += " · 最高买一回撤 15% 提醒离场"
-    elif (trade.get("plan") or {}).get("policy") == PRIMARY:
+    elif (trade.get("plan") or {}).get("policy") in {"risk20", "risk30", "confirm20"}:
         detail += " · SL 不低于参考均价"
     else:
         detail += " · SL 上移至参考均价"
@@ -346,7 +347,7 @@ def tracking_card(day: date, state: dict, bars: dict, now: datetime, ids: dict) 
         if not trade.get("proxy"):
             ref += f"　期权卖一 ${trade['entry']:.2f}"
         if plan := trade.get("plan"):
-            trailing = plan.get("policy") == PRIMARY and plan.get("trail_active")
+            trailing = plan.get("trail_active")
             label_sl = "移动 SL" if trailing else "SL"
             ref += f"\n计划余 {plan['remaining']} 张 · {label_sl} ${plan['sl']:.2f}"
         card.add_field(

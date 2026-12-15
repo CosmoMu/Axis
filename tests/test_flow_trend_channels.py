@@ -56,6 +56,43 @@ def confirm_breakout(bars):
 
 
 @pytest.mark.asyncio
+async def test_insufficient_volume_is_rejected_before_reading_option_quotes(desk):
+    bars = series(both=True)
+    desk.feed.bars.return_value = bars
+    bars["AMD"][-1] = replace(bars["AMD"][-1], volume=1249)
+    await desk.start().tick(NOW)
+    desk.feed.quotes.assert_not_awaited()
+    for ledger in [(await desk.read()), (await desk.read())["trend"]]:
+        assert not ledger["trades"]
+        assert any("1.25" in reason for reason in ledger["skip_reasons"])
+
+
+@pytest.mark.asyncio
+async def test_new_volume_boundary_stop_and_prior_policy_are_independent(desk):
+    bars = series(both=True)
+    bars["AMD"][-1] = replace(bars["AMD"][-1], volume=1250)
+    desk.feed.bars.return_value = bars
+    await desk.start().tick(NOW)
+    [card] = [m[1] for m in desk.messages if m[0] == STOCK]
+    assert "初始 SL $1.40（−30%）" in card.description
+    assert "突破量 1.25 倍" in card.fields[0].value
+    for seconds, bid in ((8, 1.55), (16, 1.4)):
+        now = NOW + timedelta(seconds=seconds)
+        desk.feed.quotes.return_value = {
+            BOOK.code: replace(BOOK, timestamp=now, bid=bid, ask=bid + 0.01)
+        }
+        await desk.start().tick(now)
+        [trade] = (await desk.read())["trades"]
+        assert trade["plan"]["policy"] == "risk30"
+        assert trade["comparisons"]["risk20"]["exit"] == 1.55
+        if seconds == 8:
+            assert "reason" not in trade
+        else:
+            assert trade["reason"] == "PREMIUM_SL" and trade["exit"] == 1.4
+    assert len([m for m in desk.messages if m[0] == STOCK]) == 2
+
+
+@pytest.mark.asyncio
 async def test_control_exits_survive_restart_without_extra_posts_or_duplicate_book_reads(desk):
     bars = series(both=True)
     desk.feed.bars.return_value = bars
@@ -149,7 +186,7 @@ async def test_only_trend_controls_exit_on_two_adjacent_completed_closes(side, m
         )
         assert "reason" not in trade
         for key, child in legs.items():
-            if i < 6 or key not in ("combo20", "trend20"):
+            if i < 6 or key not in ("combo20", "trend20", "confirm20"):
                 assert "reason" not in child
             else:
                 assert child["reason"] == "REVERSAL"
@@ -282,11 +319,11 @@ async def test_incomplete_control_records_do_not_block_live_exit(desk):
     [trade] = state["trades"]
     trade["comparisons"].update(broken={}, base20=None, trail20={"plan": {}})
     now = NOW + timedelta(seconds=30)
-    desk.feed.quotes.return_value = {BOOK.code: replace(BOOK, timestamp=now, bid=1.59, ask=1.60)}
+    desk.feed.quotes.return_value = {BOOK.code: replace(BOOK, timestamp=now, bid=1.39, ask=1.40)}
     await advance(
         state, {}, PollQuotes(desk.feed), now, CLOSE, weighted=True, quotes_only=True, budgeted=True
     )
-    assert trade["reason"] == "PREMIUM_SL" and trade["exit"] == 1.59
+    assert trade["reason"] == "PREMIUM_SL" and trade["exit"] == 1.39
     assert trade["comparisons"]["broken"]["unpriced"]
     assert trade["comparisons"]["trail20"]["unpriced"]
     finish(state)

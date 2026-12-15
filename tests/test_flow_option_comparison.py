@@ -75,6 +75,10 @@ def test_add_two_reductions_and_stop_consumes_only_remaining_contracts():
     assert "正式 · 胜率 100.00% · 毛额 +140.00 · 加压后 +118.20" in result
     assert "对照 · 胜率 0.00% · 毛额 -30.00 · 加压后 -41.70" in result
     assert "对照减正式 -170.00" in result
+    # Five buy/sell events of 3, 2, 2, 1 and 2 contracts. The one-lot minimum applies once.
+    assert "估算佣金 6.85 · 扣佣后 +133.15 · 扣佣胜率 100.00%" in result
+    assert "估算佣金 3.90 · 扣佣后 -33.90 · 扣佣胜率 0.00%" in result
+    assert "扣佣后差额 -167.05" in result
 
 
 def test_tp1_without_reduction_and_flat_bid_are_not_a_win():
@@ -84,6 +88,41 @@ def test_tp1_without_reduction_and_flat_bid_are_not_a_win():
     t["comparisons"]["base20"].update(plan=plan("base20", 1, 4), exit=4)
     result = report.summarize([(DAY, book(t))])
     assert result.count("胜率 0.00% · 毛额 +0.00 · 加压后 -10.00") == 2
+    # A zero-quantity TP never incurs commission.
+    assert result.count("估算佣金 2.00 · 扣佣后 -2.00 · 扣佣胜率 0.00%") == 2
+
+
+def test_net_win_rate_is_trade_based_and_excludes_zero_net():
+    # $3 gross with $3.90 commission, then a one-lot $2 win with exactly $2 commission.
+    flat = trade()
+    flat.update(entry=4, exit=4.02, plan=plan("risk20", 1, 4))
+    flat["comparisons"]["base20"].update(plan=plan("base20", 1, 4), exit=4.02)
+    result = report.summarize([(DAY, book(trade(1.01), flat, trade(1.10)))])
+    assert "正式 · 胜率 100.00% · 毛额 +35.00" in result
+    assert "估算佣金 9.80 · 扣佣后 +25.20 · 扣佣胜率 33.33%" in result
+    assert "不含第三方费用" in result
+
+
+def test_expected_missing_variants_follow_the_original_primary_policy():
+    old, new = trade(), trade()
+    new["plan"]["policy"] = "risk30"
+    result = report.summarize([(DAY, book(old, new))])
+    old_group, new_group = result.split("正式方案 · 受限加仓＋提前移动 30%")
+    assert "受限加仓＋提前移动＋两根确认 20%" not in old_group
+    assert "受限加仓＋提前移动 30%" not in old_group
+    assert old_group.count(" · 配对 ") == 8
+    assert "受限加仓＋提前移动 20% · 配对 0 · 跟踪中 0 · 缺数据 1" in new_group
+    assert "受限加仓＋提前移动＋两根确认 20% · 配对 0 · 跟踪中 0 · 缺数据 1" in new_group
+    assert "受限加仓＋提前移动 30%" not in new_group
+    assert new_group.count(" · 配对 ") == 10
+
+
+def test_new_control_has_no_missing_penalty_for_an_earlier_risk20_entry():
+    old, new = trade(), trade()
+    new["comparisons"]["risk30"] = dict(plan=plan("risk30"), exit=1.40, exit_at=stamp(5))
+    result = report.summarize([(DAY, book(old, new))])
+    assert "受限加仓＋提前移动 30% · 配对 1 · 跟踪中 0 · 缺数据 0" in result
+    assert "受限加仓＋提前移动＋两根确认 20% · 配对 0 · 跟踪中 0 · 缺数据 1" in result
 
 
 def test_dedup_shared_receipt_isolate_legacy_private_and_deleted():

@@ -18,8 +18,8 @@ from app.integrations.flow_quotes import (
     OptionQuote,
     PollQuotes,
     _parse_contract,
-    budget_codes,
     contract_code,
+    entry_codes,
     entry_spread_ok,
     selection_note,
     target_costs,
@@ -45,7 +45,15 @@ from app.services.flow_strategy import (
     equity_cost_ok,
     exit_check,
 )
-from app.services.flow_weighted import ACTIVE, TREND, Plan, continuation_score, detect_weighted
+from app.services.flow_weighted import (
+    ACTIVE,
+    MIN_BREAKOUT_VOLUME,
+    TREND,
+    Plan,
+    breakout_volume,
+    continuation_score,
+    detect_weighted,
+)
 
 logger = logging.getLogger(__name__)
 RULE = "trend"
@@ -59,6 +67,7 @@ EXIT_LABELS = {
     "TIME": "达到跟踪时限",
     "PREMIUM_SL": "期权买一触及 SL",
     "TRAIL_SL": "期权买一触及移动 SL",
+    "REVERSAL": "连续两根分钟线收回突破位内",
     "TP_FINAL": "期权买一触及最终止盈位",
     "CLOSE": "收盘前退出",
     "GAP": "ETF 数据中断",
@@ -197,11 +206,11 @@ def _book_ok(
 ) -> bool:
     """Validate the original contract and the quote received inside this decision window."""
     day = signal.ts.date()
-    allowed = (
-        budget_codes(symbol, signal.direction, signal.reference, day, expiry=quote.expiry)
-        if budgeted
-        else (contract_code(symbol, signal.direction, signal.reference, day),)
-    )
+    if budgeted:
+        args = (symbol, signal.direction, signal.reference, day)
+        allowed = entry_codes(*args, expiry=quote.expiry)
+    else:
+        allowed = (contract_code(symbol, signal.direction, signal.reference, day),)
     if (
         quote.code not in allowed
         or _parse_contract(quote.code, day)
@@ -496,6 +505,10 @@ async def advance(
         if weighted and sum(t["signal"]["direction"] == signal.direction for t in history) >= 2:
             continue
         if budgeted:
+            rvol = breakout_volume(series, len(series) - 1)
+            if rvol < MIN_BREAKOUT_VOLUME:
+                _skip(state, "突破成交量不足前 20 分钟均量的 1.25 倍")
+                continue
             if targets.entry_limit < targets.entry:
                 _skip(state, "可用额度低于首笔门槛")
                 continue
@@ -508,6 +521,7 @@ async def advance(
                 minimum=float(targets.entry),
                 signal=signal,
                 total_target=float(targets.total),
+                quality=True,
             )
         else:
             quote = await feed.select(symbol, signal.direction, signal.reference, now)
@@ -558,7 +572,9 @@ async def advance(
         if budgeted:
             try:
                 trade["plan"] = start_plan(quote.ask, targets=targets, policy=PRIMARY)
-                trade["selection_note"] = selection_note(quote)
+                trade["entry_rule"] = "volume_cost_v1"
+                trade["rvol"] = rvol
+                trade["selection_note"] = f"突破量 {rvol:.2f} 倍 · {selection_note(quote)}"
             except ValueError:
                 _skip(state, "无符合预算与行情要求的合约")
                 continue
