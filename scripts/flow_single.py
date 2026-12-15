@@ -1,4 +1,4 @@
-"""One virtual account for both FLOW families. Offline. No order or Discord client."""
+"""Compare four separate $1000 shadow accounts. Offline. No order or Discord client."""
 
 from __future__ import annotations
 
@@ -16,19 +16,22 @@ from app.integrations.flow_quotes import (  # noqa: E402
     OptionQuote,
     _parse_contract,
     entry_codes,
-    entry_rank,
 )
 from app.services.flow_composite import score_composite  # noqa: E402
 from app.services.flow_portfolio import (  # noqa: E402
+    POSITION_CAP,
     PROFILES,
-    REGULAR,
-    SMALL,
+    VARIANTS,
     Ticket,
     account,
+    compare,
+    comparison_rows,
     daily,
+    periods,
     stats,
     write_csv,
 )
+from app.services.flow_report import html_report  # noqa: E402
 from app.services.flow_weighted import (  # noqa: E402
     ACTIVE,
     MIN_BREAKOUT_VOLUME,
@@ -58,7 +61,7 @@ def _opening(path, minute):
     return None
 
 
-def historical(*, regular=False, series=None):
+def historical(*, series=None):
     series = series or replay.load()
     files = replay.files()
     for path in (DATA / "prints").glob("US.*-????-??-??.json"):
@@ -70,7 +73,6 @@ def historical(*, regular=False, series=None):
     audit = Counter()
     seen = set()
     used = set()
-    targets = REGULAR if regular else SMALL
     for plan in (ACTIVE, TREND):
         for sym, days in series.items():
             for bars in days:
@@ -122,69 +124,101 @@ def historical(*, regular=False, series=None):
                             continue
                         priced = True
                         meta = _parse_contract(code, d)
-                        rank = entry_rank(
-                            s.reference,
-                            meta[2],
-                            price,
-                            targets.entry,
-                            targets.entry_limit,
-                            total=targets.total if regular else None,
-                        )
-                        if rank is None:
+                        if not 0.50 <= price <= POSITION_CAP / 100:
                             continue
-                        if not regular:
-                            rank = abs(meta[2] - s.reference) / s.reference
+                        rank = abs(meta[2] - s.reference) / s.reference
                         picks.append((rank, code, price, path, meta))
                     if not picks:
                         audit["outside_budget" if priced else "no_print"] += 1
                         continue
-                    rank, code, price, path, meta = min(picks)
-                    used.add(path)
                     audit["affordable"] += 1
-                    # Select first. Do not inspect later liquidity when choosing the strike.
-                    quotes = {}
-                    for j in range(1, s.max_minutes + 6):
-                        tick = s.ts + MIN * j
-                        px = _opening(path, tick)
-                        if px is not None:
-                            quotes[tick] = OptionQuote(
-                                code, px, px, tick + timedelta(seconds=30), *meta
+                    # Carry all quotes into the selector. Room for a second symbol depends
+                    # on the first symbol's premium and can change the affordable strike.
+                    for rank, code, price, path, meta in picks:
+                        used.add(path)
+                        quotes = {}
+                        for j in range(1, s.max_minutes + 6):
+                            tick = s.ts + MIN * j
+                            px = _opening(path, tick)
+                            if px is not None:
+                                quotes[tick] = OptionQuote(
+                                    code, px, px, tick + timedelta(seconds=30), *meta
+                                )
+                        pool[d][s.ts].append(
+                            Ticket(
+                                sym, s, code, price, rvol, rank, scores.components, timeline, quotes
                             )
-                    pool[d][s.ts].append(
-                        Ticket(sym, s, code, price, rvol, rank, scores.components, timeline, quotes)
-                    )
+                        )
     audit["contract_days"] = len(used)
     return pool, dict(audit)
 
 
 def backtest():
-    DATA.mkdir(parents=True, exist_ok=True)
-    summary = []
-    series = replay.load()
-    for regular in (False, True):
-        pool, audit = historical(regular=regular, series=series)
-        tag = "original" if regular else "small"
-        print(tag, len(pool), audit)
-        (DATA / f"{tag}-coverage.json").write_text(json.dumps(audit))
-        for scope, period in [
-            ("all", pool),
-            ("common", {k: v for k, v in pool.items() if k >= replay.START}),
-        ]:
-            for name in PROFILES:
-                for mode, strict, lag in (
-                    ("strict", True, 0),
-                    ("sparse", False, 0),
-                    ("delayed", False, 5),
-                ):
-                    rows = account(period, name, regular=regular, strict=strict, delay=lag)
-                    info = stats(rows)
-                    summary.append(dict(budget=tag, sample=scope, mode=mode, profile=name, **info))
-                    if scope == "all" and name in ("composite", "technical"):
-                        prefix = tag if name == "composite" else tag + "-technical"
-                        if name == "composite":
-                            print(mode, info)
-                        write_csv(DATA / (prefix + "-" + mode + ".csv"), rows)
-    write_csv(DATA / "comparison.csv", summary)
+    output = DATA / "slots-300-500"
+    output.mkdir(parents=True, exist_ok=True)
+    pool, audit = historical()
+    print(min(pool), max(pool), len(pool), audit, flush=True)
+    (output / "coverage.json").write_text(json.dumps(audit))
+    summary, table, ledger, by_day = [], [], [], []
+    sections = []
+    for name in PROFILES:
+        for mode, strict, lag, title in (
+            ("strict", True, 0, "逐分钟有价"),
+            ("sparse", False, 0, "允许中途缺价"),
+            ("delayed", False, 5, "触发离场后最多再等 5 分钟"),
+        ):
+            trades = {v: account(pool, name, variant=v, strict=strict, delay=lag) for v in VARIANTS}
+            results = compare({v: stats(rows) for v, rows in trades.items()})
+            for v, info in results.items():
+                summary.append(dict(mode=mode, profile=name, variant=v, **info))
+            if name == "composite":
+                print(
+                    mode,
+                    [
+                        (
+                            v,
+                            info["n"],
+                            info["missing"],
+                            info["overlaps"],
+                            info["net"],
+                            info["drawdown"],
+                        )
+                        for v, info in results.items()
+                    ],
+                    flush=True,
+                )
+                sections.append((title, results))
+                table.extend(comparison_rows(results, f"{min(pool)} 至 {max(pool)}", title))
+                ledger.extend(dict(mode=mode, **row) for items in trades.values() for row in items)
+                for day in sorted(pool):
+                    today, _ = periods(
+                        {
+                            v: [row for row in rows if row["ts"][:10] <= str(day)]
+                            for v, rows in trades.items()
+                        },
+                        day,
+                    )
+                    by_day.extend(comparison_rows(today, str(day), title))
+    title = f"持仓对照 · {len(pool)} 个交易日"
+    note = (
+        f"{min(pool)} 至 {max(pool)}。每组起始 $1,000，单笔上限 $300，合计上限 $500。\n"
+        "按分钟成交价近似，缺少历史盘口及希腊字母。"
+        "严格口径的未定价仓位持续占用资金。延后离场仅供敏感性分析，缺价期间可能错过保护线。"
+    )
+    (output / "AXIS-持仓对照.html").write_text(html_report(title, note, sections), encoding="utf-8")
+    write_csv(output / "AXIS-逐日对照.csv", by_day)
+    # Diagnostic only. Reset buying power daily and show ALL dates, including
+    # unmatched ones, so gaps and the selection effect of excluding them stay visible.
+    fresh_rows = []
+    for day in sorted(pool):
+        scores = compare({v: stats(account({day: pool[day]}, variant=v)) for v in VARIANTS})
+        complete = all(not x["missing"] for x in scores.values())
+        for row in comparison_rows(scores, str(day), "逐分钟有价 · 同日起点 $1,000"):
+            fresh_rows.append({"四组当日均无未定价记录": "是" if complete else "否", **row})
+    write_csv(output / "AXIS-同日起点.csv", fresh_rows)
+    write_csv(output / "comparison.csv", summary)
+    write_csv(output / "AXIS-持仓对照.csv", table)
+    write_csv(output / "trades.csv", ledger)
 
 
 if __name__ == "__main__":

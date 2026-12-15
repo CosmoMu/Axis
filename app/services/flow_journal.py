@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from concurrent.futures import ThreadPoolExecutor
@@ -21,6 +22,8 @@ if TYPE_CHECKING:
     from app.services.flow_plan import PremiumTargets
 
 JOURNAL_DIR = Path(__file__).resolve().parents[2] / "var" / "flow_journal"
+SHADOW_PREMIUM_LIMIT = 300  # USD per standard 100-share contract
+_MAX_MINUTES = 15
 logger = logging.getLogger(__name__)
 
 
@@ -41,6 +44,70 @@ def _encode(value):
     return {field.name: getattr(value, field.name) for field in fields(value)}
 
 
+def _watchable(ask: float) -> bool:
+    return 0.50 <= ask <= SHADOW_PREMIUM_LIMIT / 100
+
+
+def _current(at: datetime, stamp: datetime, received: datetime) -> bool:
+    minute = at.replace(second=0, microsecond=0)
+    return minute <= stamp <= received < minute + timedelta(minutes=1) and max(
+        at, received
+    ) - stamp <= timedelta(seconds=15)
+
+
+@_isolated
+def _read_watches(directory: Path, now: datetime):
+    """Recover only live watches and this minute's quota from today's local journal."""
+    path = directory / f"{now:%Y-%m-%d}.jsonl"
+    if not path.is_file():
+        return None
+    minute = now.replace(second=0, microsecond=0)
+    earliest = minute - timedelta(minutes=_MAX_MINUTES)
+    until, observed = {}, {}
+    sampled = False
+    with path.open("rb") as file:
+        for line in file:
+            try:
+                row = json.loads(line)
+                if row["version"] != 1 or row["kind"] == "bars":
+                    continue
+                at = datetime.fromisoformat(row["at"])
+                if not earliest <= at <= now or at.astimezone(ET).date() != now.date():
+                    continue
+                if row["kind"] == "sample":
+                    sampled |= at >= minute
+                    continue
+                deadline = None
+                if row["kind"] == "candidate":
+                    signal = row["signal"]
+                    start = datetime.fromisoformat(signal["ts"])
+                    if start != at.replace(second=0, microsecond=0):
+                        continue
+                    deadline = start + timedelta(minutes=min(_MAX_MINUTES, signal["max_minutes"]))
+                    if deadline < minute:
+                        continue
+                elif row["kind"] != "held" or at < minute:
+                    continue
+                for book in row["books"]:
+                    code = book["code"]
+                    stamp = datetime.fromisoformat(book["timestamp"])
+                    received = book.get("received_at")
+                    received = datetime.fromisoformat(received) if received else at
+                    if (
+                        not isinstance(code, str)
+                        or not 0 < book["bid"] <= book["ask"]
+                        or not _current(at, stamp, received)
+                    ):
+                        continue
+                    if deadline and _watchable(book["ask"]):
+                        until[code] = max(until.get(code, deadline), deadline)
+                    observed[code] = max(observed.get(code, stamp), stamp)
+            except (KeyError, TypeError, ValueError, OverflowError):
+                # A truncated observation must not hide the rest of the session.
+                continue
+    return until, observed, sampled
+
+
 class FlowJournal:
     """Serialize immutable snapshots off the poll loop. Drop work if disk stalls."""
 
@@ -52,6 +119,7 @@ class FlowJournal:
         self._until: dict[str, datetime] = {}
         self._observed: dict[str, datetime] = {}
         self._sampled: datetime | None = None
+        self._restored_day: date | None = None
 
     @_isolated
     def _write(self, now: datetime, kind: str, row: dict) -> None:
@@ -93,7 +161,7 @@ class FlowJournal:
             if not last or series[-1].ts > last:
                 new[symbol] = tuple(b for b in series if not last or b.ts > last)
         if new:
-            self._enqueue(now, "bars", series=new)
+            self._enqueue(now, "bars", series=new, watch_limit=SHADOW_PREMIUM_LIMIT)
             self._last_bar.update({symbol: bars[-1].ts for symbol, bars in new.items()})
 
     @_isolated
@@ -116,6 +184,7 @@ class FlowJournal:
             "candidate",
             plan=plan.key,
             profile=plan.profile,
+            watch_limit=SHADOW_PREMIUM_LIMIT,
             symbol=symbol,
             signal=signal,
             rvol=rvol,
@@ -129,11 +198,17 @@ class FlowJournal:
             skip=skip,
         )
         # Follow every observed affordable alternative, even if production passed.
-        deadline = signal.ts + timedelta(minutes=min(15, signal.max_minutes))
+        deadline = signal.ts + timedelta(minutes=min(_MAX_MINUTES, signal.max_minutes))
         for book in observed:
-            if 0.50 <= book.ask <= 1:
+            if not 0 < book.bid <= book.ask or not _current(
+                now, book.timestamp, book.received_at or now
+            ):
+                continue
+            if _watchable(book.ask):
                 self._until[book.code] = max(self._until.get(book.code, deadline), deadline)
-                self._observed[book.code] = signal.ts
+            # A later signal can supply a fresh exit book outside the entry band.
+            if book.code in self._until:
+                self._observed[book.code] = book.timestamp
 
     @_isolated
     def held(
@@ -150,6 +225,25 @@ class FlowJournal:
         )
         self._observed[quote.code] = quote.timestamp
 
+    async def restore(self, now: datetime) -> None:
+        """Read on the writer thread once per session, after official alerts are sent."""
+        now = now.astimezone(ET)
+        if self._restored_day == now.date():
+            return
+        recovered = await asyncio.get_running_loop().run_in_executor(
+            self._writer, _read_watches, self.directory, now
+        )
+        self._restored_day = now.date()
+        if recovered:
+            until, observed, sampled = recovered
+            # Current polling can add newer watches while the file is being read.
+            for code, deadline in until.items():
+                self._until[code] = max(self._until.get(code, deadline), deadline)
+                stamp = observed[code]
+                self._observed[code] = max(self._observed.get(code, stamp), stamp)
+            if sampled:
+                self._sampled = now.replace(second=0, microsecond=0)
+
     def due(self, now: datetime) -> list[str]:
         """Reserve a single follow-up batch and reuse books already held this minute."""
         minute = now.replace(second=0, microsecond=0)
@@ -162,6 +256,10 @@ class FlowJournal:
         codes = [code for code in self._until if self._observed[code] < minute]
         if codes:
             self._sampled = minute
+        if len(codes) > 400:
+            # Give overflow contracts a turn next minute without a second snapshot.
+            for code in codes[:400]:
+                self._until[code] = self._until.pop(code)
         return codes[:400]
 
     @_isolated

@@ -558,7 +558,10 @@ class FlowQuotes:
         """One best-effort post-alert batch. Never retry or reconnect for research."""
         try:
             now = _local(now)
-            if not self.journal or not (codes := self.journal.due(now)):
+            if not self.journal:
+                return
+            await self.journal.restore(now)
+            if not (codes := self.journal.due(now)):
                 return
             async with asyncio.timeout(2):
                 books = await asyncio.to_thread(self._read_quotes, codes, now, shadow=True)

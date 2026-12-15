@@ -26,6 +26,7 @@ THIN = "US.SPY261218C102000"
 EXPENSIVE = "US.SPY261216C101000"
 CHEAP = "US.SPY261216C102000"
 ONE = "US.SPY261222C101000"
+LIMIT = "US.SPY261222C102000"
 
 
 def _bars():
@@ -72,6 +73,11 @@ def desk(tmp_path):
 def _records(desk):
     desk.feed.journal._writer.submit(lambda: None).result(timeout=3)
     return [json.loads(line) for line in desk.path.read_text().splitlines()]
+
+
+def _restart(desk):
+    desk.feed.journal._writer.shutdown()
+    desk.feed.journal = FlowJournal(desk.path.parent)
 
 
 async def _poll(desk, state, bars, plan=ACTIVE, *, poll=None, targets=None):
@@ -122,10 +128,12 @@ async def test_all_competing_books_and_held_observations_reuse_existing_requests
     desk.ctx.get_market_snapshot.assert_called_with([THIN, ONE])
     initial, a, b, increment, held1, held2, sample = _records(desk)
     assert initial["kind"] == increment["kind"] == "bars"
+    assert initial["watch_limit"] == increment["watch_limit"] == 300
     assert set(initial["series"]) == {"QQQ", "SPY"}
     assert list(increment["series"]) == ["SPY"] and len(increment["series"]["SPY"]) == 1
     for event, held, plan in [(a, held1, ACTIVE), (b, held2, TREND)]:
         assert event["kind"] == "candidate" and event["version"] == 1
+        assert event["watch_limit"] == 300
         assert event["plan"] == held["plan"] == plan.key
         assert event["selected"] == MAIN and event["rvol"] == 1.7
         assert (event["minimum"], event["budget"], event["total_target"]) == (300, 500, 500)
@@ -142,6 +150,115 @@ async def test_all_competing_books_and_held_observations_reuse_existing_requests
     assert sample["kind"] == "sample" and sample["requested"] == [THIN, ONE]
     assert [q["code"] for q in sample["books"]] == [THIN, ONE]
     assert "journal" not in first and "journal" not in trend
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("plan", [ACTIVE, TREND])
+async def test_inclusive_premium_limit_does_not_filter_candidates_or_later_quotes(desk, plan):
+    request = desk.ctx.get_market_snapshot
+    request.return_value = _ok(
+        _book(CHEAP, 0.49),
+        _book(THIN, 0.50, size=1),
+        _book(ONE, 1.01, size=1),
+        _book(LIMIT, 3.00),
+        _book(EXPENSIVE, 3.01),
+    )
+    state = {}
+    await _poll(desk, state, _bars(), plan)
+    await desk.feed.sample_shadow(desk.now)
+    request.assert_called_once()
+    desk.now += MINUTE
+    request.return_value = _ok(_book(LIMIT, 3.40, desk.now))
+    await desk.feed.sample_shadow(desk.now)
+    assert request.call_count == 2
+    request.assert_called_with([THIN, ONE, LIMIT])
+    _, candidate, sample = _records(desk)
+    assert candidate["plan"] == plan.key
+    assert candidate["selected"] == state["trades"][0]["code"]
+    assert len(candidate["books"]) == 5
+    assert sample["books"][0]["ask"] == 3.40
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restart", [False, True])
+async def test_overlapping_signal_reuses_only_fresh_books_even_outside_entry_band(desk, restart):
+    request = desk.ctx.get_market_snapshot
+    request.return_value = _ok(_book(THIN, 2.10, size=1), _book(CHEAP, 0.75, size=1))
+    bars = _bars()
+    await _poll(desk, {}, bars)
+    await desk.feed.sample_shadow(desk.now)
+    desk.now += MINUTE
+    bars["SPY"].append(Bar(STAMP + MINUTE, 100.7, 101.6, 100.6, 101.5, 2000))
+    request.return_value = _ok(
+        _book(THIN, 3.10, desk.now),
+        _book(CHEAP, 0.80, desk.now - timedelta(seconds=9)),
+    )
+    await _poll(desk, {}, bars, TREND)
+    if restart:
+        _restart(desk)
+    request.return_value = _ok()
+    await desk.feed.sample_shadow(desk.now)
+    assert request.call_count == 3
+    request.assert_called_with([CHEAP])
+
+
+@pytest.mark.asyncio
+async def test_restart_reuses_held_and_sampled_books_until_original_deadline(desk):
+    request = desk.ctx.get_market_snapshot
+    request.return_value = _ok(_book(MAIN, 1), _book(THIN, 2.10, size=1))
+    state, bars = {}, _bars()
+    await _poll(desk, state, bars)
+    desk.now += MINUTE
+    request.return_value = _ok(_book(MAIN, 1.01, desk.now))
+    bars["SPY"].append(Bar(STAMP + MINUTE, 100.7, 100.8, 100.6, 100.7, 1000))
+    await _poll(desk, state, bars)
+    _restart(desk)
+    request.return_value = _ok()
+    await desk.feed.sample_shadow(desk.now)
+    assert request.call_count == 3
+    request.assert_called_with([THIN])
+    _restart(desk)
+    await desk.feed.sample_shadow(desk.now + timedelta(seconds=8))
+    assert request.call_count == 3  # Even an empty sample consumed this minute's batch.
+    desk.now = NOW + 15 * MINUTE
+    _restart(desk)
+    await desk.feed.sample_shadow(desk.now)
+    request.assert_called_with([MAIN, THIN])
+    desk.now += MINUTE
+    _restart(desk)
+    await desk.feed.sample_shadow(desk.now)
+    assert request.call_count == 4
+
+
+@pytest.mark.asyncio
+async def test_restart_ignores_damaged_or_future_rows_and_never_exposes_data(desk, caplog):
+    request = desk.ctx.get_market_snapshot
+    request.return_value = _ok(_book(THIN, 1.01, size=1))
+    await _poll(desk, {}, _bars(), TREND)
+    _, candidate = _records(desk)
+    future = NOW + 2 * MINUTE
+    candidate["signal"]["ts"] = future.replace(second=0).isoformat()
+    candidate["at"] = future.isoformat()
+    candidate["books"][0]["code"] = MAIN
+    with desk.path.open("a") as file:
+        file.write('{"private"\n' + json.dumps(candidate) + "\n")
+    _restart(desk)
+    desk.now += MINUTE
+    request.return_value = _ok()
+    await desk.feed.sample_shadow(desk.now)
+    request.assert_called_with([THIN])
+    assert "private" not in caplog.text
+
+
+def test_batch_limit_does_not_starve_overflow(desk):
+    log = desk.feed.journal
+    for i in range(402):
+        log._until[str(i)] = STAMP + 15 * MINUTE
+        log._observed[str(i)] = STAMP
+    first = log.due(NOW + MINUTE)
+    assert len(first) == 400 and not log.due(NOW + MINUTE)
+    second = log.due(NOW + 2 * MINUTE)
+    assert len(second) == 400 and len(set(first + second)) == 402
 
 
 @pytest.mark.asyncio
