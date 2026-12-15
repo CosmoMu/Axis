@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, replace
+from datetime import datetime
 from statistics import fmean, pstdev
 
 from app.services.flow_strategy import Bar, Signal, _sessions, _signals, equity_cost_ok
@@ -256,6 +257,19 @@ def candidates(
         if require_equity_cost and not equity_cost_ok(s.reference, abs(s.reference - s.stop)):
             continue
         yield Candidate(i, s, _features(rows, i, s))
+
+
+def continuation_score(
+    bars: Sequence[Bar], signal: Signal, minute: datetime, plan: Plan
+) -> int | None:
+    """Re-evaluate the original direction and invalidation against one completed RTH prefix."""
+    if not bars or minute <= signal.ts or bars[-1].ts != minute:
+        return None
+    rows = _sessions(bars, complete=False).get(signal.ts.date())
+    if not rows or len(rows) < 21 or rows[-1].ts != minute or rows[-1].volume <= 0:
+        return None
+    i = len(rows) - 1
+    return Candidate(i, signal, _features(rows, i, signal)).score(plan.profile)
 
 
 def detect_weighted(

@@ -32,8 +32,8 @@ from app.bot.flow_delivery import (
 from app.db.models import FlowSession
 from app.db.session import Database
 from app.integrations.flow_quotes import SYMBOLS, FlowQuotes, PollQuotes
-from app.services.flow import advance, finish, restore_signal
-from app.services.flow_plan import premium_targets
+from app.services.flow import advance, finish, needs_quotes, restore_signal
+from app.services.flow_plan import CONTROLS, PRIMARY, premium_targets
 from app.services.flow_watch import observe_watch, unpack, watch_marker
 from app.services.flow_weighted import ACTIVE, TREND
 from app.services.trading_calendar import ET, TradingCalendarService
@@ -103,6 +103,7 @@ class FlowCog(commands.Cog):
 
     async def cog_load(self):
         self.monitor.start()
+        logger.info("event=flow_controls_ready primary=%s controls=%d", PRIMARY, len(CONTROLS))
         logger.info("event=flow_alerts_started mode=quotes_only strategy=%s", ACTIVE.key)
 
     async def cog_unload(self):
@@ -277,10 +278,7 @@ class FlowCog(commands.Cog):
             await session.commit()
         retry = len(bars) < len(SYMBOLS) and now.second < 20
         pending = any(
-            ("reason" in t or ("plan" in t and not t.get("missed_entry")))
-            and not t.get("unpriced")
-            and "exit_at" not in t
-            and not t.get("proxy")
+            needs_quotes(t)
             for book in (state, self._channel_trend(state) or {})
             for t in book.get("trades", [])
         )

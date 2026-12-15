@@ -15,7 +15,9 @@ from app.config import Settings
 from app.db.models import FlowSession, GuildConfig
 from app.db.session import Database
 from app.integrations.flow_quotes import SYMBOLS, FlowQuotes, OptionQuote, PollQuotes
-from app.services.flow_strategy import Bar
+from app.services.flow import advance, finish, needs_quotes, signal_data
+from app.services.flow_plan import CONTROLS, PRIMARY, premium_targets, start_plan
+from app.services.flow_strategy import Bar, Signal
 from app.services.flow_weighted import ACTIVE, TREND
 from app.services.trading_calendar import ET
 
@@ -51,6 +53,244 @@ def confirm_breakout(bars):
             if symbol == "AMD"
             else replace(rows[-1], ts=STAMP + MINUTE)
         )
+
+
+@pytest.mark.asyncio
+async def test_control_exits_survive_restart_without_extra_posts_or_duplicate_book_reads(desk):
+    bars = series(both=True)
+    desk.feed.bars.return_value = bars
+    cog = desk.start(reference_equity_usd=Decimal("1000"))
+
+    async def poll(seconds, bid, ask):
+        now = NOW + timedelta(seconds=seconds)
+        desk.feed.quotes.return_value = {BOOK.code: replace(BOOK, timestamp=now, bid=bid, ask=ask)}
+        desk.feed.quotes.reset_mock()
+        await cog.tick(now)
+        desk.feed.quotes.assert_awaited_once()
+        payload = await desk.read()
+        [trade] = payload["trades"]
+        assert trade["comparisons"] == payload["trend"]["trades"][0]["comparisons"]
+        return trade
+
+    entry = await poll(0, 3.70, 3.74)
+    assert entry["plan"]["policy"] == PRIMARY and not entry["plan"]["allow_add"]
+    assert set(entry["comparisons"]) == set(CONTROLS)
+    assert entry["breakout_level"] == 100.3
+    confirm_breakout(bars)
+    added = await poll(60, 4.10, 4.11)
+    assert not added["plan"]["added"]
+    assert added["comparisons"]["base20"]["plan"]["added_qty"] == 1
+    assert not added["comparisons"]["no_add"]["plan"]["added"]
+    armed = await poll(68, 4.20, 4.21)
+    assert armed["plan"]["trail_active"] and armed["plan"]["sl"] == 3.57
+    closed = await poll(76, 3.56, 3.58)
+    assert closed["reason"] == "TRAIL_SL" and closed["exit"] == 3.56
+    assert "exit" not in closed["comparisons"]["base20"] and needs_quotes(closed)
+    cog = desk.start(reference_equity_usd=Decimal("1000"))
+    later = await poll(84, 3.40, 3.42)
+    assert later["comparisons"]["base20"]["exit"] == 3.40 and needs_quotes(later)
+    final = await poll(92, 2.50, 2.52)
+    assert final["comparisons"]["no_add"]["exit"] == 2.50
+    assert final["exit"] == closed["exit"] and not needs_quotes(final)
+    [first, last] = [m[1] for m in desk.messages if m[0] == STOCK]
+    assert "入场" in first.title and "离场" in last.title
+    assert "移动 SL" in last.description
+    await cog.tick(CLOSE)
+    summaries = [m[1] for m in desk.messages if m[0] == RESULTS]
+    assert len(summaries) == 2
+    for card in summaries:
+        assert "已计 1 笔" in card.description and "-4.81%" in card.fields[0].value
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("side", ["CALL", "PUT"])
+@pytest.mark.parametrize("missing", [False, True])
+async def test_only_trend_controls_exit_on_two_adjacent_completed_closes(side, missing):
+    is_call = side == "CALL"
+    direction = 1 if is_call else -1
+    signal = Signal("test", STAMP, side, 100, 100 - 2 * direction, 100 + 2 * direction, 15, "")
+    code = BOOK.code if is_call else "US.AMD261218P97500"
+    quote = replace(BOOK, code=code, side=side, strike=102.5 if is_call else 97.5)
+
+    def leg(key):
+        return {"plan": start_plan(2, targets=premium_targets(), policy=key)}
+
+    legs = {key: leg(key) for key in CONTROLS}
+    trade = dict(
+        symbol="AMD",
+        signal=signal_data(signal),
+        entry=2,
+        code=code,
+        entry_at=NOW.isoformat(),
+        breakout_level=100,
+        comparisons=legs,
+        **leg(PRIMARY),
+    )
+    state = {"trades": [trade]}
+    feed = AsyncMock(spec=FlowQuotes)
+    series = []
+    for i in (1, 3, 4, 5, 6, 7):
+        moment = STAMP + i * MINUTE
+        now = moment + timedelta(seconds=30)
+        # A missing minute, then a close exactly on the edge must both reset the count.
+        price = 100 if i == 4 else 100 - 0.1 * direction
+        series.append(Bar(moment, 100, 100.25, 99.75, price, 100))
+        stamp = now - MINUTE if i == 6 and missing else now
+        feed.quotes.return_value = {code: replace(quote, timestamp=stamp)}
+        await advance(
+            state,
+            {"AMD": series},
+            PollQuotes(feed),
+            now,
+            CLOSE,
+            weighted=True,
+            quotes_only=True,
+            budgeted=True,
+        )
+        assert "reason" not in trade
+        for key, child in legs.items():
+            if i < 6 or key not in ("combo20", "trend20"):
+                assert "reason" not in child
+            else:
+                assert child["reason"] == "REVERSAL"
+                assert child["trigger"] == (STAMP + 6 * MINUTE).isoformat()
+                if missing:
+                    assert "exit" not in child and (i == 6 or child["unpriced"])
+                else:
+                    assert child["exit"] == quote.bid
+    finish(state)
+    assert trade["unpriced"] and not needs_quotes(trade)
+    assert legs["base20"]["unpriced"]
+    assert bool(legs["trend20"].get("unpriced")) == missing
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("direction", [1, -1])
+@pytest.mark.parametrize(
+    "mode,score,reason",
+    [
+        ("clear", 80, "CONFIRMED"),
+        ("weak", 40, "WEAK_SCORE"),
+        ("gap", None, "NO_SCORE"),
+        ("lost", 80, "LOST_BREAKOUT"),
+        ("late", 80, "TOO_LATE"),
+        ("thin", 80, "RISK_OR_BOOK"),
+        ("jump", 80, "RISK_OR_BOOK"),
+        ("wide", 80, "RISK_OR_BOOK"),
+        ("invalidated", None, "SL"),
+    ],
+)
+async def test_drawdown_decision_is_silent_one_time_and_causal(direction, mode, score, reason):
+    side = "CALL" if direction == 1 else "PUT"
+    signal = Signal(
+        "trend",
+        STAMP,
+        side,
+        100 + 0.7 * direction,
+        100 - direction,
+        100 + 3 * direction,
+        4 if mode == "late" else 15,
+        "",
+    )
+    code = BOOK.code if direction == 1 else "US.AMD261218P97500"
+    quote = replace(
+        BOOK,
+        code=code,
+        side=side,
+        strike=100 + 2.5 * direction,
+        bid=0.70,
+        ask=0.71,
+        timestamp=NOW + MINUTE + timedelta(seconds=24),
+    )
+
+    def leg(key):
+        return {"plan": start_plan(1, targets=premium_targets(), policy=key)}
+
+    controls = {key: leg(key) for key in CONTROLS}
+    edge = 100 + direction * (1.5 if mode == "lost" else 0.3)
+    trade = dict(
+        symbol="AMD",
+        signal=signal_data(signal),
+        entry=1,
+        code=code,
+        entry_at=NOW.isoformat(),
+        breakout_level=edge,
+        comparisons=controls,
+        **leg(PRIMARY),
+    )
+    state = {"trades": [trade]}
+    bars = series(both=True)["AMD"]
+    bars[-1] = Bar(STAMP, 100, 100.8, 99.2, 100 + 0.7 * direction, 1700)
+    start = 100 + direction * 0.65
+    end = 100 + direction * (0.15 if mode == "weak" else 1.4)
+    bars.append(
+        Bar(STAMP + MINUTE, start, max(start, end) + 0.05, min(start, end) - 0.05, end, 4500)
+    )
+    if mode == "gap":
+        del bars[10]
+    if mode == "invalidated":
+        bars[-1] = replace(bars[-1], high=102, low=98)
+    if mode == "thin":
+        quote = replace(quote, ask_size=2)
+    if mode == "jump":
+        quote = replace(quote, bid=0.65, ask=0.66)
+    if mode == "wide":
+        quote = replace(quote, ask=0.78)
+    feed = AsyncMock(spec=FlowQuotes)
+
+    async def tick(q):
+        feed.quotes.return_value = {code: q}
+        await advance(
+            state,
+            {"AMD": bars},
+            PollQuotes(feed),
+            q.timestamp,
+            CLOSE,
+            weighted=True,
+            plan=TREND,
+            quotes_only=True,
+            budgeted=True,
+        )
+
+    await tick(quote)
+    candidate = controls["score30"]
+    assert trade["exit"] == controls["base30"]["exit"] == quote.bid
+    assert not trade["plan"]["added"] and not controls["base30"]["plan"]["added"]
+    if mode == "invalidated":
+        assert candidate["reason"] == "SL" and "decision" not in candidate
+        return
+    decision = candidate["decision"]
+    assert (decision["score"], decision["reason"]) == (score, reason)
+    if mode != "clear":
+        assert decision["action"] == "EXIT" and candidate["exit"] == quote.bid
+        return
+    assert decision["action"] == "ADD" and "reason" not in candidate
+    p = candidate["plan"]
+    assert p["spent"] == 513 and p["added_qty"] == 3 and p["sl"] == 0.68
+    assert p["spent"] - p["sl"] * 600 == pytest.approx(0.35 * 300)
+    await tick(quote)
+    assert len(p["events"]) == 1
+    await tick(replace(quote, timestamp=quote.timestamp + timedelta(seconds=8), bid=0.68))
+    assert candidate["exit"] == 0.68 and len(p["events"]) == 1 and not needs_quotes(trade)
+
+
+@pytest.mark.asyncio
+async def test_incomplete_control_records_do_not_block_live_exit(desk):
+    desk.feed.bars.return_value = series(both=True)
+    await desk.start().tick(NOW)
+    state = await desk.read()
+    [trade] = state["trades"]
+    trade["comparisons"].update(broken={}, base20=None, trail20={"plan": {}})
+    now = NOW + timedelta(seconds=30)
+    desk.feed.quotes.return_value = {BOOK.code: replace(BOOK, timestamp=now, bid=1.59, ask=1.60)}
+    await advance(
+        state, {}, PollQuotes(desk.feed), now, CLOSE, weighted=True, quotes_only=True, budgeted=True
+    )
+    assert trade["reason"] == "PREMIUM_SL" and trade["exit"] == 1.59
+    assert trade["comparisons"]["broken"]["unpriced"]
+    assert trade["comparisons"]["trail20"]["unpriced"]
+    finish(state)
+    assert not needs_quotes(trade)
 
 
 @pytest.mark.asyncio
@@ -248,11 +488,11 @@ async def test_shared_plan_entry_add_tp1_and_stop_are_each_published_once(desk, 
 
     trade, tp = await poll(later + timedelta(seconds=8), 1.25, 1.27, "plan0_1", "TP1")
     plan = trade["plan"]
-    assert plan["remaining"] == 3 and plan["sl"] == 1.04
+    assert plan["remaining"] == 3 and plan["sl"] == 1.0625  # Peak × 85% beats breakeven.
     assert "减 2 张" in tp.description and "余 3 张" in tp.description
 
     trade, close = await poll(later + timedelta(seconds=16), 1.03, 1.05, "exit0", "离场")
-    assert trade["reason"] == "PREMIUM_SL" and trade["exit"] == 1.03
+    assert trade["reason"] == "TRAIL_SL" and trade["exit"] == 1.03
     assert "SL" in close.description and "+3.00%" in close.description
     plan = trade["plan"]
     assert plan["remaining"] == 0 and plan["exit_qty"] == 3
@@ -430,7 +670,7 @@ def test_channel_alerts_require_separate_opt_in_and_do_not_unlock_execution(monk
         ("2699", 300, 539.8, 0, False),
         ("2700", 300, 540, 2, False),  # The first entry exactly reaches the target.
         ("3000", 300, 600, 2, True),
-        ("5000", 500, 1000, 2, True),
+        ("5000", 500, 1000, 2, False),  # Two more contracts cost more than the first two.
         ("6000", 600, 1200, 3, True),  # Round the first entry up, not down.
     ],
 )

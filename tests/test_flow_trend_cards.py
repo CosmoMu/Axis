@@ -12,11 +12,13 @@ from app.bot.flow_delivery import (
     deliver,
     find_delivery,
     plan_card,
+    tracking_card,
     trade_card,
     trend_daily_card,
     trend_trade_card,
 )
 from app.services.flow import signal_data
+from app.services.flow_plan import premium_targets, start_plan
 from app.services.flow_strategy import Signal
 from app.services.trading_calendar import ET
 
@@ -76,6 +78,49 @@ def test_real_notice_is_compact_and_excludes_simulation(render):
     loss = render(priced(exit=1.75, net=-27, reason="SL"), closed=True)
     assert "失效位" in loss.description and "-12.50%" in loss.description
     assert loss.colour != end.colour
+
+
+@pytest.mark.parametrize("render", [trade_card, trend_trade_card])
+def test_risk20_notice_is_stable_while_tracker_shows_current_sl(render):
+    plan = start_plan(1.0, targets=premium_targets(), policy="risk20")
+    trade = dict(sample(), entry=1.0, plan=plan, comparisons={"base25": {"sl": 0.75}})
+    state = dict(trades=[trade], receipts={"entry0": 123})
+    original = render(trade, shared=True)
+    assert "初始 SL $0.80（−20%）" in original.description
+    summary = original.fields[0].value
+    assert "失效 $100.00（触及即提醒离场）" in summary
+    assert "浮盈达 10%" in summary and "最高买一 × 85%，只升不降" in summary
+    assert "顺势加仓一次 · 合计目标 $500.00" in summary
+    assert "追加权利金不超过首笔" in summary and "新均价的 90%" in summary
+    initial = tracking_card(DAY, state, {}, STAMP, {})
+    assert "SL $0.80" in initial.fields[0].value and "移动 SL" not in initial.fields[0].value
+
+    plan.update(can_add=False, spent=520, basis=1.04, remaining=3, sl=1.19, trail_active=True)
+    assert render(trade, shared=True).to_dict() == original.to_dict()
+    current = tracking_card(DAY, state, {}, STAMP, {})
+    assert "移动 SL $1.19" in current.fields[0].value
+    for card in (original, current):
+        assert all(x not in str(card.to_dict()) for x in ("risk20", "base25", "$0.75"))
+
+
+def test_risk20_no_add_and_tp1_do_not_promise_a_lower_stop():
+    plan = start_plan(2.50, targets=premium_targets(), policy="risk20")
+    trade = dict(sample(), entry=2.50, plan=plan)
+    summary = trade_card(trade).fields[0].value
+    assert "仅首笔 · 不加仓" in summary and "合计目标" not in summary
+    event = dict(
+        action="TP1",
+        qty=1,
+        remaining=1,
+        price=3.20,
+        basis=2.50,
+        sl=2.72,
+        at=(STAMP + timedelta(minutes=2)).isoformat(),
+    )
+    tp = plan_card(trade, event, trend=True, shared=False)
+    assert "SL → $2.72" in tp.description and "SL 不低于参考均价" in tp.fields[0].value
+    legacy = plan_card(sample(), event, trend=True, shared=False)
+    assert "SL 上移至参考均价" in legacy.fields[0].value
 
 
 @pytest.mark.parametrize("render", [trade_card, trend_trade_card])

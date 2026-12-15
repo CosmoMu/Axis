@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta
@@ -23,7 +24,16 @@ from app.integrations.flow_quotes import (
     selection_note,
     target_costs,
 )
-from app.services.flow_plan import PremiumTargets, premium_targets, start_plan, step_plan
+from app.services.flow_plan import (
+    CONTROLS,
+    POLICIES,
+    PRIMARY,
+    PremiumTargets,
+    premium_targets,
+    start_plan,
+    step_plan,
+    try_drawdown_add,
+)
 from app.services.flow_strategy import (
     COOLDOWN_MINUTES,
     MAX_LOSSES,
@@ -35,8 +45,9 @@ from app.services.flow_strategy import (
     equity_cost_ok,
     exit_check,
 )
-from app.services.flow_weighted import ACTIVE, TREND, Plan, detect_weighted
+from app.services.flow_weighted import ACTIVE, TREND, Plan, continuation_score, detect_weighted
 
+logger = logging.getLogger(__name__)
 RULE = "trend"
 MINUTE = timedelta(minutes=1)
 PROXY_MINUTES = 15
@@ -47,6 +58,7 @@ EXIT_LABELS = {
     "SL": "标的触及失效位",
     "TIME": "达到跟踪时限",
     "PREMIUM_SL": "期权买一触及 SL",
+    "TRAIL_SL": "期权买一触及移动 SL",
     "TP_FINAL": "期权买一触及最终止盈位",
     "CLOSE": "收盘前退出",
     "GAP": "ETF 数据中断",
@@ -139,8 +151,20 @@ def _advance_proxy(trade: dict, bars: list[Bar], now: datetime, close: datetime)
         trade.update(reason="GAP", exit_at=deadline.isoformat())
 
 
+def comparison_legs(trade: dict) -> dict[str, dict]:
+    """Bad or partial research records must not interrupt the live alert."""
+    saved = trade.get("comparisons")
+    if not isinstance(saved, dict):
+        return {}
+    return {key: leg for key, leg in saved.items() if isinstance(leg, dict)}
+
+
 def finish(state: dict) -> None:
     for trade in state["trades"]:
+        for leg in comparison_legs(trade).values():
+            if _open(leg):
+                leg.setdefault("reason", "CLOSE")
+                leg["unpriced"] = True
         if "exit_at" not in trade:
             if trade.get("proxy"):
                 signal = restore_signal(trade)
@@ -200,6 +224,148 @@ def _book_ok(
     )
 
 
+def needs_quotes(trade: dict) -> bool:
+    """An alternative can outlive the public trade without keeping the public card open."""
+    if trade.get("proxy"):
+        return False
+    if _open(trade) and ("reason" in trade or ("plan" in trade and not trade.get("missed_entry"))):
+        return True
+    return not trade.get("missed_entry") and any(
+        _open(leg) for leg in comparison_legs(trade).values()
+    )
+
+
+def _open(leg: dict) -> bool:
+    return "exit_at" not in leg and not leg.get("unpriced")
+
+
+def _start_comparisons(trade: dict, targets: PremiumTargets, series: list[Bar]) -> None:
+    prior = series[-21:-1]
+    direction = trade["signal"]["direction"]
+    controls = {}
+    for key in CONTROLS:
+        if POLICIES[key].reversal and len(prior) != 20:
+            continue
+        controls[key] = {"plan": start_plan(trade["entry"], targets=targets, policy=key)}
+    if len(prior) == 20:
+        trade["breakout_level"] = (
+            max(b.high for b in prior) if direction == "CALL" else min(b.low for b in prior)
+        )
+    trade["comparisons"] = controls
+
+
+def _due(
+    leg: dict,
+    signal: Signal,
+    recent: list[Bar],
+    minute: datetime,
+    close: datetime,
+    strict: bool,
+    edge: float | None,
+) -> bool:
+    """Latch each exit before requesting the book. Never price a missed minute later."""
+    if "reason" not in leg:
+        previous = None
+        for bar in recent:
+            if bar.ts <= signal.ts:
+                continue
+            result = exit_check(signal, bar)
+            if result:
+                leg.update(reason=result[1], trigger=bar.ts.isoformat())
+                break
+            if edge is not None:
+                failed = bar.close < edge if signal.direction == "CALL" else bar.close > edge
+                if failed and previous == bar.ts - MINUTE:
+                    leg.update(reason="REVERSAL", trigger=bar.ts.isoformat())
+                    break
+                previous = bar.ts if failed else None
+        if "reason" not in leg and minute >= _signal_deadline(signal, close):
+            trigger = _signal_deadline(signal, close) if strict else minute
+            leg.update(
+                reason="CLOSE" if minute >= close - 2 * MINUTE else "TIME",
+                trigger=trigger.isoformat(),
+            )
+    if "reason" in leg and strict and minute != datetime.fromisoformat(leg["trigger"]):
+        leg["unpriced"] = True
+        return False
+    return True
+
+
+def _observe(
+    leg: dict,
+    trade: dict,
+    quote: OptionQuote,
+    confirmed: bool,
+    quotes_only: bool,
+) -> None:
+    if "reason" not in leg:
+        if quote.timestamp <= datetime.fromisoformat(trade["entry_at"]):
+            return
+        reason = step_plan(leg["plan"], quote, confirmed=confirmed)
+        if not reason:
+            return
+        leg.update(reason=reason, trigger=quote.timestamp.isoformat())
+    if quote.timestamp >= datetime.fromisoformat(leg["trigger"]):
+        leg.update(exit_at=quote.timestamp.isoformat(), exit=quote.bid)
+        if quotes_only:
+            leg["exit_ask"] = quote.ask
+        else:
+            leg["net"] = round((quote.bid - trade["entry"]) * OPTION_MULTIPLIER - ROUND_TRIP_FEE, 2)
+
+
+def _review_drawdown(
+    leg: dict,
+    trade: dict,
+    quote: OptionQuote,
+    signal: Signal,
+    recent: list[Bar],
+    plan: Plan,
+    close: datetime,
+) -> bool:
+    """One decision at the original 30% stop. Never wait for a future recovery bar."""
+    if "reason" in leg or "decision" in leg:
+        return False
+    p = leg["plan"]
+    if (
+        p.get("policy") != "score30"
+        or p["added"]
+        or p["stage"]
+        or quote.bid > p["initial_sl"]
+        or quote.timestamp <= datetime.fromisoformat(p["last_at"] or trade["entry_at"])
+    ):
+        return False
+    minute = quote.timestamp.replace(second=0, microsecond=0)
+    score = continuation_score(recent, signal, minute, plan)
+    direction = 1 if signal.direction == "CALL" else -1
+    if score is None or "breakout_level" not in trade:
+        reason = "NO_SCORE"
+    elif score < plan.minimum:
+        reason = "WEAK_SCORE"
+    elif direction * (recent[-1].close - trade["breakout_level"]) <= 0:
+        reason = "LOST_BREAKOUT"
+    elif quote.timestamp >= _signal_deadline(signal, close) - 3 * MINUTE:
+        reason = "TOO_LATE"
+    elif not try_drawdown_add(p, quote):
+        reason = "RISK_OR_BOOK"
+    else:
+        reason = "CONFIRMED"
+    added = reason == "CONFIRMED"
+    leg["decision"] = dict(
+        at=quote.timestamp.isoformat(),
+        score=score,
+        action="ADD" if added else "EXIT",
+        reason=reason,
+        bid=quote.bid,
+        ask=quote.ask,
+    )
+    return added
+
+
+def _comparison_failed(leg: dict, exc: Exception) -> None:
+    leg.update(unpriced=True, reason="COMPARISON_FAILED")
+    logger.warning("event=flow_comparison_failed error_type=%s", type(exc).__name__)
+
+
 async def advance(
     state: dict,
     bars: dict[str, list[Bar]],
@@ -236,54 +402,52 @@ async def advance(
     fresh = {s: b for s, b in bars.items() if s in SYMBOLS and b and b[-1].ts == minute}
     seen = state.setdefault("seen", {})
     state["coverage"] = sorted(fresh)
-    # Latch the first exit even if a later bar recovers or the option quote is missing.
+    # Poll each contract once for all eligible variants. A completed public outcome
+    # never gets overwritten by an alternative's later quote or exit.
     pending = []
     for trade in trades:
-        if "exit_at" in trade or trade.get("unpriced"):
-            continue
         if trade.get("proxy"):
-            _advance_proxy(trade, fresh.get(trade["symbol"], []), now, close)
+            if _open(trade):
+                _advance_proxy(trade, fresh.get(trade["symbol"], []), now, close)
+            continue
+        if not _open(trade) and not needs_quotes(trade):
             continue
         signal = restore_signal(trade)
-        if "reason" not in trade:
-            for bar in fresh.get(trade["symbol"], []):
-                if bar.ts <= signal.ts:
+        recent = fresh.get(trade["symbol"], [])
+        active = []
+        if (
+            _open(trade)
+            and _due(trade, signal, recent, minute, close, strict_book, None)
+            and (
+                "reason" in trade
+                or (budgeted and trade.get("plan") and not trade.get("missed_entry"))
+            )
+        ):
+            active.append(trade)
+        if budgeted and not trade.get("missed_entry"):
+            for key, leg in comparison_legs(trade).items():
+                if not _open(leg):
                     continue
-                result = exit_check(signal, bar)
-                if result:
-                    trade.update(reason=result[1], trigger=bar.ts.isoformat())
-                    break
-            if "reason" not in trade and (
-                minute >= close - 2 * MINUTE or minute >= signal.ts + signal.max_minutes * MINUTE
-            ):
-                trade.update(
-                    reason="CLOSE" if minute >= close - 2 * MINUTE else "TIME",
-                    trigger=(
-                        _signal_deadline(signal, close) if strict_book else minute
-                    ).isoformat(),
-                )
-        if "reason" in trade:
-            # Recovered bars may identify an old exit. A later book cannot price
-            # that historical decision, even when the current snapshot is fresh.
-            if strict_book and minute != datetime.fromisoformat(trade["trigger"]):
-                trade["unpriced"] = True
-                continue
-            pending.append(trade)
-        elif budgeted and trade.get("plan") and not trade.get("missed_entry"):
-            pending.append(trade)
+                try:
+                    edge = trade["breakout_level"] if POLICIES[key].reversal else None
+                    if _due(leg, signal, recent, minute, close, True, edge):
+                        active.append(leg)
+                except Exception as exc:
+                    _comparison_failed(leg, exc)
+        if active:
+            pending.append((trade, signal, recent, active))
     if pending:
-        quotes = await feed.quotes([t["code"] for t in pending], now)
-        for trade in pending:
+        quotes = await feed.quotes(list(dict.fromkeys(t["code"] for t, *_ in pending)), now)
+        for trade, signal, recent, active in pending:
             quote = quotes.get(trade["code"])
-            if (
+            if not quote or (
                 strict_book
-                and quote
                 and (
                     quote.code != trade["code"]
                     or not _book_ok(
                         quote,
                         trade["symbol"],
-                        restore_signal(trade),
+                        signal,
                         now,
                         close,
                         exiting=True,
@@ -292,34 +456,24 @@ async def advance(
                 )
             ):
                 continue
-            if not quote:
-                continue
-            if "reason" not in trade:
-                if quote.timestamp <= datetime.fromisoformat(trade["entry_at"]):
-                    continue
-                signal = restore_signal(trade)
-                recent = fresh.get(trade["symbol"])
-                # Adds need a later closed bar in the breakout direction, not just a wider spread.
-                direction = 1 if signal.direction == "CALL" else -1
-                confirmed = bool(
-                    recent
-                    and recent[-1].ts > signal.ts
-                    and now < _signal_deadline(signal, close) - 3 * MINUTE
-                    and direction * (recent[-1].close - signal.reference)
-                    >= 0.25 * abs(signal.reference - signal.stop)
-                )
-                reason = step_plan(trade["plan"], quote, confirmed=confirmed)
-                if not reason:
-                    continue
-                trade.update(reason=reason, trigger=quote.timestamp.isoformat())
-            if quote.timestamp >= datetime.fromisoformat(trade["trigger"]):
-                trade.update(exit_at=quote.timestamp.isoformat(), exit=quote.bid)
-                if quotes_only:
-                    trade["exit_ask"] = quote.ask
+            direction = 1 if signal.direction == "CALL" else -1
+            confirmed = bool(
+                recent
+                and recent[-1].ts > signal.ts
+                and now < _signal_deadline(signal, close) - 3 * MINUTE
+                and direction * (recent[-1].close - signal.reference)
+                >= 0.25 * abs(signal.reference - signal.stop)
+            )
+            for leg in active:
+                if leg is trade:
+                    _observe(leg, trade, quote, confirmed, quotes_only)
                 else:
-                    trade["net"] = round(
-                        (quote.bid - trade["entry"]) * OPTION_MULTIPLIER - ROUND_TRIP_FEE, 2
-                    )
+                    try:
+                        if _review_drawdown(leg, trade, quote, signal, recent, plan, close):
+                            continue
+                        _observe(leg, trade, quote, confirmed, True)
+                    except Exception as exc:
+                        _comparison_failed(leg, exc)
     if minute >= close - 5 * MINUTE or now.second > 25:
         return
     for symbol, series in fresh.items():
@@ -403,9 +557,13 @@ async def advance(
             trade["entry_bid"] = quote.bid
         if budgeted:
             try:
-                trade["plan"] = start_plan(quote.ask, targets=targets)
+                trade["plan"] = start_plan(quote.ask, targets=targets, policy=PRIMARY)
                 trade["selection_note"] = selection_note(quote)
             except ValueError:
                 _skip(state, "无符合预算与行情要求的合约")
                 continue
+            try:
+                _start_comparisons(trade, targets, series)
+            except Exception as exc:
+                logger.warning("event=flow_controls_unavailable error_type=%s", type(exc).__name__)
         trades.append(trade)

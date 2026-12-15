@@ -14,6 +14,31 @@ _ADD_CAP = Decimal("1.15")
 
 
 @dataclass(frozen=True, slots=True)
+class ExitPolicy:
+    initial_loss: int = 20
+    limit_add: bool = False
+    early_trail: bool = False
+    reversal: bool = False
+    no_add: bool = False
+
+
+# Version keys are persisted for the lifetime of an alert. Never reinterpret an old plan.
+PRIMARY = "risk20"
+POLICIES = {
+    PRIMARY: ExitPolicy(limit_add=True, early_trail=True),
+    "base20": ExitPolicy(),
+    "base25": ExitPolicy(initial_loss=25),
+    "base30": ExitPolicy(initial_loss=30),
+    "score30": ExitPolicy(initial_loss=30),
+    "trend20": ExitPolicy(reversal=True),
+    "trail20": ExitPolicy(early_trail=True),
+    "combo20": ExitPolicy(reversal=True, early_trail=True),
+    "no_add": ExitPolicy(no_add=True),
+}
+CONTROLS = tuple(k for k in POLICIES if k != PRIMARY)
+
+
+@dataclass(frozen=True, slots=True)
 class PremiumTargets:
     """Dollar targets at entry and after scaling in, never two independent spends."""
 
@@ -38,7 +63,7 @@ def premium_targets(reference_equity_usd: Decimal | None = None) -> PremiumTarge
     )
 
 
-def start_plan(ask: float, *, targets: PremiumTargets) -> dict:
+def start_plan(ask: float, *, targets: PremiumTargets, policy: str | None = None) -> dict:
     """Take just enough whole contracts to meet the entry target."""
     try:
         price = Decimal(str(ask))
@@ -61,8 +86,19 @@ def start_plan(ask: float, *, targets: PremiumTargets) -> dict:
     allowance = gap + cost * _ADD_CAP
     if targets.equity is not None:
         allowance = min(allowance, targets.equity - spent)
-    can_add = gap > 0 and allowance >= max(gap, cost * Decimal("1.08"))
+    rules = POLICIES[policy or "base20"]
+    if rules.limit_add:
+        # 10% of the combined premium cannot exceed 20% of the initial premium.
+        allowance = min(allowance, spent)
+    minimum_units = math.ceil(gap / (cost * _ADD_CAP)) if rules.limit_add else 1
+    can_add = (
+        not rules.no_add
+        and gap > 0
+        and allowance >= max(gap, minimum_units * cost * Decimal("1.08"))
+    )
+    initial_sl = float(price * (100 - rules.initial_loss) / 100)
     return {
+        **({"policy": policy, "initial_sl": initial_sl} if policy else {}),
         "entry_target": float(targets.entry),
         "total_target": float(targets.total),
         "conditional": targets.equity is None,
@@ -73,7 +109,7 @@ def start_plan(ask: float, *, targets: PremiumTargets) -> dict:
         "initial_ask": float(price),
         "basis": float(price),
         "spent": float(spent),
-        "sl": float(price * Decimal("0.80")),
+        "sl": initial_sl,
         "peak": None,
         "stage": 0,
         "can_add": can_add,
@@ -102,6 +138,43 @@ def _add_quantity(plan: dict, quote: OptionQuote, spent: Decimal, ask: Decimal) 
     return qty
 
 
+def try_drawdown_add(plan: dict, quote: OptionQuote) -> bool:
+    """Only the score30 control may trade its initial stop for a single, bounded add."""
+    if (
+        plan.get("policy") != "score30"
+        or not plan["can_add"]
+        or plan["stage"]
+        or plan["added"]
+        or not plan["remaining"]
+        or not entry_spread_ok(quote)
+        or quote.bid > plan["initial_sl"]
+        or quote.ask < 0.50
+    ):
+        return False
+    spent = Decimal(str(plan["spent"]))
+    ask = Decimal(str(quote.ask))
+    qty = _add_quantity(plan, quote, spent, ask)
+    extra = qty * ask * _MULTIPLIER
+    if not qty or extra > spent:
+        return False
+    units = (plan["qty"] + qty) * _MULTIPLIER
+    # Retain at most another five percentage points of the original premium at risk.
+    floor = (spent + extra - spent * Decimal("0.35")) / units
+    if Decimal(str(quote.bid)) <= floor:
+        return False
+    plan.update(
+        last_at=quote.timestamp.isoformat(),
+        added=True,
+        added_qty=qty,
+        remaining=plan["remaining"] + qty,
+        basis=float((spent + extra) / units),
+        spent=float(spent + extra),
+        sl=float(floor),
+    )
+    _record(plan, "ADD", qty, ask)
+    return True
+
+
 def _record(plan: dict, action: str, qty: int, price: Decimal) -> None:
     plan["can_add"] = False
     plan["events"].append(
@@ -128,15 +201,24 @@ def step_plan(plan: dict, quote: OptionQuote, *, confirmed: bool) -> str | None:
         return None
     if plan["last_at"] and quote.timestamp <= datetime.fromisoformat(plan["last_at"]):
         return None
-    plan["last_at"] = quote.timestamp.isoformat()
-    plan["peak"] = max(plan["peak"] or 0, quote.bid)
     bid, ask = Decimal(str(quote.bid)), Decimal(str(quote.ask))
     sl = Decimal(str(plan["sl"]))
+    plan["last_at"] = quote.timestamp.isoformat()
     if bid <= sl:
-        return _close(plan, "PREMIUM_SL")
+        return _close(plan, "TRAIL_SL" if plan.get("trail_sl") == plan["sl"] else "PREMIUM_SL")
 
+    plan["peak"] = max(plan["peak"] or 0, quote.bid)
     initial = Decimal(str(plan["initial_ask"]))
     spent = Decimal(str(plan["spent"]))
+    units = _MULTIPLIER * (plan["qty"] + plan.get("added_qty", int(plan["added"])))
+    if POLICIES[plan.get("policy", "base20")].early_trail and (
+        plan.get("trail_active") or bid * units >= spent * Decimal("1.10")
+    ):
+        plan["trail_active"] = True
+        trail = Decimal(str(plan["peak"])) * Decimal("0.85")
+        if trail > sl:
+            sl = trail
+            plan["sl"] = plan["trail_sl"] = float(sl)
     if (
         plan["can_add"]
         and confirmed
@@ -159,7 +241,6 @@ def step_plan(plan: dict, quote: OptionQuote, *, confirmed: bool) -> str | None:
         return None
 
     # Use total premium before reductions to avoid rounding a repeating average.
-    units = _MULTIPLIER * (plan["qty"] + plan.get("added_qty", int(plan["added"])))
     if plan["stage"] == 2:
         plan["sl"] = float(max(sl, bid * Decimal("0.85")))
         return None
