@@ -36,6 +36,8 @@ class ShortTermTrackingCog(commands.Cog):
         self.service = service
         self.guild_id = guild_id
         self.tracking_loop.change_interval(seconds=poll_seconds)
+
+    async def cog_load(self) -> None:
         self.tracking_loop.start()
 
     def cog_unload(self) -> None:

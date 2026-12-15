@@ -39,6 +39,8 @@ class DailyResultsReviewCog(commands.Cog):
         self.owner_user_id = owner_user_id
         self.draft_delay_minutes = draft_delay_minutes
         self._registered: set[uuid.UUID] = set()
+
+    async def cog_load(self) -> None:
         self.results_loop.start()
 
     def cog_unload(self) -> None:

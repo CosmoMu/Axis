@@ -106,6 +106,8 @@ class CardReviewCog(commands.Cog):
         self.owner_user_id = owner_user_id
         self._views_registered = False
         self._review_artifacts: dict[uuid.UUID, tuple[int, TradePlanArtifact]] = {}
+
+    async def cog_load(self) -> None:
         self.review_queue.start()
         self.publication_queue.start()
 

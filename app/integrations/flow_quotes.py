@@ -9,7 +9,7 @@ import threading
 from collections import deque
 from collections.abc import Callable
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from time import monotonic
@@ -40,6 +40,7 @@ class OptionQuote:
     side: str
     delta: float | None = None
     theta: float | None = None
+    received_at: datetime | None = field(default=None, compare=False)
 
 
 def entry_spread_ok(quote: OptionQuote) -> bool:
@@ -283,8 +284,37 @@ class FlowQuotes:
                             *wanted[code],
                             delta=_optional_greek(row.get("option_delta")),
                             theta=_optional_greek(row.get("option_theta")),
+                            received_at=received,
                         )
                 return result
             except Exception:
                 self._disconnect()
                 return {}
+
+
+class PollQuotes:
+    """Reuse an option book only across strategies in this one scheduler poll."""
+
+    def __init__(self, source: FlowQuotes):
+        self.source = source
+        self._books: dict[tuple[datetime, str], OptionQuote | None] = {}
+
+    async def select(
+        self, symbol: str, side: str, spot: float, now: datetime
+    ) -> OptionQuote | None:
+        try:
+            code = contract_code(symbol, side, spot, _local(now).date())
+        except (ValueError, InvalidOperation, MarketDataProviderError):
+            return None
+        key = now, code
+        if key not in self._books:
+            self._books[key] = await self.source.select(symbol, side, spot, now)
+        return self._books[key]
+
+    async def quotes(self, codes: list[str], now: datetime) -> dict[str, OptionQuote]:
+        missing = [code for code in dict.fromkeys(codes) if (now, code) not in self._books]
+        if missing:
+            replies = await self.source.quotes(missing, now)
+            for code in missing:
+                self._books[now, code] = replies.get(code)
+        return {code: book for code in codes if (book := self._books[now, code]) is not None}

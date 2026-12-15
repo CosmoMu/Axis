@@ -38,6 +38,8 @@ class DailySummaryCog(commands.Cog):
         self.schedule_hhmm = schedule_hhmm
         self.tracking_service = tracking_service
         self.publish_legacy_results = publish_legacy_results
+
+    async def cog_load(self) -> None:
         self.publish_summaries.start()
 
     def cog_unload(self) -> None:

@@ -65,6 +65,7 @@ class Plan:
 
 
 ACTIVE = Plan("first", "impulse", 65, 15)  # frozen selection for private simulation
+TREND = Plan("trend", "impulse", 65, 15)  # independent owner-only option simulation
 
 
 @dataclass(frozen=True)

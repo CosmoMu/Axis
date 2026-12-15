@@ -5,12 +5,13 @@ from __future__ import annotations
 from collections import Counter
 from datetime import date, datetime, timedelta
 from io import BytesIO
+from math import fsum, isfinite
 
 import discord
 
 from app.bot.flow_cards import _et
 from app.integrations.flow_quotes import ETF_FUTURES, SYMBOLS
-from app.services.flow import EXIT_LABELS, restore_signal
+from app.services.flow import EXIT_LABELS, OPTION_MULTIPLIER, ROUND_TRIP_FEE, restore_signal
 from app.services.flow_strategy import _close
 from app.services.flow_weighted import ACTIVE
 
@@ -237,8 +238,175 @@ def daily_card(day: date, state: dict) -> discord.Embed:
     return card
 
 
+_TREND_LABEL = "区间突破动量 · 期权模拟"
+_TREND_FOOTER = (
+    f"AXIS · 每笔 1 张 · 往返费用 ${ROUND_TRIP_FEE:g} · 净收益率按入场权利金计算 · 未向券商下单"
+)
+
+
+def _trend_priced(trade: dict) -> bool:
+    return (
+        not trade.get("unpriced")
+        and bool(trade.get("exit_at"))
+        and all(
+            value is not None and isfinite(value)
+            for value in (trade.get("entry"), trade.get("exit"), trade.get("net"))
+        )
+        and trade["entry"] > 0
+        and trade["exit"] > 0
+    )
+
+
+def _trend_pnl(trade: dict) -> str:
+    # The ledger already deducts the round-trip fee. Do not charge it twice.
+    net = trade["net"]
+    rate = net / (OPTION_MULTIPLIER * trade["entry"])
+    return f"{net:+,.2f} 美元 · {rate:+.2%}"
+
+
+def trend_trade_card(trade: dict, *, closed: bool = False) -> discord.Embed:
+    """One option on actual quotes, with the price and outcome before the signal details."""
+    if trade.get("proxy"):
+        raise ValueError("Trend requires an option quote")
+    signal = restore_signal(trade)
+    entry = _et(datetime.fromisoformat(trade["entry_at"]))
+    priced = closed and _trend_priced(trade)
+    action = "模拟入场"
+    line = f"1 张 · 卖一 **${trade['entry']:.2f}** · {entry:%H:%M:%S} ET"
+    if closed:
+        if priced:
+            action = "模拟离场"
+            end = _et(datetime.fromisoformat(trade["exit_at"]))
+            line = (
+                f"1 张 · 买一 **${trade['exit']:.2f}** · {end:%H:%M:%S} ET\n"
+                f"净盈亏 **{_trend_pnl(trade)}**"
+            )
+        elif trade.get("unpriced"):
+            action, line = "离场未定价", "离场时未取得有效买价，未计盈亏"
+        else:
+            action, line = "等待离场", "等待有效买价，暂未计盈亏"
+        reason = EXIT_LABELS[trade["reason"]]
+        if trade.get("trigger"):
+            stamp = _et(datetime.fromisoformat(trade["trigger"]))
+            reason = f"{stamp:%H:%M} {reason}"
+        line += f"\n{entry:%H:%M:%S} 卖一入场 ${trade['entry']:.2f} · {reason}"
+    else:
+        line += f"\n最长持有 {signal.max_minutes} 分钟，收盘前退出"
+    card = discord.Embed(
+        title=f"{action} · {trade['contract']}",
+        description=f"{line}\n{_TREND_LABEL} · {entry:%Y-%m-%d}",
+        colour=0xE98181 if priced and trade["net"] < 0 else 0x70D5B6,
+    )
+    reason = signal.reason.removeprefix("W1 · 区间突破 · ")
+    card.add_field(
+        name=f"{_et(signal.ts):%H:%M} 触发 · {trade['symbol']} ${signal.reference:,.2f}",
+        value=f"标的目标 ${signal.target:,.2f} · 失效位 ${signal.stop:,.2f}\n{reason}",
+        inline=False,
+    )
+    card.set_footer(text=_TREND_FOOTER)
+    return card
+
+
+def trend_daily_card(day: date, state: dict) -> discord.Embed:
+    """Only price delivered option entries from the separate trend ledger."""
+    receipts = state.get("receipts", {})
+    settled = []
+    missed = missing = 0
+    for index, trade in enumerate(state.get("trades", [])):
+        if trade.get("proxy"):
+            continue
+        receipt = receipts.get(f"entry{index}")
+        if trade.get("missed_entry") or type(receipt) is not int or receipt <= 0:
+            missed += 1
+        elif _trend_priced(trade):
+            settled.append(trade)
+        else:
+            missing += 1
+
+    count = len(settled)
+    wins = sum(t["net"] > 0 for t in settled)
+    losses = sum(t["net"] < 0 for t in settled)
+    total = fsum(t["net"] for t in settled)
+    amount = f"{total:+,.2f} 美元" if count else "—"
+    rate = f"{wins / count:.1%}" if count else "—"
+    card = discord.Embed(
+        title=f"{_TREND_LABEL} · 收盘",
+        description=(
+            f"净盈亏 **{amount}** · 胜率 **{rate}**\n"
+            f"已计 {count} 笔 · {wins} 胜 {losses} 负 {count - wins - losses} 平\n"
+            f"{day:%Y-%m-%d} ET · 卖一入场，买一离场"
+        ),
+        colour=0xE98181 if total < 0 else 0x70D5B6,
+    )
+    # Keep every block short enough for a mobile screen and Discord's field limit.
+    for start in range(0, count, 6):
+        rows = []
+        for t in settled[start : start + 6]:
+            opened = _et(datetime.fromisoformat(t["entry_at"]))
+            ended = _et(datetime.fromisoformat(t["exit_at"]))
+            rows.append(
+                f"**{t['contract']}** · {opened:%H:%M}–{ended:%H:%M}\n"
+                f"${t['entry']:.2f} → ${t['exit']:.2f} · {_trend_pnl(t)}"
+            )
+        card.add_field(
+            name=f"交易明细 {start + 1}–{start + len(rows)}",
+            value="\n\n".join(rows),
+            inline=False,
+        )
+    details = (
+        f"已检查 {state.get('observed', '—')}/{state.get('expected', '—')} 分钟"
+        f" · 行情不完整 {state.get('incomplete', 0)} 分钟\n"
+        f"未投递入场 {missed} 笔 · 未定价 {missing} 笔 · 报价筛除 {state.get('skipped', 0)} 次"
+    )
+    if state.get("errors"):
+        details += f"\n策略计算异常 {state['errors']} 分钟"
+    if state.get("skip_reasons"):
+        details += "\n" + " · ".join(
+            f"{name} {number}" for name, number in sorted(state["skip_reasons"].items())
+        )
+    card.add_field(name="行情与筛选", value=details, inline=False)
+    card.set_footer(text=_TREND_FOOTER)
+    return card
+
+
+async def owner_dm(bot: discord.Client, guild_id: int, owner_id: int) -> discord.DMChannel:
+    """Never use a guild channel as fallback. Administrators can see private guild rooms."""
+    guild = bot.get_guild(guild_id)
+    if not owner_id or not guild or guild.id != guild_id or guild.owner_id != owner_id:
+        raise PermissionError("FLOW owner mismatch")
+    channel = await bot.create_dm(discord.Object(id=owner_id))
+    if (
+        not isinstance(channel, discord.DMChannel)
+        or not bot.user
+        or channel.me.id != bot.user.id
+        or len(channel.recipients) != 1
+        or channel.recipients[0].id != owner_id
+        or channel.recipients[0].bot
+        or guild.owner_id != owner_id
+    ):
+        raise PermissionError("Invalid FLOW DM recipient")
+    return channel
+
+
+async def find_delivery(
+    channel: discord.TextChannel | discord.DMChannel, card: discord.Embed
+) -> discord.Message | None:
+    """Recover an acknowledged send after a lost database commit, without posting again."""
+    sender = channel.me if isinstance(channel, discord.DMChannel) else channel.guild.me
+    async for old in channel.history(limit=40):
+        if (
+            old.author.id == sender.id
+            and old.embeds
+            and old.embeds[0].title == card.title
+            and old.embeds[0].description == card.description
+            and old.embeds[0].to_dict().get("fields") == card.to_dict().get("fields")
+        ):
+            return old
+    return None
+
+
 async def deliver(
-    channel: discord.TextChannel,
+    channel: discord.TextChannel | discord.DMChannel,
     card: discord.Embed,
     *,
     image: bytes | None = None,
@@ -248,15 +416,8 @@ async def deliver(
     """Edit dashboards in place. Reconcile a lost receipt before creating a new message."""
     if existing:
         return await channel.get_partial_message(existing).edit(embed=card)
-    async for old in channel.history(limit=40):
-        if (
-            old.author.id == channel.guild.me.id
-            and old.embeds
-            and old.embeds[0].title == card.title
-            and old.embeds[0].description == card.description
-            and old.embeds[0].to_dict().get("fields") == card.to_dict().get("fields")
-        ):
-            return old
+    if matched := await find_delivery(channel, card):
+        return matched
     options = {"silent": True} if silent else {}
     if image:
         card.set_image(url="attachment://axis.png")

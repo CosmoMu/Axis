@@ -11,9 +11,13 @@ from typing import Any
 from app.integrations.flow_quotes import (
     ETF_FUTURES,
     MAX_ENTRY_SPREAD,
+    MAX_SNAPSHOT_AGE,
     SYMBOLS,
     FlowQuotes,
     OptionQuote,
+    PollQuotes,
+    _parse_contract,
+    contract_code,
     entry_spread_ok,
 )
 from app.services.flow_strategy import (
@@ -27,7 +31,7 @@ from app.services.flow_strategy import (
     equity_cost_ok,
     exit_check,
 )
-from app.services.flow_weighted import ACTIVE, detect_weighted
+from app.services.flow_weighted import ACTIVE, TREND, Plan, detect_weighted
 
 RULE = "trend"
 MINUTE = timedelta(minutes=1)
@@ -100,14 +104,14 @@ def option_hurdle(signal: Signal, quote: OptionQuote) -> str | None:
     return None
 
 
-def _proxy_deadline(signal: Signal, close: datetime) -> datetime:
+def _signal_deadline(signal: Signal, close: datetime) -> datetime:
     return min(signal.ts + signal.max_minutes * MINUTE, close - 2 * MINUTE)
 
 
 def _advance_proxy(trade: dict, bars: list[Bar], now: datetime, close: datetime) -> None:
     """Only ETF bars can resolve an alert. Replay a contiguous prefix after a restart."""
     signal = restore_signal(trade)
-    deadline = _proxy_deadline(signal, close)
+    deadline = _signal_deadline(signal, close)
     expected = signal.ts + MINUTE
     for bar in bars:
         if bar.ts <= signal.ts:
@@ -134,7 +138,7 @@ def finish(state: dict) -> None:
                 end = signal.ts + signal.max_minutes * MINUTE
                 close = _close(signal.ts.date())
                 if close:
-                    end = _proxy_deadline(signal, close)
+                    end = _signal_deadline(signal, close)
                 trade.update(reason="GAP", exit_at=end.isoformat())
                 continue
             trade.setdefault("reason", "CLOSE")
@@ -148,21 +152,60 @@ def _skip(state: dict, reason: str) -> None:
     reasons[reason] = reasons.get(reason, 0) + 1
 
 
+def _trend_book_ok(
+    quote: OptionQuote,
+    symbol: str,
+    signal: Signal,
+    now: datetime,
+    close: datetime,
+    *,
+    exiting: bool = False,
+) -> bool:
+    """Validate the original contract and the quote received inside this decision window."""
+    day = signal.ts.date()
+    if (
+        quote.code != contract_code(symbol, signal.direction, signal.reference, day)
+        or _parse_contract(quote.code, day)
+        != (quote.symbol, quote.expiry, quote.strike, quote.side)
+        or not 0 < quote.bid <= quote.ask < math.inf
+    ):
+        return False
+    # A request can finish after the poll started. Check both the OpenD receipt
+    # and the current poll so a cached book never remains valid indefinitely.
+    received = quote.received_at or now
+    stamp = quote.timestamp
+    minute = now.replace(second=0, microsecond=0)
+    deadline = minute + (MINUTE if exiting else timedelta(seconds=26))
+    return (
+        stamp.tzinfo is not None
+        and received.tzinfo is not None
+        and now.date() == day
+        and minute <= stamp <= received < min(deadline, close)
+        and max(received, now) - stamp <= MAX_SNAPSHOT_AGE
+    )
+
+
 async def advance(
     state: dict,
     bars: dict[str, list[Bar]],
-    feed: FlowQuotes,
+    feed: FlowQuotes | PollQuotes,
     now: datetime,
     close: datetime,
     *,
     weighted: bool = False,
+    plan: Plan = ACTIVE,
 ) -> None:
     """Advance once per completed minute, retry pending exits without inventing fills."""
     if state.get("finished"):
         return
     minute = now.replace(second=0, microsecond=0)
+    trend = plan == TREND
+    if plan != ACTIVE and not (weighted and trend):
+        raise ValueError("Unsupported option simulation plan")
     if weighted:
-        state["rule"] = ACTIVE.key
+        if state.get("rule", plan.key) != plan.key:
+            raise ValueError("Cannot mix option simulation plans")
+        state["rule"] = plan.key
     trades = state.setdefault("trades", [])
     if now >= close:
         finish(state)
@@ -173,7 +216,7 @@ async def advance(
     # Latch the first exit even if a later bar recovers or the option quote is missing.
     pending = []
     for trade in trades:
-        if "exit_at" in trade:
+        if "exit_at" in trade or trade.get("unpriced"):
             continue
         if trade.get("proxy"):
             _advance_proxy(trade, fresh.get(trade["symbol"], []), now, close)
@@ -192,14 +235,30 @@ async def advance(
             ):
                 trade.update(
                     reason="CLOSE" if minute >= close - 2 * MINUTE else "TIME",
-                    trigger=minute.isoformat(),
+                    trigger=(_signal_deadline(signal, close) if trend else minute).isoformat(),
                 )
         if "reason" in trade:
+            # Recovered bars may identify an old exit. A later book cannot price
+            # that historical decision, even when the current snapshot is fresh.
+            if trend and minute != datetime.fromisoformat(trade["trigger"]):
+                trade["unpriced"] = True
+                continue
             pending.append(trade)
     if pending:
         quotes = await feed.quotes([t["code"] for t in pending], now)
         for trade in pending:
             quote = quotes.get(trade["code"])
+            if (
+                trend
+                and quote
+                and (
+                    quote.code != trade["code"]
+                    or not _trend_book_ok(
+                        quote, trade["symbol"], restore_signal(trade), now, close, exiting=True
+                    )
+                )
+            ):
+                continue
             if quote and quote.timestamp >= datetime.fromisoformat(trade["trigger"]):
                 trade.update(
                     exit_at=quote.timestamp.isoformat(),
@@ -217,9 +276,9 @@ async def advance(
             continue
         # A hypothetical share commission cannot rule out a directional alert.
         # Preserve the original eligibility check before opening any option.
-        apply_cost = symbol not in ETF_FUTURES
+        apply_cost = trend or symbol not in ETF_FUTURES
         signal = (
-            detect_weighted(series, require_equity_cost=apply_cost)
+            detect_weighted(series, plan, require_equity_cost=apply_cost)
             if weighted
             else detect(series, RULE, require_equity_cost=apply_cost)
         )
@@ -230,6 +289,7 @@ async def advance(
         quote = await feed.select(symbol, signal.direction, signal.reference, now)
         if (
             not quote
+            or (trend and not _trend_book_ok(quote, symbol, signal, now, close))
             or quote.symbol != symbol
             or quote.side != signal.direction
             or not 0 < quote.bid <= quote.ask < math.inf
@@ -238,6 +298,10 @@ async def advance(
             _skip(state, "报价缺失或失效")
             continue
         rejected = option_hurdle(signal, quote)
+        if rejected and trend:
+            # A failed option screen must never be reported as a futures trade.
+            _skip(state, rejected)
+            continue
         if rejected and symbol in ETF_FUTURES:
             trades.append(
                 dict(
