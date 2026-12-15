@@ -19,6 +19,7 @@ from app.db.models import (
 )
 from app.db.session import Database
 from app.integrations.moomoo_activity import ActivitySnapshot, MoomooActivityReader
+from app.services.trading_calendar import TradingCalendarService
 
 ET = ZoneInfo("America/New_York")
 OPTION_CODE = re.compile(r"^(?:US\.)?[A-Z]+\d{6}[CP]\d+$")
@@ -93,6 +94,47 @@ def _money(value: Decimal | None) -> str | None:
 def _number(value: Decimal) -> str:
     normalized = value.normalize()
     return format(normalized, "f")
+
+
+POST_DEPOSIT_BASIS = "POST_DEPOSIT_RECONSTRUCTED_USD"
+
+
+def _returns_from_opening(account: dict[str, Any], opening: Decimal) -> dict[str, Any]:
+    result = {**account, "opening_equity": _money(opening)}
+    for stage in ("pre_fee", "post_fee"):
+        profit = Decimal(str(account[f"{stage}_equity"])) - opening
+        result[f"{stage}_profit"] = _money(profit)
+        result[f"{stage}_return_percent"] = _number(profit / opening * Decimal("100"))
+    return result
+
+
+def rebase_after_deposit(snapshot: dict[str, Any], *, opening_usd: Decimal) -> dict[str, Any]:
+    """Apply an independently reconciled USD basis to one closed, flat account.
+
+    This is an explicit correction. The opening includes the deposit, it is
+    never an FX quote or a cash amount to add to the broker's closing assets.
+    """
+    accounts = snapshot.get("accounts") or []
+    if len(accounts) != 1 or snapshot.get("positions") != []:
+        raise ValueError("A single verified flat account is required")
+    if (
+        not opening_usd.is_finite()
+        or opening_usd <= 0
+        or opening_usd != opening_usd.quantize(Decimal("0.01"))
+    ):
+        raise ValueError("Invalid USD opening equity")
+    account = accounts[0]
+    if account.get("currency", "USD") != "USD" or any(
+        account.get(k) is None for k in ("pre_fee_equity", "post_fee_equity", "commission")
+    ):
+        raise ValueError("Missing USD closing figures")
+    close = Decimal(str(account["pre_fee_equity"]))
+    fees = Decimal(str(account["commission"]))
+    if close - fees != Decimal(str(account["post_fee_equity"])):
+        raise ValueError("Closing figures do not reconcile")
+    result = _returns_from_opening(account, opening_usd)
+    result.update(opening_basis=POST_DEPOSIT_BASIS, currency="USD")
+    return {**snapshot, "accounts": [result]}
 
 
 def _looks_like_option(code: str) -> bool:
@@ -687,17 +729,25 @@ class MoomooActivityService:
     async def prepare_daily_summary(
         self, session_date: date, *, force: bool = False
     ) -> MoomooDailySummaryClaim | None:
-        if not force:
-            async with self.database.session() as session:
-                published = await session.scalar(
-                    select(MoomooActivityDailySummary.id).where(
-                        MoomooActivityDailySummary.guild_id == self.guild_id,
-                        MoomooActivityDailySummary.session_date == session_date,
-                        MoomooActivityDailySummary.published_at.is_not(None),
-                    )
+        async with self.database.session() as session:
+            published = await session.scalar(
+                select(MoomooActivityDailySummary).where(
+                    MoomooActivityDailySummary.guild_id == self.guild_id,
+                    MoomooActivityDailySummary.session_date == session_date,
+                    MoomooActivityDailySummary.published_at.is_not(None),
                 )
-                if published is not None:
+            )
+            if published is not None:
+                if not force:
                     return None
+                # Replay reconciled history from its original close, never a later live balance.
+                if any(
+                    item.get("opening_basis") == POST_DEPOSIT_BASIS
+                    for item in published.snapshot_json.get("accounts", [])
+                ):
+                    return MoomooDailySummaryClaim(
+                        published.id, session_date, published.snapshot_json
+                    )
         await self.reconcile()
         start_et = datetime.combine(session_date, time.min, tzinfo=ET)
         end_et = start_et + timedelta(days=1)
@@ -759,7 +809,14 @@ class MoomooActivityService:
                 .limit(1)
             )
             previous_equity: dict[str, Decimal] = {}
-            if previous is not None:
+            # A paused mirror may have missed trading days and external transfers.
+            if (
+                previous is not None
+                and TradingCalendarService().next_trading_day(
+                    previous.session_date + timedelta(days=1)
+                )
+                == session_date
+            ):
                 previous_fills = tuple(
                     item
                     for item in all_fills
@@ -794,6 +851,7 @@ class MoomooActivityService:
                 prior = previous_equity.get(account)
                 equity_raw = current.get("equity")
                 fee = fees_by_account.get(account, Decimal("0"))
+                current["currency"] = "USD"
                 current["commission"] = _money(fee)
                 current["fee_basis"] = "MOOMOO_CA_PUBLIC_RATE"
                 if equity_raw is not None:
@@ -802,17 +860,7 @@ class MoomooActivityService:
                     current["pre_fee_equity"] = _money(equity)
                     current["post_fee_equity"] = _money(net_equity)
                     if prior not in (None, Decimal("0")):
-                        gross_profit = equity - prior
-                        net_profit = net_equity - prior
-                        current["opening_equity"] = _money(prior)
-                        current["pre_fee_profit"] = _money(gross_profit)
-                        current["pre_fee_return_percent"] = _number(
-                            gross_profit / prior * Decimal("100")
-                        )
-                        current["post_fee_profit"] = _money(net_profit)
-                        current["post_fee_return_percent"] = _number(
-                            net_profit / prior * Decimal("100")
-                        )
+                        current = _returns_from_opening(current, prior)
                 accounts.append(current)
             closed_returns = tuple(
                 value

@@ -945,3 +945,95 @@ async def test_activity_dispatch_finds_existing_event_by_title_and_timestamp() -
     found = await cog._find_existing_event(FakeChannel(), embed)
 
     assert found is existing
+
+
+def test_reconciled_deposit_excluded_from_both_returns_exactly_once() -> None:
+    from app.services.moomoo_activity import rebase_after_deposit
+
+    original = {
+        "accounts": [
+            dict(
+                equity="625.00",
+                opening_equity="200.00",
+                pre_fee_equity="625.00",
+                post_fee_equity="622.99",
+                commission="2.01",
+                post_fee_profit="422.99",
+            )
+        ],
+        "positions": [],
+        "fills": [],
+        "session_date": "2026-10-07",
+    }
+    report = rebase_after_deposit(original, opening_usd=Decimal("600"))
+    assert original["accounts"][0]["opening_equity"] == "200.00"
+    assert rebase_after_deposit(report, opening_usd=Decimal("600")) == report
+    item = report["accounts"][0]
+    assert item["pre_fee_profit"] == "25.00"
+    assert item["post_fee_profit"] == "22.99"
+    assert item["post_fee_equity"] == "622.99"
+    field = daily_summary_embeds(report)[0].fields[0]
+    assert "USD" in field.name and "入金后起算净值（反推）" in field.value
+    for line in (field.value, daily_summary_messages(report)[0]):
+        assert "+3.83%" in line and "+$22.99" in line and "$600" in line
+    flat = rebase_after_deposit(original, opening_usd=Decimal("625.00"))
+    assert flat["accounts"][0]["pre_fee_profit"] == "0.00"
+    assert flat["accounts"][0]["post_fee_profit"] == "-2.01"
+    for invalid in [Decimal(0), Decimal(-1), Decimal("0.123")]:
+        with pytest.raises(ValueError):
+            rebase_after_deposit(original, opening_usd=invalid)
+    for patch in [
+        {"positions": [{"instrument": "SPY"}]},
+        {"accounts": original["accounts"] * 2},
+        {"accounts": [dict(item, currency="CAD")]},
+        {"accounts": [dict(item, commission="0")]},
+    ]:
+        with pytest.raises(ValueError):
+            rebase_after_deposit({**original, **patch}, opening_usd=Decimal("600"))
+
+
+@pytest.mark.asyncio
+async def test_previous_session_gap_rebase_replay_and_next_trading_day() -> None:
+    from app.services.moomoo_activity import rebase_after_deposit
+
+    database = await make_database()
+    try:
+        reader = FakeActivityReader(make_snapshot())
+        service = MoomooActivityService(database, reader, guild_id=GUILD_ID)  # type: ignore[arg-type]
+        async with database.session() as session:
+            session.add(
+                MoomooActivityDailySummary(
+                    guild_id=GUILD_ID,
+                    session_date=date(2026, 10, 2),
+                    snapshot_json={
+                        "accounts": [
+                            dict(account="账户 …cdef", equity="300.00", post_fee_equity="290.00")
+                        ]
+                    },
+                    discord_message_ids=[1],
+                    published_at=datetime(2026, 10, 2, 20, 15, tzinfo=UTC),
+                )
+            )
+            await session.commit()
+        day = date(2026, 10, 9)
+        friday = await service.prepare_daily_summary(day)
+        assert friday and "opening_equity" not in friday.snapshot["accounts"][0]
+        assert "post_fee_profit" not in friday.snapshot["accounts"][0]
+        fixed = rebase_after_deposit(
+            {**friday.snapshot, "positions": []}, opening_usd=Decimal("975.00")
+        )
+        async with database.session() as session:
+            record = await session.get(MoomooActivityDailySummary, friday.id)
+            assert record
+            record.snapshot_json = fixed
+            await session.commit()
+        await service.mark_summary_published(friday.id, [123])
+        assert await service.prepare_daily_summary(day) is None
+        forced = await service.prepare_daily_summary(day, force=True)
+        assert forced and forced.snapshot == fixed
+        monday = await service.prepare_daily_summary(date(2026, 10, 12))
+        assert monday and monday.snapshot["accounts"][0]["opening_equity"] == "1000.00"
+        assert monday.snapshot["accounts"][0]["post_fee_profit"] == "0.00"
+        assert "opening_basis" not in monday.snapshot["accounts"][0]
+    finally:
+        await database.dispose()

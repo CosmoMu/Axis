@@ -7,7 +7,7 @@ from typing import Any
 
 import discord
 
-from app.services.moomoo_activity import MoomooActivityEvent
+from app.services.moomoo_activity import POST_DEPOSIT_BASIS, MoomooActivityEvent
 
 GREEN = 0x45D7A4
 YELLOW = 0xE2C15B
@@ -313,6 +313,12 @@ def activity_event_text(event: MoomooActivityEvent) -> str:
     )
 
 
+def _opening_label(item: dict[str, Any]) -> str:
+    if item.get("opening_basis") == POST_DEPOSIT_BASIS:
+        return "入金后起算净值（反推）"
+    return "日初净值"
+
+
 def daily_summary_embeds(snapshot: dict[str, Any]) -> list[discord.Embed]:
     session_date = str(snapshot.get("session_date") or "")
     accounts = list(snapshot.get("accounts") or [])
@@ -354,7 +360,7 @@ def daily_summary_embeds(snapshot: dict[str, Any]) -> list[discord.Embed]:
     if accounts:
         lines = []
         for item in accounts:
-            line = f"**日初净值**　{_number(item.get('opening_equity'), money=True)}"
+            line = f"**{_opening_label(item)}**　{_number(item.get('opening_equity'), money=True)}"
             pre_fee_equity = item.get("pre_fee_equity") or item.get("equity")
             post_fee_equity = item.get("post_fee_equity") or item.get("equity")
             commission = item.get("commission")
@@ -362,6 +368,11 @@ def daily_summary_embeds(snapshot: dict[str, Any]) -> list[discord.Embed]:
             if commission is not None and Decimal(str(commission)) > 0:
                 commission_text = f"-{commission_text}"
             line += f"\n**收盘净值 · 扣费前**　{_number(pre_fee_equity, money=True)}"
+            if item.get("opening_basis") == POST_DEPOSIT_BASIS:
+                line += (
+                    f"\n**交易毛收益**　{_signed_money(item['pre_fee_profit'])}"
+                    f"　{_signed_percent(item['pre_fee_return_percent'])}"
+                )
             line += f"\n**佣金及交易费**　{commission_text}"
             line += f"\n**收盘净值 · 扣费后**　{_number(post_fee_equity, money=True)}"
             if item.get("post_fee_return_percent") is not None:
@@ -370,7 +381,8 @@ def daily_summary_embeds(snapshot: dict[str, Any]) -> list[discord.Embed]:
                     f"　**{_signed_percent(item['post_fee_return_percent'])}**"
                 )
             lines.append(line)
-        first.add_field(name="账户状态", value="\n".join(lines)[:1024], inline=False)
+        name = "账户状态 · USD" if all(a.get("currency") == "USD" for a in accounts) else "账户状态"
+        first.add_field(name=name, value="\n".join(lines)[:1024], inline=False)
     first.add_field(
         name="胜率",
         value=f"**{win_rate}**" if win_rate != "—" else "—",
@@ -435,9 +447,13 @@ def daily_summary_messages(snapshot: dict[str, Any]) -> list[str]:
     sections = [f"**真实账户记录 · 收盘汇总 · {session_date}**\n当前持仓 {len(positions)} 项"]
     if accounts:
         sections.append(
-            "**账户状态**\n"
+            (
+                "**账户状态 · USD**\n"
+                if all(a.get("currency") == "USD" for a in accounts)
+                else "**账户状态**\n"
+            )
             + "\n".join(
-                f"日初 {_number(item.get('opening_equity'), money=True)}\n"
+                f"{_opening_label(item)} {_number(item.get('opening_equity'), money=True)}\n"
                 f"佣金及费用 {_number(item.get('commission'), money=True)}\n"
                 f"扣费前 {_number(item.get('pre_fee_equity') or item.get('equity'), money=True)}"
                 + (

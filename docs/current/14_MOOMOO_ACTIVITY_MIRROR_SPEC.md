@@ -65,10 +65,13 @@ orders, fills, current positions, and a post-close daily summary into Discord so
   cycles for average winning return, and the arithmetic mean of losing cycles for average loss. Open positions
   and partial exits are excluded until the position reaches zero. Trade-return metrics are based on
   execution prices before fees because total account performance already presents fees separately.
-- The daily opening balance prefers the actual account snapshot captured at or immediately after
-  `09:29 ET`. This preserves the broker's post-deduction balance before regular-hours movement. When
-  a historical opening snapshot is unavailable, AXIS falls back to the prior close balance minus the
-  prior session's calculated fees; it never silently treats a legacy gross close as a net opening.
+- All account totals use USD. The opening basis is the immediately preceding US trading session's
+  after-fee close. Older records without a net close are reduced by the previous session's estimated
+  fees once. If a trading day is missing, the opening and returns stay unavailable until verified.
+- When the owner reports a deposit, reconcile the USD basis against the original close and fills.
+  A verified flat-account correction is labeled as reconstructed. Keep the deposit out of trading
+  P&L and preserve the actual after-fee close for the next session. A forced replay returns the
+  corrected snapshot. OpenD cannot automatically identify Canadian account inflows in this setup.
 - Daily executions are deliberately omitted from the close summary because buy/sell/close activity is
   already published as live event cards.
 - Missing broker fields display `—`; AXIS never fabricates unavailable values.
