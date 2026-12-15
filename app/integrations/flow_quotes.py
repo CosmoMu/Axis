@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import re
 import threading
@@ -17,6 +18,7 @@ from typing import Any
 
 from app.integrations.massive_market_data import MarketDataProviderError, massive_option_ticker
 from app.integrations.moomoo_market_data import _quote_time, moomoo_option_code
+from app.services.flow_journal import FlowJournal
 from app.services.flow_strategy import Bar, Signal
 from app.services.trading_calendar import ET, TradingCalendarService
 
@@ -34,6 +36,7 @@ _BAD_CONTRACT = re.compile(
 )
 _CONTRACT_SIZE = 100
 _ENTRY_WINDOW = timedelta(seconds=26)
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -419,10 +422,12 @@ class FlowQuotes:
         port: int,
         *,
         sdk: Any = None,
-        clock: Callable[[], datetime] = lambda: datetime.now(ET),
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
         self._host, self._port = host, port
-        self._sdk, self._clock = sdk, clock
+        self._sdk, self._clock = sdk, clock or (lambda: datetime.now(ET))
+        # SDK or clock injection indicates a fixture or replay. Never journal it by default.
+        self.journal = FlowJournal() if sdk is None and clock is None else None
         self._calendar = TradingCalendarService()
         self._lock = threading.Lock()
         self._context: Any = None
@@ -549,8 +554,36 @@ class FlowQuotes:
     async def quotes(self, codes: list[str], now: datetime) -> dict[str, OptionQuote]:
         return await asyncio.to_thread(self._read_quotes, list(codes), _local(now))
 
-    def _read_quotes(self, codes: list[str], now: datetime) -> dict[str, OptionQuote]:
-        with self._lock:
+    async def sample_shadow(self, now: datetime) -> None:
+        """One best-effort post-alert batch. Never retry or reconnect for research."""
+        try:
+            now = _local(now)
+            if not self.journal or not (codes := self.journal.due(now)):
+                return
+            async with asyncio.timeout(2):
+                books = await asyncio.to_thread(self._read_quotes, codes, now, shadow=True)
+            minute = now.replace(second=0, microsecond=0)
+            current = [
+                q
+                for q in books.values()
+                if minute <= q.timestamp <= q.received_at < minute + timedelta(minutes=1)
+            ]
+            self.journal.sample(now, codes, current)
+        except Exception as exc:
+            logger.warning("event=flow_shadow_sample_failed error_type=%s", type(exc).__name__)
+
+    def _read_quotes(
+        self, codes: list[str], now: datetime, *, shadow: bool = False
+    ) -> dict[str, OptionQuote]:
+        if not self._lock.acquire(blocking=not shadow):
+            return {}
+        try:
+            if shadow and (
+                self._context is None
+                or _local(self._clock()).replace(second=0, microsecond=0)
+                != now.replace(second=0, microsecond=0)
+            ):
+                return {}
             if not self._calendar.is_market_open(now):
                 return {}
             wanted = {code: info for code in codes if (info := _parse_contract(code, now.date()))}
@@ -559,7 +592,7 @@ class FlowQuotes:
             result: dict[str, OptionQuote] = {}
             seen: set[str] = set()
             try:
-                for row, received in self._snapshot_rows(list(wanted), now):
+                for row, received in self._snapshot_rows(list(wanted), now, shadow=shadow):
                     code = row.get("code")
                     if not isinstance(code, str) or code not in wanted:
                         continue
@@ -581,7 +614,8 @@ class FlowQuotes:
                             open_interest=_quantity(row.get("option_open_interest")),
                         )
             except Exception:
-                self._disconnect()
+                if not shadow:
+                    self._disconnect()
             # An earlier successful sub-batch may have expired while isolating a bad code.
             available = _local(self._clock())
             return {
@@ -589,9 +623,11 @@ class FlowQuotes:
                 for code, book in result.items()
                 if timedelta(0) <= available - book.timestamp <= MAX_SNAPSHOT_AGE
             }
+        finally:
+            self._lock.release()
 
     def _snapshot_rows(
-        self, codes: list[str], now: datetime
+        self, codes: list[str], now: datetime, *, shadow: bool = False
     ) -> Iterator[tuple[dict[str, Any], datetime]]:
         """Isolate explicitly rejected contracts without retrying outages or rate limits."""
         pending = [codes]
@@ -606,7 +642,8 @@ class FlowQuotes:
             tick = monotonic()
             while self._snapshots and tick - self._snapshots[0] >= 30:
                 self._snapshots.popleft()
-            if len(self._snapshots) >= 20:
+            # Preserve capacity for at least one full production retry sequence.
+            if len(self._snapshots) >= (8 if shadow else 20):
                 return
             batch = pending.pop()
             self._snapshots.append(tick)
@@ -618,7 +655,7 @@ class FlowQuotes:
                 for row in frame.to_dict("records"):
                     if row.get("code") in batch:
                         yield row, received
-            elif not _BAD_CONTRACT.search(str(frame)):
+            elif shadow or not _BAD_CONTRACT.search(str(frame)):
                 return
             elif len(batch) > 1:
                 # Some OpenD versions identify the unlisted code; others reject
@@ -638,6 +675,8 @@ class PollQuotes:
 
     def __init__(self, source: FlowQuotes):
         self.source = source
+        journal = getattr(source, "journal", None)
+        self.journal = journal if isinstance(journal, FlowJournal) else None
         self._books: dict[tuple[datetime, str], OptionQuote | None] = {}
 
     async def select(
@@ -664,6 +703,7 @@ class PollQuotes:
         signal: Signal | None = None,
         total_target: float | None = None,
         quality: bool = False,
+        observed: list[OptionQuote] | None = None,
     ) -> OptionQuote | None:
         """A missing cap allows a conditional quote only with a positive minimum."""
         local = _local(now)
@@ -685,6 +725,8 @@ class PollQuotes:
             )
             codes = listed or codes
         books = await self.quotes(list(codes), now)
+        if observed is not None:
+            observed.extend(books.values())
         total = Decimal(str(total_target)) if total_target is not None else None
         cap = Decimal(str(budget)) if budget is not None else None
         floor = Decimal(str(minimum))

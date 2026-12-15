@@ -20,13 +20,13 @@ from app.integrations.flow_quotes import (
     _budget_rank,
     _parse_contract,
     budget_codes,
-    commission,
     entry_codes,
     entry_rank,
     near_codes,
 )
 from app.services.flow import _due, _observe, _signal_deadline, eligible
 from app.services.flow_plan import POLICIES, premium_targets, start_plan
+from app.services.flow_portfolio import cashflow
 from app.services.flow_strategy import Bar, Signal, _close
 from app.services.flow_weighted import (
     ACTIVE,
@@ -168,30 +168,6 @@ def replay(t, choice, policy, *, strict=True):
         if "exit" in state:
             break
     return state
-
-
-def cashflow(trade):
-    p = trade["plan"]
-    buys = [(p["qty"], trade["entry"])]
-    sells = [(p["remaining"] + p["exit_qty"], trade["exit"])]
-    for e in p["events"]:
-        if e["qty"]:
-            (buys if e["action"] == "ADD" else sells).append((e["qty"], e["price"]))
-    assert sum(n for n, _ in buys) == sum(n for n, _ in sells)
-    fees = sum(commission(n) for n, _ in buys + sells)
-    cost, proceeds = [sum(n * 100 * Decimal(str(px)) for n, px in rows) for rows in (buys, sells)]
-    gross = proceeds - cost
-    net = gross - fees
-    return {
-        k: float(v)
-        for k, v in dict(
-            gross=gross,
-            commission=fees,
-            net=net,
-            half=net - (cost + proceeds) * Decimal("0.005"),
-            stress=net - (cost + proceeds) * Decimal("0.01"),
-        ).items()
-    }
 
 
 def allowed(t, gate):

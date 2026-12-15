@@ -34,6 +34,7 @@ from app.db.session import Database
 from app.integrations.flow_quotes import SYMBOLS, FlowQuotes, PollQuotes
 from app.services.flow import advance, finish, needs_quotes, restore_signal
 from app.services.flow_plan import CONTROLS, PRIMARY, premium_targets
+from app.services.flow_portfolio import daily as review_portfolio
 from app.services.flow_watch import observe_watch, unpack, watch_marker
 from app.services.flow_weighted import ACTIVE, TREND
 from app.services.trading_calendar import ET, TradingCalendarService
@@ -92,6 +93,9 @@ class FlowCog(commands.Cog):
         self.database = database
         self.ids = ids
         self.feed = feed
+        self._sample: asyncio.Task | None = None
+        self._reviewed: date | None = None
+        self._retry_review: datetime | None = None
         self.trend_enabled = trend_enabled
         self.targets = premium_targets(reference_equity_usd)
         self.retry_close = None
@@ -108,6 +112,9 @@ class FlowCog(commands.Cog):
 
     async def cog_unload(self):
         self.monitor.cancel()
+        if self._sample is not None:
+            self._sample.cancel()
+            await asyncio.gather(self._sample, return_exceptions=True)
         await self.feed.close()
 
     @tasks.loop(seconds=8)
@@ -221,6 +228,23 @@ class FlowCog(commands.Cog):
             self._count(trend, bars, now, close)
             state["trend"] = trend
 
+    async def _after_close(self, now: datetime) -> None:
+        """Use the existing FLOW session close. No network, orders, or channel messages."""
+        journal = getattr(self.feed, "journal", None)
+        if not journal or self._reviewed == now.date():
+            return
+        if self._retry_review and self._retry_review > now:
+            return
+        self._retry_review = now + timedelta(minutes=5)
+        try:
+            output = journal.directory.parent / "flow" / "single" / "daily"
+            report = await asyncio.to_thread(review_portfolio, journal.directory, output, now)
+            if report and report["session"] == str(now.date()):
+                self._reviewed = now.date()
+                logger.info("event=flow_shadow_review_ready following=%s", report["following"])
+        except Exception as exc:
+            logger.warning("event=flow_shadow_review_failed error_type=%s", type(exc).__name__)
+
     async def tick(self, now: datetime):
         today = now.date()
         if today != self.checked and (self.retry_prior is None or now >= self.retry_prior):
@@ -245,11 +269,11 @@ class FlowCog(commands.Cog):
                     )
                     self.checked = None
                     self.retry_prior = now + timedelta(minutes=2)
-        if (
-            self.finished == today
-            or now.time() < time(9, 31)
-            or not self.calendar.is_trading_day(today)
-        ):
+        if self.finished == today:
+            if type(self.feed) is FlowQuotes:
+                await self._after_close(now)
+            return
+        if now.time() < time(9, 31) or not self.calendar.is_trading_day(today):
             return
         close = self.calendar.session_close(today).astimezone(ET)
         minute = now.replace(second=0, microsecond=0)
@@ -261,6 +285,8 @@ class FlowCog(commands.Cog):
             await self.settle(today)
             self.retry_close = None
             self.finished = today
+            if type(self.feed) is FlowQuotes:
+                await self._after_close(now)
             return
         if now.second < 4 or self.last == minute:
             return
@@ -283,6 +309,13 @@ class FlowCog(commands.Cog):
             for t in book.get("trades", [])
         )
         await self.publish(today, bars, now, dashboard=not retry, started=started)
+        # Low priority. Production decisions and channel delivery always run first.
+        if (
+            type(self.feed) is FlowQuotes
+            and not retry
+            and (self._sample is None or self._sample.done())
+        ):
+            self._sample = asyncio.create_task(self.feed.sample_shadow(datetime.now(ET)))
         if not (retry or pending):
             self.last = minute
 

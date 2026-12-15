@@ -409,6 +409,9 @@ async def advance(
         finish(state)
         return
     fresh = {s: b for s, b in bars.items() if s in SYMBOLS and b and b[-1].ts == minute}
+    journal = feed.journal if budgeted and weighted else None
+    if journal:
+        journal.bars(now, fresh)
     seen = state.setdefault("seen", {})
     state["coverage"] = sorted(fresh)
     # Poll each contract once for all eligible variants. A completed public outcome
@@ -465,6 +468,8 @@ async def advance(
                 )
             ):
                 continue
+            if journal:
+                journal.held(now, plan, signal, recent, quote)
             direction = 1 if signal.direction == "CALL" else -1
             confirmed = bool(
                 recent
@@ -507,11 +512,18 @@ async def advance(
         if budgeted:
             rvol = breakout_volume(series, len(series) - 1)
             if rvol < MIN_BREAKOUT_VOLUME:
+                if journal:
+                    journal.candidate(
+                        now, plan, symbol, signal, rvol, targets, fresh, skip="VOLUME"
+                    )
                 _skip(state, "突破成交量不足前 20 分钟均量的 1.25 倍")
                 continue
             if targets.entry_limit < targets.entry:
+                if journal:
+                    journal.candidate(now, plan, symbol, signal, rvol, targets, fresh, skip="CAP")
                 _skip(state, "可用额度低于首笔门槛")
                 continue
+            observed = [] if journal else None
             quote = await feed.select_budget(
                 symbol,
                 signal.direction,
@@ -522,7 +534,10 @@ async def advance(
                 signal=signal,
                 total_target=float(targets.total),
                 quality=True,
+                observed=observed,
             )
+            if journal:
+                journal.candidate(now, plan, symbol, signal, rvol, targets, fresh, observed, quote)
         else:
             quote = await feed.select(symbol, signal.direction, signal.reference, now)
         if (
