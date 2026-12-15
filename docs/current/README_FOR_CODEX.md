@@ -36,7 +36,7 @@
     Massive dormant rollback、四项显式配置、empty-key startup 与 SPX fail-closed 边界。
 13. 13_AXIS_SPY_0DTE_DESK_SPEC.md — 已退役记录；Scheduler、命令和会员频道已移除。
 14. 14_MOOMOO_ACTIVITY_MIRROR_SPEC.md — 私密 `真实账户记录`、Moomoo 只读操作同步与收盘汇总。
-15. [日内期权模拟](15_PRIVATE_INTRADAY_SIMULATION.md) — 七个私密频道、W1 盘中发卡、所有者区间突破动量私信、后台对照与只读报告。
+15. [日内期权模拟](15_PRIVATE_INTRADAY_SIMULATION.md) — W1 开盘区间首破与区间突破动量共用管理员内测频道，收盘分卡统计，另有后台对照与只读报告。
 16. README_FOR_CODEX.md — 本入口和文档使用规则。
 
 运行时配置仍以 config/ 为准：

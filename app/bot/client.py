@@ -118,9 +118,7 @@ class AxisBot(commands.Bot):
             self._flow_cog = FlowCog(
                 self, signal_input_service.database, discord_ids,
                 FlowQuotes(settings.moomoo_host, settings.moomoo_port),
-                trend_owner_id=(
-                    settings.discord_owner_user_id if settings.flow_trend_owner_dm_enabled else None
-                ),
+                trend_enabled=settings.flow_trend_enabled,
             )
         self._legacy_alerts = all(
             channels.get(k) for k in ("short_term_alerts", "swing_alerts", "leaps_alerts")

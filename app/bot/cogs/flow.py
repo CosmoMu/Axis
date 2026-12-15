@@ -1,4 +1,4 @@
-"""Private FLOW simulation. Only the configured server owner receives trend alerts."""
+"""Private FLOW simulation. Both strategies use the existing restricted channels."""
 
 from __future__ import annotations
 
@@ -21,7 +21,6 @@ from app.bot.flow_delivery import (
     deliver,
     find_delivery,
     option_room,
-    owner_dm,
     private_room,
     tracking_card,
     trade_card,
@@ -38,7 +37,6 @@ from app.services.flow_weighted import ACTIVE, TREND
 from app.services.trading_calendar import ET, TradingCalendarService
 
 logger = logging.getLogger(__name__)
-OWNER_DM = "trend_owner_dm"
 
 
 class FlowCog(commands.Cog):
@@ -49,13 +47,13 @@ class FlowCog(commands.Cog):
         ids: dict,
         feed: FlowQuotes,
         *,
-        trend_owner_id: int | None = None,
+        trend_enabled: bool = False,
     ):
         self.bot = bot
         self.database = database
         self.ids = ids
         self.feed = feed
-        self.trend_owner_id = trend_owner_id
+        self.trend_enabled = trend_enabled
         self.retry_close = None
         self.calendar = TradingCalendarService()
         self.last = None
@@ -96,15 +94,9 @@ class FlowCog(commands.Cog):
                 ACTIVE.key,
                 len(PLANS),
             )
-
-        if self.trend_owner_id:
-            try:
-                await owner_dm(self.bot, self.ids["guild_id"], self.trend_owner_id)
-            except Exception as exc:
-                logger.warning("event=flow_trend_dm_unavailable error_type=%s", type(exc).__name__)
-            else:
+            if self.trend_enabled:
                 logger.info(
-                    "event=flow_trend_ready strategy=%s delivery=owner_dm mode=paper", TREND.key
+                    "event=flow_trend_ready strategy=%s delivery=channels mode=paper", TREND.key
                 )
 
     @staticmethod
@@ -124,17 +116,23 @@ class FlowCog(commands.Cog):
             if "shadow" in snapshot:
                 state["shadow"] = snapshot["shadow"]
 
+    def _channel_trend(self, state: dict) -> dict | None:
+        # Never replay a private trade or use a DM receipt to edit a guild message.
+        trend = state.get("trend")
+        if (
+            self.trend_enabled
+            and trend
+            and trend.get("delivery") == "channels"
+            and "owner_id" not in trend
+        ):
+            return trend
+        return None
+
     def _needs_close(self, state: dict) -> bool:
         if not state.get("receipts", {}).get("daily"):
             return True
-        # A W1 receipt cannot settle the separate owner ledger. Never create one for a past day.
-        trend = state.get("trend")
-        return bool(
-            self.trend_owner_id
-            and trend
-            and trend.get("owner_id") == self.trend_owner_id
-            and not trend.get("receipts", {}).get("daily")
-        )
+        trend = self._channel_trend(state)
+        return bool(trend and not trend.get("receipts", {}).get("daily"))
 
     @staticmethod
     def _count(state: dict, bars: dict, now: datetime, close: datetime) -> None:
@@ -146,34 +144,30 @@ class FlowCog(commands.Cog):
             state["expected"] = int((close - opened).total_seconds() // 60) - 1
         if len(bars) < len(SYMBOLS) and now.second >= 20 and state.get("gap") != minute:
             state["gap"] = minute
-            if not bars and "owner_id" not in state:
+            if not bars and "delivery" not in state:
                 logger.warning("event=flow_market_data_unavailable")
             state["incomplete"] = state.get("incomplete", 0) + 1
 
     async def _advance_plans(self, state, bars, now, close):
-        guild = self.bot.get_guild(self.ids["guild_id"]) if self.trend_owner_id else None
-        enabled = (
-            guild is not None
-            and guild.id == self.ids["guild_id"]
-            and guild.owner_id == self.trend_owner_id
-            and not state.get("finished")
-        )
+        enabled = self.trend_enabled and not state.get("finished")
         feed = PollQuotes(self.feed) if enabled else self.feed
         await advance(state, bars, feed, now, close, weighted=True)
         self._count(state, bars, now, close)
         if not enabled:
             return
-        trend = deepcopy(state.get("trend", {"owner_id": self.trend_owner_id, "trades": []}))
-        if trend.get("owner_id") != self.trend_owner_id:
-            logger.warning("event=flow_trend_owner_changed")
+        if "trend" not in state:
+            state["trend"] = {"delivery": "channels", "trades": []}
+        ledger = self._channel_trend(state)
+        if ledger is None:
             return
+        trend = deepcopy(ledger)
         # Both plans see the same minute and book. A failed secondary calculation must
         # never roll back a W1 fill or create a partial option trade.
         try:
             await advance(trend, bars, feed, now, close, weighted=True, plan=TREND)
         except Exception as exc:
             logger.warning("event=flow_trend_failed error_type=%s", type(exc).__name__)
-            trend = state.setdefault("trend", {"owner_id": self.trend_owner_id, "trades": []})
+            trend = ledger
             if trend.get("error_minute") != state["minute"]:
                 trend["error_minute"] = state["minute"]
                 trend["errors"] = trend.get("errors", 0) + 1
@@ -241,7 +235,7 @@ class FlowCog(commands.Cog):
         retry = len(bars) < len(SYMBOLS) and now.second < 20
         pending = any(
             "reason" in t and not t.get("unpriced") and "exit_at" not in t and not t.get("proxy")
-            for book in (state, state.get("trend", {}))
+            for book in (state, self._channel_trend(state) or {})
             for t in book.get("trades", [])
         )
         await self.publish(today, bars, now, dashboard=not retry, started=started)
@@ -255,8 +249,8 @@ class FlowCog(commands.Cog):
                 return
             state = deepcopy(row.payload)
             finish(state)
-            if "trend" in state:
-                finish(state["trend"])
+            if trend := self._channel_trend(state):
+                finish(trend)
             await self.compare(state)
             row.payload = state
             await session.commit()
@@ -270,23 +264,20 @@ class FlowCog(commands.Cog):
             row = await session.get(FlowSession, (guild.id, day), with_for_update=True)
             state = deepcopy(row.payload)
             receipts = state.setdefault("receipts", {})
-            trend = state.get("trend")
+            trend = self._channel_trend(state)
             failures = set()
 
-            async def send(key, marker, card, image=None, slot=None, *, silent=False):
-                direct = key == OWNER_DM
-                book = trend if direct else state
+            async def send(key, marker, card, image=None, slot=None, *, silent=False, book=state):
+                # Two plans may post to the same room with the same marker.
                 sent = book.setdefault("receipts", {})
+                strategy = TREND.key if book is trend else ACTIVE.key
                 existing = sent.get(marker)
                 if existing == "deleted" or (
                     existing and (slot is None or sent.get(marker + "_slot") == slot)
                 ):
                     return
                 try:
-                    if direct:
-                        channel = await owner_dm(self.bot, guild.id, self.trend_owner_id)
-                    else:
-                        channel = private_room(guild, self.ids, key)
+                    channel = private_room(guild, self.ids, key)
                     options = {"silent": True} if silent else {}
                     message = await deliver(
                         channel, card, image=image, existing=existing, **options
@@ -298,32 +289,35 @@ class FlowCog(commands.Cog):
                     if existing:
                         sent[marker] = "deleted"
                     else:
-                        failures.add(key)
+                        failures.add(strategy)
                 except Exception as exc:
-                    failures.add(key)
+                    failures.add(strategy)
                     logger.warning(
-                        "event=flow_delivery_failed room=%s error_type=%s", key, type(exc).__name__
+                        "event=flow_delivery_failed room=%s strategy=%s error_type=%s",
+                        key,
+                        strategy,
+                        type(exc).__name__,
                     )
 
-            async def publish_trades(book, *, direct=False):
+            async def publish_trades(book):
                 sent = book.setdefault("receipts", {})
-                render = trend_trade_card if direct else trade_card
+                render = trend_trade_card if book is trend else trade_card
                 for i, trade in enumerate(book["trades"]):
                     if trade.get("missed_entry"):
                         continue
                     symbol = trade["symbol"]
-                    key = OWNER_DM if direct else option_room(symbol)
+                    key = option_room(symbol)
                     signal = restore_signal(trade)
                     marker = f"entry{i}"
                     deadline = signal.ts + timedelta(minutes=1)
-                    elapsed = monotonic() - started if direct and started is not None else 0
+                    elapsed = monotonic() - started if book is trend and started is not None else 0
                     if marker not in sent and (
                         "reason" in trade or now + timedelta(seconds=elapsed) >= deadline
                     ):
-                        # Look for a lost DM receipt after a crash. Never send a stale entry
+                        # Look for a lost channel receipt after a crash. Never send a stale entry
                         # or follow an unseen signal with an orphan exit or a claimed win.
-                        if direct:
-                            channel = await owner_dm(self.bot, guild.id, self.trend_owner_id)
+                        if book is trend:
+                            channel = private_room(guild, self.ids, key)
                             matched = await find_delivery(channel, render(trade))
                             if matched:
                                 sent[marker] = matched.id
@@ -332,7 +326,13 @@ class FlowCog(commands.Cog):
                             continue
                     if "reason" in trade:
                         settled = "exit_at" in trade or trade.get("unpriced", False)
-                        await send(key, f"exit{i}", render(trade, closed=True), slot=int(settled))
+                        await send(
+                            key,
+                            f"exit{i}",
+                            render(trade, closed=True),
+                            slot=int(settled),
+                            book=book,
+                        )
                     elif marker not in sent:
                         image = None
                         if bars.get(symbol):
@@ -344,16 +344,18 @@ class FlowCog(commands.Cog):
                                 logger.warning(
                                     "event=flow_chart_failed error_type=%s", type(exc).__name__
                                 )
-                        await send(key, marker, render(trade), image)
+                        await send(key, marker, render(trade), image, book=book)
 
             await publish_trades(state)
-            if trend and self.trend_owner_id and trend.get("owner_id") == self.trend_owner_id:
+            if trend:
                 try:
-                    await publish_trades(trend, direct=True)
-                    if trend.get("finished") and OWNER_DM not in failures:
-                        await send(OWNER_DM, "daily", trend_daily_card(day, trend))
+                    await publish_trades(trend)
+                    if trend.get("finished") and TREND.key not in failures:
+                        await send(
+                            "flow_results", "daily", trend_daily_card(day, trend), book=trend
+                        )
                 except Exception as exc:
-                    failures.add(OWNER_DM)
+                    failures.add(TREND.key)
                     logger.warning(
                         "event=flow_trend_delivery_failed error_type=%s", type(exc).__name__
                     )
@@ -365,7 +367,7 @@ class FlowCog(commands.Cog):
                         tracking_card(day, state, {}, now, self.ids),
                         slot="closed",
                     )
-                if failures <= {OWNER_DM}:
+                if ACTIVE.key not in failures:
                     await send("flow_results", "daily", daily_card(day, state))
             elif dashboard:
                 slot = now.hour * 60 + now.minute

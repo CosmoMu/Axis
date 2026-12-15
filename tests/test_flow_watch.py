@@ -98,7 +98,7 @@ def test_data_gaps_retry_and_only_original_five_closes():
 async def test_silent_dispatch_and_no_mentions():
     item = fresh()["events"][0]
     card = watch_card(item, unpack(item), None)
-    channel = MagicMock()
+    channel = MagicMock(spec=discord.TextChannel)
     channel.send = AsyncMock()
     await deliver(channel, card, silent=True)
     assert channel.send.await_args.kwargs["silent"]

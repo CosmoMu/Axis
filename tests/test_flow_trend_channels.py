@@ -1,4 +1,4 @@
-"""Integration checks for the extra private option ledger. No network or brokerage."""
+"""Offline integration checks for both strategies in the restricted FLOW channels."""
 
 from dataclasses import replace
 from datetime import date, datetime, timedelta
@@ -10,7 +10,6 @@ import pytest
 import pytest_asyncio
 
 from app.bot.cogs import flow
-from app.bot.flow_delivery import deliver, owner_dm
 from app.config import Settings
 from app.db.models import FlowSession, GuildConfig
 from app.db.session import Database
@@ -25,67 +24,22 @@ STAMP = NOW.replace(second=0)
 CLOSE = STAMP.replace(hour=16, minute=0)
 BOOK = OptionQuote("US.AMD261218C100000", 1.95, 2, NOW, "AMD", date(2026, 12, 18), 100, "CALL")
 IDS = {"guild_id": 1}
-OWNER = 3
+STOCK = "flow_stock_options"
+INDEX = "flow_index_options"
+RESULTS = "flow_results"
 
 
-def fixture_bot():
-    bot = MagicMock()
-    bot.get_guild.return_value = SimpleNamespace(id=1, owner_id=OWNER)
-    bot.user = SimpleNamespace(id=4)
-    dm = MagicMock(spec=discord.DMChannel)
-    dm.me = bot.user
-    dm.recipients = [SimpleNamespace(id=OWNER, bot=False)]
-    bot.create_dm = AsyncMock(return_value=dm)
-    return bot, dm
+def is_trend(message):
+    return message[1].title.startswith("区间突破动量")
 
 
-def series(both=False):
+def series(both=False, symbol="AMD"):
     before = [Bar(STAMP - i * MINUTE, 100, 100.3, 99.7, 100, 1000) for i in range(69, 0, -1)]
     if not both:
         before[0] = replace(before[0], high=102, low=98)
     bars = {s: [*before, Bar(STAMP, 100, 100.3, 99.7, 100, 1000)] for s in SYMBOLS}
-    bars["AMD"][-1] = Bar(STAMP, 100, 100.8, 99.9, 100.7, 1700)
+    bars[symbol][-1] = Bar(STAMP, 100, 100.8, 99.9, 100.7, 1700)
     return bars
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "wrong", ["guild", "owner", "bot", "recipient", "group", "guild_channel", "machine"]
-)
-async def test_owner_dm_rejects_every_other_destination(wrong):
-    bot, dm = fixture_bot()
-    if wrong == "guild":
-        bot.get_guild.return_value.id = 55
-    elif wrong == "owner":
-        bot.get_guild.return_value.owner_id = 22
-    elif wrong == "bot":
-        dm.me = SimpleNamespace(id=7)
-    elif wrong == "recipient":
-        dm.recipients[0].id = 22
-    elif wrong == "group":
-        dm.recipients.append(SimpleNamespace(id=7))
-    elif wrong == "guild_channel":
-        bot.create_dm.return_value = MagicMock(spec=discord.TextChannel)
-    else:
-        dm.recipients[0].bot = True
-    with pytest.raises(PermissionError):
-        await owner_dm(bot, 1, OWNER)
-
-
-@pytest.mark.asyncio
-async def test_dm_matching_history_only_returns_own_delivery():
-    bot, dm = fixture_bot()
-    assert await owner_dm(bot, 1, OWNER) is dm
-    card = discord.Embed(title="模拟入场", description="AMD")
-    dm.send = AsyncMock()
-
-    async def history(**kwargs):
-        yield SimpleNamespace(id=5, author=dm.recipients[0], embeds=[card])
-        yield SimpleNamespace(id=6, author=dm.me, embeds=[card])
-
-    dm.history = history
-    assert (await deliver(dm, card)).id == 6
-    dm.send.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -109,49 +63,72 @@ async def desk(monkeypatch):
     async with db.engine.begin() as conn:
         await conn.run_sync(GuildConfig.__table__.create)
         await conn.run_sync(FlowSession.__table__.create)
-    bot, dm = fixture_bot()
+    bot = MagicMock()
+    bot.get_guild.return_value = SimpleNamespace(id=1, me=SimpleNamespace(id=4))
+    bot.wait_until_ready = AsyncMock()
+    rooms = {key: MagicMock(spec=discord.TextChannel) for key in flow.ROOMS}
+    for key, room in rooms.items():
+        room.guild = bot.get_guild.return_value
+        room.name = key
     feed = AsyncMock(spec=FlowQuotes)
     feed.select.return_value = BOOK
     feed.bars.return_value = series()
     feed.quotes.return_value = {}
     messages = []
 
-    def start(owner=OWNER):
-        return flow.FlowCog(bot, db, IDS, feed, trend_owner_id=owner)
+    def start(enabled=True):
+        return flow.FlowCog(bot, db, IDS, feed, trend_enabled=enabled)
 
     async def persisted():
         async with db.session() as session:
             return (await session.get(FlowSession, (1, NOW.date()))).payload
 
     s = SimpleNamespace(
-        dm=dm, bot=bot, feed=feed, db=db, start=start, messages=messages, read=persisted, fail=None
+        rooms=rooms,
+        bot=bot,
+        feed=feed,
+        db=db,
+        start=start,
+        messages=messages,
+        read=persisted,
+        fail=None,
     )
 
     async def send(channel, card, *, image, existing, **kwargs):
-        if channel is dm:
-            assert "区间突破动量" in str(card.to_dict())
+        assert channel is rooms[channel.name]
+        if card.title.startswith("区间突破动量"):
+            assert channel.name in (STOCK, INDEX, RESULTS)
             if s.fail and s.fail in card.title:
-                raise RuntimeError("blocked DM")
-        else:
-            assert "区间突破动量" not in str(card.to_dict()) and channel in flow.ROOMS
+                raise RuntimeError("channel error")
         mid = existing or len(messages) + 101
-        messages.append((channel, card, mid, image))
+        messages.append((channel.name, card, mid, image))
         return SimpleNamespace(id=mid)
 
     monkeypatch.setattr(flow, "deliver", send)
-    monkeypatch.setattr(flow, "private_room", lambda guild, ids, key: key)
+    monkeypatch.setattr(flow, "private_room", lambda guild, ids, key: rooms[key])
     monkeypatch.setattr(flow, "render_flow_chart", lambda *args: b"chart")
     try:
         yield s
     finally:
         await db.dispose()
+        bot.create_dm.assert_not_called()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("both", [False, True])
-async def test_trend_distinct_ledger_retry_close_and_restart(desk, both):
+@pytest.mark.parametrize(
+    "symbol,room", [("AMD", STOCK), ("SPY", INDEX), ("GLD", INDEX), ("QQQ", INDEX)]
+)
+async def test_trend_distinct_ledger_retry_close_and_restart(desk, both, symbol, room):
     d = desk
-    d.feed.bars.return_value = series(both)
+    await d.start().wait()
+    d.feed.bars.return_value = series(both, symbol)
+    book = (
+        BOOK
+        if room == STOCK
+        else replace(BOOK, symbol=symbol, strike=101, code=f"US.{symbol}261218C101000")
+    )
+    d.feed.select.return_value = book
     await d.start().tick(NOW)
     await d.start().tick(NOW)
     payload = await d.read()
@@ -160,8 +137,11 @@ async def test_trend_distinct_ledger_retry_close_and_restart(desk, both):
     assert len(payload["trend"]["trades"]) == 1
     assert payload["observed"] == payload["trend"]["observed"] == 1
     d.feed.select.assert_awaited_once()
-    assert sum(c == "flow_stock_options" for c, *_ in d.messages) == int(both)
-    [entry] = [m for m in d.messages if m[0] is d.dm]
+    assert sum(c == room for c, *_ in d.messages) == int(both) + 1
+    assert payload["trend"]["delivery"] == "channels"
+    assert "owner_id" not in payload["trend"]
+    [entry] = [m for m in d.messages if is_trend(m)]
+    assert entry[0] == room
     assert entry[3] == b"chart" and "卖一" in entry[1].description
     assert entry[2] == payload["trend"]["receipts"]["entry0"]
     end = NOW + 15 * MINUTE
@@ -169,20 +149,22 @@ async def test_trend_distinct_ledger_retry_close_and_restart(desk, both):
     cog = d.start()
     await cog.tick(end.replace(second=22))
     assert cog.last is None
-    pending = [m for m in d.messages if m[0] is d.dm][-1]
+    pending = [m for m in d.messages if is_trend(m)][-1]
     assert "等待离场" in pending[1].title
     retry = end.replace(second=30)
-    d.feed.quotes.return_value = {BOOK.code: replace(BOOK, timestamp=retry, bid=2.50, ask=2.55)}
+    d.feed.quotes.return_value = {book.code: replace(book, timestamp=retry, bid=2.50, ask=2.55)}
     await cog.tick(retry)
     assert d.feed.quotes.await_count == 2
-    closed = [m for m in d.messages if m[0] is d.dm][-1]
+    closed = [m for m in d.messages if is_trend(m)][-1]
+    assert closed[0] == pending[0] == room
     assert closed[2] == pending[2] and "+48.00" in closed[1].description
     await cog.tick(CLOSE)
     await d.start().tick(CLOSE + MINUTE)
     payload = await d.read()
     assert payload["finished"] and payload["trend"]["finished"]
-    [trend_summary] = [m for m in d.messages if m[0] is d.dm and "收盘" in m[1].title]
-    [w1_summary] = [m for m in d.messages if m[0] == "flow_results"]
+    [trend_summary] = [m for m in d.messages if is_trend(m) and "收盘" in m[1].title]
+    [w1_summary] = [m for m in d.messages if m[0] == RESULTS and not is_trend(m)]
+    assert trend_summary[0] == RESULTS
     assert trend_summary[2] == payload["trend"]["receipts"]["daily"]
     assert "+48.00" in trend_summary[1].description
     assert f"已计 {int(both)} 笔" in w1_summary[1].description
@@ -190,7 +172,7 @@ async def test_trend_distinct_ledger_retry_close_and_restart(desk, both):
 
 
 @pytest.mark.asyncio
-async def test_dm_summary_failure_retries_next_day_without_resending_w1(desk):
+async def test_channel_summary_failure_retries_next_day_without_resending_w1(desk):
     d = desk
     d.feed.select.return_value = None
     await d.start().tick(NOW)
@@ -203,8 +185,8 @@ async def test_dm_summary_failure_retries_next_day_without_resending_w1(desk):
     early = (NOW + timedelta(days=1)).replace(hour=7)
     await d.start().tick(early)
     await d.start().tick(early)
-    assert len([m for m in d.messages if m[0] == "flow_results"]) == 1
-    [report] = [m[1] for m in d.messages if m[0] is d.dm]
+    assert len([m for m in d.messages if m[0] == RESULTS and not is_trend(m)]) == 1
+    [report] = [m[1] for m in d.messages if is_trend(m)]
     assert "2026-12-15" in report.description and "已计 0 笔" in report.description
     assert "报价筛除 1 次" in report.fields[-1].value
 
@@ -221,29 +203,58 @@ async def test_missed_entry_never_backposts_and_recovers_only_a_real_receipt(des
     async def history(**kwargs):
         if recover:
             trade = (await d.read())["trend"]["trades"][0]
-            yield SimpleNamespace(id=77, author=d.dm.me, embeds=[flow.trend_trade_card(trade)])
+            yield SimpleNamespace(
+                id=77, author=d.rooms[STOCK].guild.me, embeds=[flow.trend_trade_card(trade)]
+            )
 
-    d.dm.history = history
+    d.rooms[STOCK].history = history
     await d.start().tick(NOW + MINUTE)
     await d.start().tick(CLOSE)
     payload = (await d.read())["trend"]
     assert (payload["receipts"].get("entry0") == 77) == recover
-    dm = [m[1] for m in d.messages if m[0] is d.dm]
-    assert len(dm) == 1 + int(recover)
-    assert not any("模拟入场" in card.title for card in dm)
-    assert f"未投递入场 {int(not recover)} 笔" in dm[-1].fields[-1].value
+    cards = [m[1] for m in d.messages if is_trend(m)]
+    assert len(cards) == 1 + int(recover)
+    assert not any("模拟入场" in card.title for card in cards)
+    assert f"未投递入场 {int(not recover)} 笔" in cards[-1].fields[-1].value
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("owner", [None, 22])
-async def test_disabled_mismatch_or_legacy_row_never_delivers_to_owners(desk, owner):
-    d = desk
-    await d.start(owner).tick(NOW)
-    assert "trend" not in await d.read()
-    await d.start().tick(CLOSE)
-    assert not [m for m in d.messages if m[0] is d.dm]
-    d.feed.select.assert_not_awaited()
-    d.bot.create_dm.assert_not_awaited()
+async def test_disabled_trend_does_not_backfill(desk):
+    await desk.start(False).tick(NOW)
+    assert "trend" not in await desk.read()
+    await desk.start().tick(CLOSE)
+    assert not any(map(is_trend, desk.messages))
+    desk.feed.select.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_private_ledger_cannot_be_republished_or_edited_in_a_channel(desk):
+    await desk.start(False).tick(NOW)
+    legacy = {"owner_id": 3, "trades": [], "receipts": {"entry0": 7}}
+    async with desk.db.session() as session:
+        row = await session.get(FlowSession, (1, NOW.date()))
+        row.payload = {**row.payload, "trend": legacy}
+        await session.commit()
+    await desk.start().tick(NOW)
+    await desk.start().tick(CLOSE)
+    await desk.start().tick(CLOSE + MINUTE)
+    assert (await desk.read())["trend"] == legacy
+    assert not any(map(is_trend, desk.messages))
+    assert len([m for m in desk.messages if m[0] == RESULTS]) == 1
+
+
+@pytest.mark.asyncio
+async def test_unsafe_channel_is_blocked_without_rerouting(desk, monkeypatch):
+    def restricted(guild, ids, key):
+        if key == STOCK:
+            raise PermissionError("exposed")
+        return desk.rooms[key]
+
+    monkeypatch.setattr(flow, "private_room", restricted)
+    with pytest.raises(RuntimeError, match="Incomplete"):
+        await desk.start().tick(NOW)
+    assert not any(map(is_trend, desk.messages))
+    assert not (await desk.read())["trend"]["receipts"]
 
 
 @pytest.mark.asyncio
@@ -263,16 +274,16 @@ async def test_error_in_trend_does_not_roll_back_w1(desk, monkeypatch):
     payload = await d.read()
     assert payload["receipts"]["entry0"]
     assert payload["trend"]["trades"] == [] and payload["trend"]["errors"] == 1
-    assert not [m for m in d.messages if m[0] is d.dm]
+    assert not [m for m in d.messages if is_trend(m)]
 
 
-def test_owner_alerts_are_opt_in_and_do_not_unlock_execution(monkeypatch, tmp_path):
+def test_channel_alerts_require_separate_opt_in_and_do_not_unlock_execution(monkeypatch, tmp_path):
     monkeypatch.setenv("DISCORD_GUILD_ID", "1")
-    monkeypatch.setenv("DISCORD_OWNER_USER_ID", "3")
+    monkeypatch.setenv("FEATURE_FLOW_TREND_OWNER_DM_ENABLED", "true")
     monkeypatch.setenv("FEATURE_FLOW_SIMULATION_ENABLED", "true")
     monkeypatch.setenv("FEATURE_PERSONAL_EXECUTION_ENABLED", "false")
-    monkeypatch.delenv("FEATURE_FLOW_TREND_OWNER_DM_ENABLED", raising=False)
-    assert not Settings.load(tmp_path).flow_trend_owner_dm_enabled
-    monkeypatch.setenv("FEATURE_FLOW_TREND_OWNER_DM_ENABLED", "true")
+    monkeypatch.delenv("FEATURE_FLOW_TREND_ENABLED", raising=False)
+    assert not Settings.load(tmp_path).flow_trend_enabled
+    monkeypatch.setenv("FEATURE_FLOW_TREND_ENABLED", "true")
     config = Settings.load(tmp_path)
-    assert config.flow_trend_owner_dm_enabled and not config.personal_execution_enabled
+    assert config.flow_trend_enabled and not config.personal_execution_enabled

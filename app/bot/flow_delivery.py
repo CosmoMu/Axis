@@ -238,7 +238,7 @@ def daily_card(day: date, state: dict) -> discord.Embed:
     return card
 
 
-_TREND_LABEL = "区间突破动量 · 期权模拟"
+_TREND_LABEL = "区间突破动量"
 _TREND_FOOTER = (
     f"AXIS · 每笔 1 张 · 往返费用 ${ROUND_TRIP_FEE:g} · 净收益率按入场权利金计算 · 未向券商下单"
 )
@@ -293,8 +293,8 @@ def trend_trade_card(trade: dict, *, closed: bool = False) -> discord.Embed:
     else:
         line += f"\n最长持有 {signal.max_minutes} 分钟，收盘前退出"
     card = discord.Embed(
-        title=f"{action} · {trade['contract']}",
-        description=f"{line}\n{_TREND_LABEL} · {entry:%Y-%m-%d}",
+        title=f"{_TREND_LABEL} · {action} · {trade['contract']}",
+        description=f"{line}\n{entry:%Y-%m-%d} ET",
         colour=0xE98181 if priced and trade["net"] < 0 else 0x70D5B6,
     )
     reason = signal.reason.removeprefix("W1 · 区间突破 · ")
@@ -330,7 +330,7 @@ def trend_daily_card(day: date, state: dict) -> discord.Embed:
     amount = f"{total:+,.2f} 美元" if count else "—"
     rate = f"{wins / count:.1%}" if count else "—"
     card = discord.Embed(
-        title=f"{_TREND_LABEL} · 收盘",
+        title=f"{_TREND_LABEL} · 期权模拟 · 收盘",
         description=(
             f"净盈亏 **{amount}** · 胜率 **{rate}**\n"
             f"已计 {count} 笔 · {wins} 胜 {losses} 负 {count - wins - losses} 平\n"
@@ -369,30 +369,17 @@ def trend_daily_card(day: date, state: dict) -> discord.Embed:
     return card
 
 
-async def owner_dm(bot: discord.Client, guild_id: int, owner_id: int) -> discord.DMChannel:
-    """Never use a guild channel as fallback. Administrators can see private guild rooms."""
-    guild = bot.get_guild(guild_id)
-    if not owner_id or not guild or guild.id != guild_id or guild.owner_id != owner_id:
-        raise PermissionError("FLOW owner mismatch")
-    channel = await bot.create_dm(discord.Object(id=owner_id))
-    if (
-        not isinstance(channel, discord.DMChannel)
-        or not bot.user
-        or channel.me.id != bot.user.id
-        or len(channel.recipients) != 1
-        or channel.recipients[0].id != owner_id
-        or channel.recipients[0].bot
-        or guild.owner_id != owner_id
-    ):
-        raise PermissionError("Invalid FLOW DM recipient")
-    return channel
+def _guild_sender(channel: discord.TextChannel) -> discord.Member:
+    if not isinstance(channel, discord.TextChannel) or channel.guild.me is None:
+        raise PermissionError("FLOW requires a guild text channel")
+    return channel.guild.me
 
 
 async def find_delivery(
-    channel: discord.TextChannel | discord.DMChannel, card: discord.Embed
+    channel: discord.TextChannel, card: discord.Embed
 ) -> discord.Message | None:
     """Recover an acknowledged send after a lost database commit, without posting again."""
-    sender = channel.me if isinstance(channel, discord.DMChannel) else channel.guild.me
+    sender = _guild_sender(channel)
     async for old in channel.history(limit=40):
         if (
             old.author.id == sender.id
@@ -406,7 +393,7 @@ async def find_delivery(
 
 
 async def deliver(
-    channel: discord.TextChannel | discord.DMChannel,
+    channel: discord.TextChannel,
     card: discord.Embed,
     *,
     image: bytes | None = None,
@@ -415,6 +402,7 @@ async def deliver(
 ) -> discord.Message:
     """Edit dashboards in place. Reconcile a lost receipt before creating a new message."""
     if existing:
+        _guild_sender(channel)
         return await channel.get_partial_message(existing).edit(embed=card)
     if matched := await find_delivery(channel, card):
         return matched

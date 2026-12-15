@@ -1,10 +1,20 @@
 """Offline tests for private interval-breakout option cards."""
 
 from datetime import datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
+import discord
 import pytest
 
-from app.bot.flow_delivery import trend_daily_card, trend_trade_card
+from app.bot.flow_delivery import (
+    daily_card,
+    deliver,
+    find_delivery,
+    trade_card,
+    trend_daily_card,
+    trend_trade_card,
+)
 from app.services.flow import signal_data
 from app.services.flow_strategy import Signal
 from app.services.trading_calendar import ET
@@ -51,7 +61,8 @@ def test_trend_trade_leads_with_option_prices_and_net_after_costs_once():
     assert "模拟入场 · AMD 12/18 100C" in entry.title
     assert "1 张 · 卖一 **$2.00**" in entry.description
     assert "10:40:08" in entry.description and "15 分钟" in entry.description
-    assert "区间突破动量 · 期权模拟" in entry.description
+    assert entry.title.startswith("区间突破动量 · ")
+    assert "区间突破动量" not in entry.description
     assert "10:40 触发 · AMD $101.00" in entry.fields[0].name
     assert "标的目标 $102.50 · 失效位 $100.00" in entry.fields[0].value
     assert "匹配 85/100" in entry.fields[0].value
@@ -137,3 +148,42 @@ def test_summary_with_24_option_trades_stays_within_embed_limits():
     assert all(len(f.value) <= 1024 for f in card.fields)
     assert sum(f.value.count("MSFT") for f in card.fields) == 24
     assert "已计 24 笔" in card.description and "100.0%" in card.description
+
+
+@pytest.mark.asyncio
+async def test_shared_channel_keeps_the_two_strategies_distinct_and_idempotent():
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.guild = SimpleNamespace(me=SimpleNamespace(id=42))
+    new = trend_trade_card(sample())
+    old = trade_card(sample())
+    assert new.title != old.title
+    assert trend_trade_card(priced(), closed=True).title.startswith("区间突破动量 · 模拟离场")
+    assert (
+        trend_daily_card(DAY, {}).title
+        != daily_card(DAY, dict(trades=[], observed=1, expected=389)).title
+    )
+
+    async def history(*, limit):
+        yield SimpleNamespace(id=1, author=channel.guild.me, embeds=[old])
+        yield SimpleNamespace(id=2, author=SimpleNamespace(id=43), embeds=[new])
+        yield SimpleNamespace(id=3, author=channel.guild.me, embeds=[new])
+
+    channel.history.side_effect = history
+    assert (await deliver(channel, new)).id == 3
+    assert (await deliver(channel, old)).id == 1
+    channel.send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_guild_delivery_cannot_create_edit_or_reconcile_a_direct_message():
+    dm = MagicMock(spec=discord.DMChannel)
+    card = trend_trade_card(sample())
+    with pytest.raises(PermissionError):
+        await find_delivery(dm, card)
+    with pytest.raises(PermissionError):
+        await deliver(dm, card)
+    with pytest.raises(PermissionError):
+        await deliver(dm, card, existing=123)
+    dm.history.assert_not_called()
+    dm.send.assert_not_awaited()
+    dm.get_partial_message.assert_not_called()
