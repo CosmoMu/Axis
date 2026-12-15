@@ -65,14 +65,14 @@ async def validate(trade, rows, mode):
         return "blocked"
     [item] = restored["trades"]
     assert item["signal"]["direction"] == trade["side"]
-    assert f"匹配 {trade['score']}/100" in trade_card(item).description
+    assert f"匹配 {trade['score']}/100" in trade_card(item, demo=True).description
     assert bool(item.get("proxy")) == (mode == "wide")
     # Replay all newly completed minutes in one restart catch-up.
     await advance(
         restored, {symbol: rows[: j + 1]}, feed, rows[j].ts.replace(second=8), close, weighted=True
     )
     assert len(restored["trades"]) == 1 and item["reason"] == trade["reason"]
-    assert "exit_at" in item and "模拟离场" in trade_card(item, closed=True).title
+    assert "exit_at" in item and "模拟离场" in trade_card(item, closed=True, demo=True).title
     if mode == "wide":
         assert "net" not in item
         return "proxy"

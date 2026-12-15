@@ -7,11 +7,11 @@ import math
 import re
 import threading
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta
-from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal, InvalidOperation
 from time import monotonic
 from typing import Any
 
@@ -26,6 +26,14 @@ ETF_FUTURES = {"SPY": "MES / ES", "QQQ": "MNQ / NQ", "GLD": "MGC / GC"}
 MAX_ENTRY_SPREAD = Decimal("0.08")
 MAX_SNAPSHOT_AGE = timedelta(seconds=15)
 _OPTION = re.compile(r"US\.([A-Z]+)(\d{6})([CP])([1-9]\d{0,7})")
+_BAD_CONTRACT = re.compile(
+    r"not listed|not exist|(?:invalid|unknown|illegal) (?:stock|code|symbol|security|contract)"
+    r"|(?:stock|code|symbol|security|contract) (?:is )?(?:invalid|not found)"
+    r"|代码(?:错误|有误|无效)|无效代码|不存在|無效代碼|代碼(?:錯誤|有誤|無效)",
+    re.IGNORECASE,
+)
+_CONTRACT_SIZE = 100
+_ENTRY_WINDOW = timedelta(seconds=26)
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +74,70 @@ def contract_code(symbol: str, side: str, spot: float, day: date) -> str:
     strike = (price / step).to_integral_value(rounding=ROUND_HALF_UP) * step
     expiry = day + timedelta(days=(4 - day.weekday()) % 7 or 7)
     return moomoo_option_code(massive_option_ticker(symbol, expiry, strike, side))
+
+
+def _budget_distance(symbol: str) -> Decimal:
+    return Decimal("0.015") if symbol in ETF_FUTURES else Decimal("0.04")
+
+
+def budget_codes(symbol: str, side: str, spot: float, day: date) -> tuple[str, ...]:
+    """Near-to-far search keys only. A key never establishes that a contract is listed."""
+    symbol, side = symbol.strip().upper(), side.strip().upper()
+    if symbol not in SYMBOLS or side not in {"CALL", "PUT"}:
+        return ()
+    try:
+        price = Decimal(str(spot))
+    except InvalidOperation:
+        return ()
+    if not price.is_finite() or not 0 < price < 100_000:
+        return ()
+    step = Decimal(1) if symbol in ETF_FUTURES else Decimal("2.5")
+    direction = 1 if side == "CALL" else -1
+    rounding = ROUND_CEILING if direction == 1 else ROUND_FLOOR
+    strike = (price / step).to_integral_value(rounding=rounding) * step
+    limit = price * _budget_distance(symbol)
+    expiry = day + timedelta(days=(4 - day.weekday()) % 7 or 7)
+    codes = []
+    while 0 < strike < 100_000 and abs(strike - price) <= limit and len(codes) < 32:
+        codes.append(moomoo_option_code(massive_option_ticker(symbol, expiry, strike, side)))
+        strike += direction * step
+    return tuple(codes)
+
+
+def _budget_rank(
+    quote: OptionQuote, spot: float, budget: Decimal | None, minimum: Decimal
+) -> tuple[float, bool, float] | None:
+    """Rank the smallest whole-contract entry for this book, never an assumed fill."""
+    unit = Decimal(str(quote.ask)) * _CONTRACT_SIZE
+    initial = math.ceil(minimum / unit)
+    premium = initial * unit
+    if budget is not None and premium > budget:
+        return None
+    # A single contract cannot be scaled out. Weigh that, a full distance
+    # band or a full spread band like 10% over the requested premium.
+    excess = float((premium - minimum) / minimum)
+    distance = abs(quote.strike / spot - 1) / float(_budget_distance(quote.symbol))
+    spread = (quote.ask - quote.bid) * 2 / (quote.ask + quote.bid) / float(MAX_ENTRY_SPREAD)
+    score = 10 * excess + (initial == 1) + distance + spread
+    return score, quote.delta is None, distance
+
+
+def _budget_book_ok(code: str, quote: OptionQuote, now: datetime) -> bool:
+    minute = now.replace(second=0, microsecond=0)
+    received = quote.received_at or now
+    delta = quote.delta
+    return (
+        quote.code == code
+        and _parse_contract(code, now.date())
+        == (quote.symbol, quote.expiry, quote.strike, quote.side)
+        and quote.timestamp.tzinfo is not None
+        and received.tzinfo is not None
+        and minute <= quote.timestamp <= received < minute + _ENTRY_WINDOW
+        and max(received, now) - quote.timestamp <= MAX_SNAPSHOT_AGE
+        and quote.ask >= 0.50
+        and entry_spread_ok(quote)
+        and (delta is None or 0.25 <= (delta if quote.side == "CALL" else -delta) <= 0.65)
+    )
 
 
 def _local(value: datetime) -> datetime:
@@ -118,17 +190,25 @@ def _optional_greek(value: Any) -> float | None:
     return number if math.isfinite(number) else None
 
 
-def _valid_book(row: dict[str, Any], received: datetime) -> tuple[float, float, datetime] | None:
+def _valid_book(
+    row: dict[str, Any], received: datetime, contract: tuple[str, date, float, str]
+) -> tuple[float, float, datetime] | None:
     # update_time is the snapshot timestamp, not per-side tick time. Never substitute
     # the last trade or the client fetch time for an absent or stale two-sided quote.
     stamp = _quote_time(row.get("update_time"))
     if stamp is None or not timedelta(0) <= received - stamp <= MAX_SNAPSHOT_AGE:
         return None
+    symbol, expiry, strike, side = contract
     try:
         bid, ask = float(row["bid_price"]), float(row["ask_price"])
         if (
             row.get("suspension")
             or not row.get("option_valid", True)
+            or row.get("stock_owner", f"US.{symbol}") != f"US.{symbol}"
+            or row.get("option_type", side) != side
+            or str(row.get("strike_time", expiry))[:10] != expiry.isoformat()
+            or float(row.get("option_strike_price", strike)) != strike
+            or float(row.get("option_contract_size", _CONTRACT_SIZE)) != _CONTRACT_SIZE
             or not 0 < bid <= ask < math.inf
             or any(not 0 < float(row[k]) < math.inf for k in ("bid_vol", "ask_vol") if k in row)
         ):
@@ -251,33 +331,20 @@ class FlowQuotes:
             if not self._calendar.is_market_open(now):
                 return {}
             wanted = {code: info for code in codes if (info := _parse_contract(code, now.date()))}
-            # Keep spare room for other AXIS services sharing this OpenD account.
-            tick = monotonic()
-            while self._snapshots and tick - self._snapshots[0] >= 30:
-                self._snapshots.popleft()
-            if not wanted or len(wanted) > 400 or len(self._snapshots) >= 20:
+            if not wanted or len(wanted) > 400:
                 return {}
-            self._snapshots.append(tick)
+            result: dict[str, OptionQuote] = {}
+            seen: set[str] = set()
             try:
-                status, frame = self._connect().get_market_snapshot(list(wanted))
-                received = _local(self._clock())
-                if (
-                    status != self._sdk.RET_OK
-                    or received.date() != now.date()
-                    or not self._calendar.is_market_open(received)
-                ):
-                    return {}
-                result: dict[str, OptionQuote] = {}
-                seen: set[str] = set()
-                for row in frame.to_dict("records"):
+                for row, received in self._snapshot_rows(list(wanted), now):
                     code = row.get("code")
-                    if code not in wanted:
+                    if not isinstance(code, str) or code not in wanted:
                         continue
                     if code in seen:
                         result.pop(code, None)
                         continue
                     seen.add(code)
-                    if book := _valid_book(row, received):
+                    if book := _valid_book(row, received, wanted[code]):
                         result[code] = OptionQuote(
                             code,
                             *book,
@@ -286,10 +353,57 @@ class FlowQuotes:
                             theta=_optional_greek(row.get("option_theta")),
                             received_at=received,
                         )
-                return result
             except Exception:
                 self._disconnect()
-                return {}
+            # An earlier successful sub-batch may have expired while isolating a bad code.
+            available = _local(self._clock())
+            return {
+                code: replace(book, received_at=available)
+                for code, book in result.items()
+                if timedelta(0) <= available - book.timestamp <= MAX_SNAPSHOT_AGE
+            }
+
+    def _snapshot_rows(
+        self, codes: list[str], now: datetime
+    ) -> Iterator[tuple[dict[str, Any], datetime]]:
+        """Isolate explicitly rejected contracts without retrying outages or rate limits."""
+        pending = [codes]
+        minute = now.replace(second=0, microsecond=0)
+        deadline = minute + (_ENTRY_WINDOW if now.second < 26 else timedelta(minutes=1))
+        # Eleven calls suffice to isolate one unnamed bad key among 32 candidates.
+        # Do not consume the full rolling quota when an entire chain is unavailable.
+        for _ in range(11):
+            if not pending:
+                return
+            # Every retry consumes the same OpenD budget as the original request.
+            tick = monotonic()
+            while self._snapshots and tick - self._snapshots[0] >= 30:
+                self._snapshots.popleft()
+            if len(self._snapshots) >= 20:
+                return
+            batch = pending.pop()
+            self._snapshots.append(tick)
+            status, frame = self._connect().get_market_snapshot(batch)
+            received = _local(self._clock())
+            if received.date() != now.date() or not self._calendar.is_market_open(received):
+                return
+            if status == self._sdk.RET_OK:
+                for row in frame.to_dict("records"):
+                    if row.get("code") in batch:
+                        yield row, received
+            elif not _BAD_CONTRACT.search(str(frame)):
+                return
+            elif len(batch) > 1:
+                # Some OpenD versions identify the unlisted code; others reject
+                # the whole batch. Bisect only the latter, nearest strikes first.
+                valid = [code for code in batch if code not in str(frame)]
+                if 0 < len(valid) < len(batch):
+                    pending.append(valid)
+                else:
+                    mid = len(batch) // 2
+                    pending.extend((batch[mid:], batch[:mid]))
+            if received >= deadline:
+                return
 
 
 class PollQuotes:
@@ -310,6 +424,36 @@ class PollQuotes:
         if key not in self._books:
             self._books[key] = await self.source.select(symbol, side, spot, now)
         return self._books[key]
+
+    async def select_budget(
+        self,
+        symbol: str,
+        side: str,
+        spot: float,
+        now: datetime,
+        *,
+        budget: float | None,
+        minimum: float = 500.0,
+    ) -> OptionQuote | None:
+        """A missing cap allows a conditional quote only with a positive minimum."""
+        local = _local(now)
+        if local.second >= 26 or not 0 < minimum < math.inf:
+            return None
+        if budget is not None and not max(minimum, 0.50 * _CONTRACT_SIZE) <= budget < math.inf:
+            return None
+        codes = budget_codes(symbol, side, spot, local.date())
+        if not codes:
+            return None
+        books = await self.quotes(list(codes), now)
+        cap = Decimal(str(budget)) if budget is not None else None
+        floor = Decimal(str(minimum))
+        ranked = []
+        for code, book in books.items():
+            if _budget_book_ok(code, book, local):
+                rank = _budget_rank(book, float(spot), cap, floor)
+                if rank is not None:
+                    ranked.append((rank, book))
+        return min(ranked, key=lambda item: item[0])[1] if ranked else None
 
     async def quotes(self, codes: list[str], now: datetime) -> dict[str, OptionQuote]:
         missing = [code for code in dict.fromkeys(codes) if (now, code) not in self._books]

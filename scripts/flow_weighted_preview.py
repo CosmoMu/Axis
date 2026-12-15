@@ -94,7 +94,7 @@ def load_demo() -> tuple[str, datetime, list[Bar]]:
 
 
 def marked_card(trade: dict, *, closed: bool) -> discord.Embed:
-    card = trade_card(trade, closed=closed)
+    card = trade_card(trade, demo=True, closed=closed)
     card.title = f"历史演练 · {card.title}"
     card.description = f"**模拟合约和报价 · 不计战绩**\n{card.description}"
     card.set_footer(text="AXIS · 固定买一 $1.99 / 卖一 $2.00 · 仅演示价差和手续费")
@@ -142,7 +142,7 @@ def historical_cards(trade: dict, report: dict) -> tuple[discord.Embed, discord.
     )
 
     def render(closed):
-        card = trade_card(replay, closed=closed)
+        card = trade_card(replay, demo=True, closed=closed)
         card.title = f"历史演练 · {card.title}"
         card.description = (
             f"**历史成交回放 · 不计战绩** · {start:%Y-%m-%d} ET\n"

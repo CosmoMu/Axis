@@ -56,26 +56,24 @@ def priced(**changes):
     return {**trade, **changes}
 
 
-def test_trend_trade_leads_with_option_prices_and_net_after_costs_once():
-    entry = trend_trade_card(sample())
-    assert "模拟入场 · AMD 12/18 100C" in entry.title
-    assert "1 张 · 卖一 **$2.00**" in entry.description
-    assert "10:40:08" in entry.description and "15 分钟" in entry.description
-    assert entry.title.startswith("区间突破动量 · ")
-    assert "区间突破动量" not in entry.description
-    assert "10:40 触发 · AMD $101.00" in entry.fields[0].name
-    assert "标的目标 $102.50 · 失效位 $100.00" in entry.fields[0].value
-    assert "匹配 85/100" in entry.fields[0].value
-    assert "W1" not in str(entry.to_dict()) and "US.AMD" not in str(entry.to_dict())
-    end = trend_trade_card(priced(), closed=True)
-    assert "模拟离场 · AMD 12/18 100C" in end.title
-    assert "1 张 · 买一 **$2.50**" in end.description
-    assert "+48.00 美元 · +24.00%" in end.description
-    assert "10:55:11 ET" in end.description
-    assert "10:55 达到持有时限" in end.description
-    assert "往返费用 $2" in end.footer.text and "未向券商下单" in end.footer.text
-    loss = trend_trade_card(priced(exit=1.75, net=-27, reason="SL"), closed=True)
-    assert "失效位" in loss.description and "-27.00 美元 · -13.50%" in loss.description
+@pytest.mark.parametrize("render", [trade_card, trend_trade_card])
+def test_real_notice_is_compact_and_excludes_simulation(render):
+    entry = render(sample())
+    assert entry.title == "入场 · AMD 12/18 100C"
+    assert entry.description.startswith("**$2.00**")
+    assert "看涨" in entry.description and "10:40" in entry.description
+    assert "匹配" not in entry.description and "匹配 85/100" in entry.fields[0].value
+    assert "卖一" in entry.footer.text and "15 分钟" in entry.footer.text
+    end = render(priced(), closed=True)
+    assert end.title == "离场 · AMD 12/18 100C"
+    assert "$2.00 → $2.50" in end.description and "+25.00%" in end.description
+    assert "买一" in end.footer.text and "达到跟踪时限" in end.description
+    for card in (entry, end):
+        assert not any(
+            x in str(card.to_dict()) for x in ("模拟", "手续费", "净盈亏", "成交", "US.AMD")
+        )
+    loss = render(priced(exit=1.75, net=-27, reason="SL"), closed=True)
+    assert "失效位" in loss.description and "-12.50%" in loss.description
     assert loss.colour != end.colour
 
 
@@ -84,7 +82,7 @@ def test_pending_unpriced_and_proxy_never_imply_an_option_exit():
     pending = trend_trade_card(trade, closed=True)
     assert "等待有效买价" in pending.description and "买一 **" not in pending.description
     missed = trend_trade_card(priced(unpriced=True), closed=True)
-    assert "未定价" in missed.title and "未计盈亏" in missed.description
+    assert "缺报价" in missed.title and "不计涨跌" in missed.description
     assert "+48.00" not in str(missed.to_dict())
     with pytest.raises(ValueError):
         trend_trade_card({"proxy": True})
@@ -93,15 +91,24 @@ def test_pending_unpriced_and_proxy_never_imply_an_option_exit():
 def test_trend_close_only_includes_delivered_priced_entries_and_never_shadow():
     trades = [
         priced(),
-        priced(exit=1.75, net=-27, reason="SL"),
-        priced(exit=2.02, net=0),
+        priced(exit=1.75, reason="SL"),
+        priced(exit=2.00),
         priced(contract="MISSED", missed_entry=True),
         priced(contract="NO_RECEIPT"),
         priced(contract="UNPRICED", unpriced=True),
         priced(contract="PROXY", proxy=True),
         priced(contract="DELETED"),
         priced(contract="NO_BOOK", exit=None),
+        priced(contract="NO_STAMP", exit_at=None),
+        priced(contract="BAD_ASK", entry=0),
+        priced(contract="BAD_BID", exit=-1),
+        priced(contract="BAD_TIME", exit_at="not-a-time"),
+        priced(contract="TOO_EARLY", exit_at=STAMP.isoformat()),
+        priced(contract="WRONG_DAY", exit_at=(STAMP + timedelta(days=1)).isoformat()),
     ]
+    # Historic accounting fields must not alter the quoted change.
+    trades[0].pop("net", None)
+    trades[1]["net"] = 999
     state = dict(
         trades=trades,
         receipts={
@@ -116,23 +123,26 @@ def test_trend_close_only_includes_delivered_priced_entries_and_never_shadow():
         skip_reasons={"报价缺失或失效": 2},
     )
     card = trend_daily_card(DAY, state)
-    assert "区间突破动量 · 期权模拟" in card.title
-    assert "+21.00 美元" in card.description and "33.3%" in card.description
-    assert "已计 3 笔 · 1 胜 1 负 1 平" in card.description
-    assert "2026-12-15 ET" in card.description
-    assert "10:40–10:55" in card.fields[0].value and "+24.00%" in card.fields[0].value
+    assert card.title == "区间突破动量 · 收盘"
+    assert "上涨比例 **33.3%** · 已计 3 笔" in card.description
+    assert "上涨 1 笔 · 下跌 1 笔 · 持平 1 笔" in card.description
+    assert "2026-12-15 ET · 首次卖一 → 离场买一" in card.description
+    rows = card.fields[0].value
+    assert "10:40–10:55" in rows and "$2.00 → $2.50 · +25.00%" in rows
+    assert "$2.00 → $1.75 · -12.50%" in rows and "$2.00 → $2.00 · 0.00%" in rows
     assert "386/389" in card.fields[-1].value and "行情不完整 3 分钟" in card.fields[-1].value
-    assert "未投递入场 3 笔 · 未定价 2 笔" in card.fields[-1].value
+    assert "未投递入场 3 笔 · 未定价 8 笔" in card.fields[-1].value
     assert "报价缺失或失效 2" in card.fields[-1].value
     assert "未向券商下单" in card.footer.text
-    for omitted in ("SHADOW", "MISSED", "NO_RECEIPT", "UNPRICED", "PROXY", "DELETED", "NO_BOOK"):
-        assert omitted not in str(card.to_dict())
+    text = str(card.to_dict())
+    assert all(trade["contract"] not in text for trade in trades[3:])
+    assert all(term not in text for term in ("SHADOW", "999", "模拟", "盈亏", "费用", "胜率", "张"))
 
 
-def test_zero_sample_has_no_fictitious_net_or_win_rate():
+def test_zero_sample_has_no_fictitious_rise_rate():
     card = trend_daily_card(DAY, {"trades": [priced()]})
-    assert "净盈亏 **—** · 胜率 **—**" in card.description
-    assert "已计 0 笔" in card.description and "未投递入场 1 笔" in card.fields[-1].value
+    assert "上涨比例 **—** · 已计 0 笔" in card.description
+    assert "未投递入场 1 笔" in card.fields[-1].value
     assert "AMD" not in str(card.to_dict())
 
 
@@ -156,8 +166,8 @@ async def test_shared_channel_keeps_the_two_strategies_distinct_and_idempotent()
     channel.guild = SimpleNamespace(me=SimpleNamespace(id=42))
     new = trend_trade_card(sample())
     old = trade_card(sample())
-    assert new.title != old.title
-    assert trend_trade_card(priced(), closed=True).title.startswith("区间突破动量 · 模拟离场")
+    assert new.title == old.title and new.fields[0].name != old.fields[0].name
+    assert trend_trade_card(priced(), closed=True).title.startswith("离场 · ")
     assert (
         trend_daily_card(DAY, {}).title
         != daily_card(DAY, dict(trades=[], observed=1, expected=389)).title

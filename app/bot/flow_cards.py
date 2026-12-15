@@ -21,7 +21,7 @@ def _et(ts: datetime) -> datetime:
 
 
 def _card(name: str, now: datetime, demo: bool) -> discord.Embed:
-    mode = "内部测试 · 历史回放" if demo else "OpenD 真实行情 · 盘中模拟"
+    mode = "内部测试 · 历史回放" if demo else "OpenD 真实行情 · 盘中信号"
     card = discord.Embed(
         title=f"AXIS · {name}",
         description=f"**{mode}**　`{_et(now):%Y-%m-%d %H:%M} ET`",
@@ -174,7 +174,7 @@ def radar(bars: dict[str, list[Bar]], now: datetime, demo: bool = False) -> disc
     if demo:
         card.description += f"\n{summary}"
     else:
-        card.description = f"{summary}\n`{_et(now):%H:%M} ET` · 盘中模拟"
+        card.description = f"{summary}\n`{_et(now):%H:%M} ET` · 盘中信号"
     for symbol, rows in sessions.items():
         name, value = _radar_row(symbol, rows, active) if rows else (symbol, _MISSING)
         card.add_field(name=name, value=value, inline=False)
@@ -186,7 +186,7 @@ def radar(bars: dict[str, list[Bar]], now: datetime, demo: bool = False) -> disc
         )
     card.add_field(name="判断规则", value=detail, inline=False)
     source = "" if demo else f"OpenD 真实行情 · {_et(now):%Y-%m-%d} · "
-    card.set_footer(text=source + "匹配分不代表胜率 · 模拟入场另查报价和风险")
+    card.set_footer(text=source + "匹配分不代表胜率 · 入场另查期权报价与预算")
     return card
 
 

@@ -149,7 +149,7 @@ categories:
       - key: flow_index_options
         name: "⚡・指数与黄金"
         type: text
-        topic: "SPY、QQQ、GLD 期权的盘中模拟进出场。成本不合适时只提示 ETF 方向。所有价格按标的标注，无期货报价或自动下单。"
+        topic: "SPY、QQQ、GLD 期权实时盘口提醒。首笔至少 500 美元，含一次顺势加仓的权利金上限为参考权益的 20%，不含手续费。未设权益时仅提示条件。不读取账户、不下单。"
         everyone_view: false
         everyone_send: false
         newcomer_view: false
@@ -164,7 +164,7 @@ categories:
       - key: flow_stock_options
         name: "🎯・个股期权"
         type: text
-        topic: "NVDA、AMD、TSLA、AAPL、MSFT 的 W1 期权模拟进出场。按真实盘口估算，每次一张，最长观察 15 分钟，不执行券商交易。"
+        topic: "NVDA、AMD、TSLA、AAPL、MSFT 期权实时盘口提醒。首笔至少 500 美元，含一次顺势加仓的权利金上限为参考权益的 20%，不含手续费。未设权益时仅提示条件。不读取账户、不下单。"
         everyone_view: false
         everyone_send: false
         newcomer_view: false
@@ -194,7 +194,7 @@ categories:
       - key: flow_results
         name: "🏆・交易战绩"
         type: text
-        topic: "收盘后复盘 W1 盘中模拟。按有效期权买卖盘扣费统计净额和胜率，另列缺价、未投递及 ETF 方向提示。后台对照策略不计入。"
+        topic: "开盘区间首破与区间突破动量分别收盘复盘。按已投递且报价完整的信号，统计首次卖一到最终买一的变化和上涨比例。分批止盈不改变基准，不统计账户盈亏。"
         everyone_view: false
         everyone_send: false
         newcomer_view: false

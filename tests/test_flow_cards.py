@@ -78,7 +78,7 @@ def test_radar_matches_real_w1_candidate_in_both_directions(price, direction):
     end = NOW.replace(hour=10, minute=40)
     data = {s: _session(end, price) for s in SYMBOLS}
     card = radar(data, end)
-    assert "OpenD 真实行情" in card.footer.text and "盘中模拟" in card.description
+    assert "OpenD 真实行情" in card.footer.text and "盘中信号" in card.description
     assert "W1" not in card.description and "首破" not in card.description
     assert card.fields[-1].name == "判断规则"
     assert "W1" in card.fields[-1].value and "65 分起" in card.fields[-1].value

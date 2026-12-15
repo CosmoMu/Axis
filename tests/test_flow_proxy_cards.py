@@ -79,39 +79,50 @@ def test_etf_with_valid_option_keeps_the_option_card():
         "net": 48,
     }
     card = trade_card(trade, closed=True)
-    assert trade["contract"] in card.title and "期权模拟" in card.description
-    assert card.fields[-1].name == "期权 · 1 张"
-    assert "净盈亏　**+48.00 美元**" in card.fields[-1].value
+    assert trade["contract"] in card.title and "离场" in card.title
+    assert "+40.00%" in card.description
+    assert "净盈亏" not in str(card.to_dict())
     assert "MGC" not in str(card.to_dict())
 
 
 def test_daily_keeps_etf_outcomes_separate_from_option_stats_and_rows():
+    stamps = dict(entry_at=START.isoformat(), exit_at=END.isoformat(), entry=2.0)
     options = [
-        dict(symbol="GLD", contract="GLD 12/18 100C", reason="TP", net=65),
-        dict(symbol="AMD", contract="AMD 12/18 100P", reason="SL", net=-15),
-        dict(symbol="SPY", contract="SPY 12/18 100C", reason="TIME", unpriced=True),
+        dict(stamps, symbol="GLD", contract="GLD 12/18 100C", reason="TP", exit=2.5),
+        dict(stamps, symbol="AMD", contract="AMD 12/18 100P", reason="SL", exit=1.5),
+        dict(stamps, symbol="SPY", contract="SPY 12/18 100C", reason="TIME", unpriced=True),
     ]
     proxies = [
         dict(_proxy(), reason=reason, exit_at=END.isoformat())
         for reason in ("TP", "TP", "SL", "TIME", "CLOSE", "GAP")
     ]
-    state = dict(trades=options, observed=389, expected=389)
+    state = dict(
+        trades=options,
+        receipts={f"entry{i}": i + 10 for i in range(len(options) + len(proxies))},
+        observed=389,
+        expected=389,
+    )
     baseline = daily_card(START.date(), state)
     card = daily_card(START.date(), {**state, "trades": options + proxies})
+    assert card.title == "开盘首破 · 收盘"
     assert card.description == baseline.description
-    assert "期权净额 **+50.00 美元** · 胜率 50.0%" in card.description
-    assert "已计 2 笔 · 未定价 1 笔" in card.description
+    assert "上涨比例 **50.0%** · 已计 2 笔" in card.description
+    assert "上涨 1 笔 · 下跌 1 笔 · 持平 0 笔" in card.description
     assert card.to_dict()["fields"][:-1] == baseline.to_dict()["fields"]
-    index, stocks, summary = card.fields
-    assert "GLD 12/18 100C" in index.value and "AMD 12/18 100P" in stocks.value
-    assert "ETF 方向提示 · 6 次" in summary.name
+    index, stocks, coverage, summary = card.fields
+    assert "GLD 12/18 100C" in index.value and "$2.00 → $2.50 · +25.00%" in index.value
+    assert "AMD 12/18 100P" in stocks.value and "$2.00 → $1.50 · -25.00%" in stocks.value
+    assert "未定价 1 笔" in coverage.value
+    assert "ETF 方向观察 · 6 次" in summary.name
     assert "触及目标 2 次 · 失效 1 次" in summary.value
     assert "到时或收盘 2 次 · 数据中断 1 次" in summary.value
+    assert all(term not in str(card.to_dict()) for term in ("模拟", "盈亏", "费用", "胜率", "张"))
 
 
 def test_proxy_only_day_does_not_report_unpriced_options_or_win_rate():
     trade = dict(_proxy(), reason="TP", exit_at=END.isoformat())
-    card = daily_card(START.date(), dict(trades=[trade], observed=389, expected=389))
-    assert "期权净额 **—** · 胜率 —" in card.description
-    assert "已计 0 笔 · 未定价 0 笔" in card.description
-    assert len(card.fields) == 1 and "触及目标 1 次" in card.fields[0].value
+    state = dict(trades=[trade, trade], observed=389, expected=389, receipts={"entry0": 111})
+    card = daily_card(START.date(), state)
+    assert "上涨比例 **—** · 已计 0 笔" in card.description
+    assert "未投递入场 0 笔 · 未定价 0 笔" in card.fields[0].value
+    assert len(card.fields) == 2 and "触及目标 1 次" in card.fields[1].value

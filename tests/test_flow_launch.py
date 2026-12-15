@@ -72,34 +72,70 @@ def test_tracker_uses_current_underlying_only_and_links_entry():
     assert not end.fields and "已结束 **1**" in end.description and "2026-12-14" in end.description
 
 
+def test_tracker_uses_each_strategy_receipt_for_the_same_contract():
+    trend = dict(
+        delivery="channels",
+        trades=[sample(), dict(sample(), unpriced=True)],
+        receipts={"entry0": 222, "entry1": 333},
+    )
+    state = dict(trades=[sample()], receipts={"entry0": 111}, trend=trend)
+    card = tracking_card(NOW.date(), state, {}, NOW, IDS)
+    assert "**开盘首破**　跟踪中 **1**　已结束 **0**" in card.description
+    assert "**区间突破动量**　跟踪中 **1**　已结束 **1**" in card.description
+    first, momentum = card.fields
+    assert "开盘首破 · AMD 12/18 100C" in first.name and "/111)" in first.value
+    assert "区间突破动量 · AMD 12/18 100C" in momentum.name and "/222)" in momentum.value
+    state["trades"][0]["exit_at"] = NOW.isoformat()
+    trend["trades"][0]["exit_at"] = NOW.isoformat()
+    state["finished"] = True
+    end = tracking_card(NOW.date(), state, {}, NOW, IDS)
+    assert not end.fields
+    assert "**开盘首破**　跟踪中 **0**　已结束 **1**" in end.description
+    assert "**区间突破动量**　跟踪中 **0**　已结束 **2**" in end.description
+
+
+@pytest.mark.parametrize(
+    "metadata", [{}, {"delivery": "dm"}, {"delivery": "channels", "owner_id": 5}]
+)
+def test_tracker_never_replays_private_or_unmarked_trend_entries(metadata):
+    state = dict(
+        trades=[],
+        trend=dict(**metadata, receipts={"entry0": 333}, trades=[sample()]),
+    )
+    card = tracking_card(NOW.date(), state, {}, NOW, IDS)
+    assert not card.fields and "区间突破动量" not in card.description
+
+
+def test_tracker_excludes_undelivered_and_shadow_entries_from_both_totals():
+    book = dict(
+        trades=[sample() for _ in range(6)],
+        receipts={"entry0": "deleted", "entry1": 0, "entry2": -1, "entry3": True, "entry4": 555},
+    )
+    book["trades"][4].update(missed_entry=True, exit_at=NOW.isoformat())
+    state = dict(**book, trend=dict(**book, delivery="channels"), shadow={"trades": [sample()]})
+    card = tracking_card(NOW.date(), state, {}, NOW, IDS)
+    assert not card.fields
+    assert card.description.count("跟踪中 **0**　已结束 **0**") == 2
+
+
 def test_daily_never_reports_unseen_entry_or_shadow_profit():
-    skipped = dict(sample(), missed_entry=True, reason="TP", net=999.5)
+    trade = dict(sample(), reason="TP", exit=2.80, exit_at=(NOW + MINUTE).isoformat())
     shadow = dict(trades=[{"symbol": "PRIVATE", "net": 999}])
     state = dict(
-        trades=[skipped],
+        trades=[trade, trade, trade, trade, trade, dict(trade, missed_entry=True)],
+        receipts={"entry1": 0, "entry2": -1, "entry3": True, "entry4": "deleted", "entry5": 333},
         shadow=shadow,
+        trend={"trades": [trade], "receipts": {"entry0": 444}},
         observed=300,
         expected=389,
         skip_reasons={"报价缺失或失效": 2},
         skipped=2,
     )
     card = daily_card(NOW.date(), state)
-    assert "未投递入场 1 次" in card.description
-    assert "报价缺失或失效 2" in card.description
-    assert "净额 **—**" in card.description and not card.fields
-    assert "999" not in str(card.to_dict())
-
-
-@pytest.mark.asyncio
-async def test_challenger_failure_does_not_change_primary(monkeypatch):
-    def broken(snapshot, *args):
-        snapshot["shadow"]["trades"].append("discard me")
-        raise RuntimeError("silent test")
-
-    monkeypatch.setattr(flow, "observe", broken)
-    state = {"trades": [sample()], "shadow": {"trades": []}}
-    await flow.FlowCog.compare(state, {}, NOW, STAMP)
-    assert state == {"trades": [sample()], "shadow": {"trades": []}, "shadow_errors": 1}
+    assert "未投递入场 6 笔" in card.fields[-1].value
+    assert "报价缺失或失效 2" in card.fields[-1].value
+    assert "上涨比例 **—** · 已计 0 笔" in card.description
+    assert all(term not in str(card.to_dict()) for term in ("AMD", "PRIVATE", "999"))
 
 
 @pytest.mark.asyncio
@@ -128,7 +164,7 @@ async def test_expired_entry_never_sends_an_orphan_exit(monkeypatch):
         await cog.settle(NOW.date())
         send.assert_awaited_once()
         assert send.await_args.args[0] == "flow_results"
-        assert "未投递入场 1 次" in send.await_args.args[1].description
+        assert "未投递入场 1 笔" in send.await_args.args[1].fields[-1].value
         await cog.settle(NOW.date())
         send.assert_awaited_once()
     finally:

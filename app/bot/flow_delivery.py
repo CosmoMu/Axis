@@ -5,17 +5,17 @@ from __future__ import annotations
 from collections import Counter
 from datetime import date, datetime, timedelta
 from io import BytesIO
-from math import fsum, isfinite
+from math import isfinite
 
 import discord
 
 from app.bot.flow_cards import _et
 from app.integrations.flow_quotes import ETF_FUTURES, SYMBOLS
-from app.services.flow import EXIT_LABELS, OPTION_MULTIPLIER, ROUND_TRIP_FEE, restore_signal
+from app.services.flow import EXIT_LABELS, restore_signal
+from app.services.flow_plan import required_equity
 from app.services.flow_strategy import _close
-from app.services.flow_weighted import ACTIVE
 
-# Keep the persisted channel ID. This room now tracks W1 alerts using the existing bars.
+# Both channel strategies share the existing tracker ID and underlying minute bars.
 TRACKER = "flow_futures"
 ROOMS = {
     "flow_market": "🧭・大盘看板",
@@ -98,12 +98,139 @@ def _proxy_card(trade: dict, *, demo: bool, closed: bool) -> discord.Embed:
     return card
 
 
-def trade_card(trade: dict, *, demo: bool = False, closed: bool = False) -> discord.Embed:
+def quote_change(trade: dict) -> float | None:
+    """Change from the observed ask to the observed bid, with no fill assumption."""
+    if trade.get("unpriced") or not trade.get("exit_at") or trade.get("proxy"):
+        return None
+    start, end = trade.get("entry"), trade.get("exit")
+    if not all(type(v) in (int, float) and isfinite(v) and v > 0 for v in (start, end)):
+        return None
+    return (end - start) / start
+
+
+def _option_notice(trade: dict, strategy: str, closed: bool, shared: bool) -> discord.Embed:
+    signal = restore_signal(trade)
+    start = _et(datetime.fromisoformat(trade["entry_at"]))
+    change = quote_change(trade) if closed else None
+    price = trade["entry"]
+    direction = "看涨" if signal.direction == "CALL" else "看跌"
+    if not closed:
+        action = "入场"
+        line = f"**${price:.2f}** · {direction} · {start:%H:%M} ET"
+    elif change is not None:
+        action = "离场"
+        end = _et(datetime.fromisoformat(trade["exit_at"]))
+        line = (
+            f"**${price:.2f} → ${trade['exit']:.2f}**　**{change:+.2%}**\n"
+            f"{EXIT_LABELS[trade['reason']]} · {end:%H:%M} ET"
+        )
+    else:
+        action = "离场 · 缺报价" if trade.get("unpriced") else "离场 · 等待报价"
+        status = "缺少有效买价，不计涨跌" if trade.get("unpriced") else "等待有效买价"
+        line = f"{EXIT_LABELS[trade['reason']]} · {status}\n入场参考 ${price:.2f}"
+    plan = trade.get("plan")
+    if plan and not closed:
+        initial_cost = round(price * plan["qty"] * 100, 2)
+        line += f"\n计划 {plan['qty']} 张 · ${initial_cost:,.2f} · SL ${price * 0.8:.2f}"
+        if plan["budget"] is None:
+            line += f"\n账户需 ≥ ${required_equity(initial_cost):,} · 不足跳过"
+    elif plan and closed and change is not None:
+        line += " · 剩余全部退出"
+    card = discord.Embed(
+        title=f"{action} · {trade['contract']}",
+        description=line,
+        colour=0xE98181 if change is not None and change < 0 else 0x70D5B6,
+    )
+    if shared:
+        strategy = "开盘首破 + 区间突破动量 · 同一信号"
+    detail = signal.reason
+    for prefix in ("W1 · 开盘区间首破 · ", "W1 · 区间突破 · "):
+        detail = detail.removeprefix(prefix)
+    ticker = trade["symbol"]
+    summary = (
+        f"{ticker} 触发 ${signal.reference:,.2f} · 目标 ${signal.target:,.2f}"
+        f" · 失效 ${signal.stop:,.2f}"
+    )
+    times = f"{start:%H:%M:%S} 卖一"
+    if change is not None:
+        times += f" → {end:%H:%M:%S} 买一"
+    else:
+        times += f" · 最长跟踪 {signal.max_minutes} 分钟"
+    if plan and not closed:
+        summary += f"\n期权 TP1 ${price * 1.2:.2f} · TP2 ${price * 1.4:.2f}"
+        if plan["budget"] is None:
+            summary += "\n含加仓总权利金 ≤ 账户 20% · 未含费用"
+        elif not plan["can_add"] and not plan["events"]:
+            summary += "\n额度不足以预留加仓 · 仅首笔"
+        else:
+            summary += "\n最多顺势加 1 张 · 总权利金 ≤ 参考权益 20%"
+    if plan and closed:
+        summary += f"\n参考均价 ${plan['basis']:.2f} · 最后 SL ${plan['sl']:.2f}"
+    card.add_field(name=strategy, value=f"{summary}\n{detail}", inline=False)
+    card.set_footer(text=f"AXIS · {start:%m/%d} ET · {times} · 仅行情提醒")
+    return card
+
+
+def trade_card(
+    trade: dict, *, demo: bool = False, closed: bool = False, shared: bool = False
+) -> discord.Embed:
     if trade.get("proxy"):
         return _proxy_card(trade, demo=demo, closed=closed)
+    if demo:
+        return _replay_card(trade, closed=closed)
+    return _option_notice(trade, "开盘首破", closed, shared)
+
+
+def trend_trade_card(trade: dict, *, closed: bool = False, shared: bool = False) -> discord.Embed:
+    if trade.get("proxy"):
+        raise ValueError("Trend requires an option quote")
+    return _option_notice(trade, "区间突破动量", closed, shared)
+
+
+def plan_card(trade: dict, event: dict, *, trend: bool, shared: bool) -> discord.Embed:
+    """Signal adjustments refer to a plan, never to account positions or fills."""
+    stamp = _et(datetime.fromisoformat(event["at"]))
+    qty = event["qty"]
+    action = event["action"]
+    if action == "ADD":
+        title = f"加仓提醒 · {trade['contract']}"
+        line = f"参考卖一 **${event['price']:.2f}** · 计划加 {qty} 张"
+        plan = trade["plan"]
+        line += f"\n合计 ${plan['spent']:,.2f}"
+        if plan["budget"] is None:
+            line += f" · 账户需 ≥ ${required_equity(plan['spent']):,}，不足不加"
+    else:
+        title = f"{action} · {trade['contract']}"
+        change = f"计划减 {qty} 张" if qty else "仅上调 SL"
+        line = f"参考买一 **${event['price']:.2f}** · {change}"
+    card = discord.Embed(
+        title=title,
+        description=f"{line}\n**SL → ${event['sl']:.2f}** · 计划余 {event['remaining']} 张",
+        colour=0x70D5B6,
+    )
+    label = "区间突破动量" if trend else "开盘首破"
+    if shared:
+        label = "开盘首破 + 区间突破动量 · 同一信号"
+    detail = f"参考均价 ${event['basis']:.2f}"
+    if action == "ADD":
+        detail += " · 不再加仓"
+        detail += f"\n新 TP1 ${event['basis'] * 1.2:.2f} · TP2 ${event['basis'] * 1.4:.2f}"
+        if plan["budget"] is None:
+            detail += "\n后续按加仓计划跟踪，未加仓沿用原计划"
+    elif action == "TP2":
+        detail += " · 最高买一回撤 15% 提醒离场"
+    else:
+        detail += " · SL 上移至参考均价"
+    card.add_field(name=label, value=detail, inline=False)
+    card.set_footer(text=f"AXIS · {stamp:%m/%d %H:%M:%S} ET · 仅行情提醒")
+    return card
+
+
+def _replay_card(trade: dict, *, closed: bool) -> discord.Embed:
+    """Historical scripts only. Live notifications never use replay P&L."""
     signal = restore_signal(trade)
-    mode = "内部测试 · 历史回放" if demo else "盘中跟踪 · 期权模拟"
-    action = "进出场复盘" if demo else "模拟离场" if closed else "模拟入场"
+    mode = "内部测试 · 历史回放"
+    action = "模拟离场" if closed else "模拟入场"
     value = trade.get("net") if closed else None
     entry = datetime.fromisoformat(trade["entry_at"])
     card = discord.Embed(
@@ -126,42 +253,53 @@ def trade_card(trade: dict, *, demo: bool = False, closed: bool = False) -> disc
     else:
         line += f" · 最长 {signal.max_minutes} 分钟，收盘前退出"
     card.add_field(name="期权 · 1 张", value=line, inline=False)
-    assumption = "决策后下一分钟首笔成交 · 单边滑点 1%" if demo else "按卖一入场、买一离场"
+    assumption = "决策后下一分钟首笔成交 · 单边滑点 1%"
     card.set_footer(text=f"AXIS · {assumption} · 单边费用 $1 · 非实盘")
     return card
 
 
 def tracking_card(day: date, state: dict, bars: dict, now: datetime, ids: dict) -> discord.Embed:
-    """Only show actually delivered W1 alerts. Use the shared, closed underlying bars."""
+    """Count delivered channel entries independently, even for the same option."""
     minute = _et(now).replace(second=0, microsecond=0)
     finished = bool(state.get("finished"))
-    receipts = state.get("receipts", {})
+    books = [("开盘首破", state)]
+    trend = state.get("trend")
+    if trend and trend.get("delivery") == "channels" and "owner_id" not in trend:
+        books.append(("区间突破动量", trend))
     live = []
-    ended = 0
-    for index, trade in enumerate(state["trades"]):
-        receipt = receipts.get(f"entry{index}")
-        if trade.get("missed_entry") or not isinstance(receipt, int):
-            continue
-        if "exit_at" in trade or trade.get("unpriced"):
-            ended += 1
-        elif not finished:
-            live.append((receipt, trade))
+    summary = []
+    for strategy, book in books:
+        receipts = book.get("receipts", {})
+        active = ended = 0
+        for index, trade in enumerate(book.get("trades", [])):
+            receipt = receipts.get(f"entry{index}")
+            if trade.get("missed_entry") or type(receipt) is not int or receipt <= 0:
+                continue
+            if "exit_at" in trade or trade.get("unpriced"):
+                ended += 1
+            elif not finished and not book.get("finished"):
+                active += 1
+                live.append((strategy, receipt, trade))
+        summary.append(f"**{strategy}**　跟踪中 **{active}**　已结束 **{ended}**")
     moment = f"{day:%Y-%m-%d} 收盘" if finished else f"{minute:%Y-%m-%d %H:%M} ET"
     card = discord.Embed(
         title="AXIS · 信号追踪",
-        description=(f"**W1 · 盘中模拟**　`{moment}`\n跟踪中 **{len(live)}**　已结束 **{ended}**"),
+        description=f"行情提醒 · `{moment}`",
         colour=0x70D5B6,
     )
-    if finished:
-        card.description += "\n今日跟踪结束，详见交易战绩。"
-    else:
+    if not finished:
         missing = [s for s in SYMBOLS if not bars.get(s) or _et(bars[s][-1].ts) != minute]
         card.description += f"　行情 {len(SYMBOLS) - len(missing)}/{len(SYMBOLS)}"
         if missing:
             card.description += "\n分钟线缺失 · " + "、".join(missing)
-        if not live:
-            card.description += "\n当前没有跟踪中的信号。"
-    for receipt, trade in live:
+    card.description += "\n" + "\n".join(summary)
+    if finished:
+        card.description += "\n今日跟踪结束，详见交易战绩。"
+    for strategy, receipt, trade in live:
+        if sum(other == receipt for _, other, _ in live) > 1:
+            if strategy == "区间突破动量":
+                continue
+            strategy = "开盘首破 + 区间突破动量 · 同一信号"
         symbol = trade["symbol"]
         signal = restore_signal(trade)
         side = "看涨" if signal.direction == "CALL" else "看跌"
@@ -181,182 +319,83 @@ def tracking_card(day: date, state: dict, bars: dict, now: datetime, ids: dict) 
         if room:
             ref = f"[{ref}](https://discord.com/channels/{ids['guild_id']}/{room}/{receipt})"
         if not trade.get("proxy"):
-            ref += f"　期权入场 ${trade['entry']:.2f}"
-        card.add_field(name=f"{label} · {side} · {status}", value=f"{line}\n{ref}", inline=False)
+            ref += f"　期权卖一 ${trade['entry']:.2f}"
+        if plan := trade.get("plan"):
+            ref += f"\n计划余 {plan['remaining']} 张 · SL ${plan['sl']:.2f}"
+        card.add_field(
+            name=f"{strategy} · {label} · {side} · {status}", value=f"{line}\n{ref}", inline=False
+        )
     card.set_footer(text="AXIS · 标的价格取最近已收盘的 1 分钟线 · 未向券商提交委托")
     return card
 
 
-def daily_card(day: date, state: dict) -> discord.Embed:
-    published = [t for t in state["trades"] if not t.get("missed_entry")]
-    missed = len(state["trades"]) - len(published)
-    options = [t for t in published if not t.get("proxy")]
-    settled = [t for t in options if "net" in t]
-    wins = sum(t["net"] > 0 for t in settled)
-    rate = f"{wins / len(settled):.1%}" if settled else "—"
-    amount = f"{sum(t['net'] for t in settled):+.2f} 美元" if settled else "—"
-    missing = len(options) - len(settled)
+def _quote_daily_card(
+    day: date, state: dict, strategy: str, *, include_proxy: bool = False
+) -> discord.Embed:
+    """Use only delivered, fully priced signals from this strategy's own ledger."""
+    receipts = state.get("receipts", {})
+    by_room: dict[str, list[str]] = {"flow_index_options": [], "flow_stock_options": []}
+    outcomes = Counter()
+    missed = missing = up = down = flat = 0
+    for index, trade in enumerate(state.get("trades", [])):
+        receipt = receipts.get(f"entry{index}")
+        delivered = not trade.get("missed_entry") and type(receipt) is int and receipt > 0
+        if trade.get("proxy"):
+            if include_proxy and delivered and trade.get("reason") in EXIT_LABELS:
+                outcomes[trade["reason"]] += 1
+            continue
+        if not delivered:
+            missed += 1
+            continue
+        change = quote_change(trade)
+        if change is None:
+            missing += 1
+            continue
+        try:
+            ended = _et(datetime.fromisoformat(trade["exit_at"]))
+            opened = (
+                _et(datetime.fromisoformat(trade["entry_at"])) if trade.get("entry_at") else None
+            )
+        except (TypeError, ValueError):
+            missing += 1
+            continue
+        if ended.date() != day or (opened and (opened.date() != day or opened > ended)):
+            missing += 1
+            continue
+        if change > 0:
+            up += 1
+        elif change < 0:
+            down += 1
+        else:
+            flat += 1
+        times = f"{opened:%H:%M}–{ended:%H:%M}" if opened else f"{ended:%H:%M} 离场"
+        percent = f"{change:+.2%}" if change else "0.00%"
+        by_room[option_room(trade["symbol"])].append(
+            f"**{trade['contract']}** · {times}\n"
+            f"${trade['entry']:.2f} → ${trade['exit']:.2f} · {percent}"
+        )
+
+    count = up + down + flat
+    rate = f"{up / count:.1%}" if count else "—"
     card = discord.Embed(
-        title=f"日内模拟复盘 · {day:%Y-%m-%d}",
+        title=f"{strategy} · 收盘",
         description=(
-            f"期权净额 **{amount}** · 胜率 {rate}\n已计 {len(settled)} 笔 · 未定价 {missing} 笔"
-            f" · 报价筛除 {state.get('skipped', 0)} 次"
-            f"\n已检查 {state['observed']}/{state['expected']} 分钟"
-            f" · 行情不完整 {state.get('incomplete', 0)} 分钟"
+            f"期权上涨比例 **{rate}** · 已计 {count} 笔\n"
+            f"上涨 {up} 笔 · 下跌 {down} 笔 · 持平 {flat} 笔\n"
+            f"{day:%Y-%m-%d} ET · 首次卖一 → 离场买一"
         ),
         colour=0x70D5B6,
     )
-    if state.get("rule") == ACTIVE.key:
-        card.description += f"\n{ACTIVE.label}"
-    if missed:
-        card.description += f"\n未投递入场 {missed} 次，已从战绩中排除"
-    if state.get("skip_reasons"):
-        card.description += "\n" + " · ".join(
-            f"{name} {number}" for name, number in sorted(state["skip_reasons"].items())
-        )
-    for key in ("flow_index_options", "flow_stock_options"):
-        rows = []
-        for t in options:
-            if option_room(t["symbol"]) != key:
-                continue
-            net = f"{t['net']:+.2f}" if "net" in t else "未定价"
-            rows.append(f"{t['contract']}　{net} · {EXIT_LABELS[t['reason']]}")
-        if rows:
-            card.add_field(name=ROOMS[key], value="\n".join(rows), inline=False)
-    outcomes = Counter(t["reason"] for t in published if t.get("proxy"))
-    if outcomes:
-        card.add_field(
-            name=f"ETF 方向提示 · {outcomes.total()} 次 · 不计入期权战绩",
-            value=(
-                f"触及目标 {outcomes['TP']} 次 · 失效 {outcomes['SL']} 次\n"
-                f"到时或收盘 {outcomes['TIME'] + outcomes['CLOSE']} 次"
-                f" · 数据中断 {outcomes['GAP']} 次"
-            ),
-            inline=False,
-        )
-    card.set_footer(text="AXIS · 期权模拟 1 张 · 按买卖盘计价 · 双边费用合计 $2 · 不计入实盘")
-    return card
-
-
-_TREND_LABEL = "区间突破动量"
-_TREND_FOOTER = (
-    f"AXIS · 每笔 1 张 · 往返费用 ${ROUND_TRIP_FEE:g} · 净收益率按入场权利金计算 · 未向券商下单"
-)
-
-
-def _trend_priced(trade: dict) -> bool:
-    return (
-        not trade.get("unpriced")
-        and bool(trade.get("exit_at"))
-        and all(
-            value is not None and isfinite(value)
-            for value in (trade.get("entry"), trade.get("exit"), trade.get("net"))
-        )
-        and trade["entry"] > 0
-        and trade["exit"] > 0
-    )
-
-
-def _trend_pnl(trade: dict) -> str:
-    # The ledger already deducts the round-trip fee. Do not charge it twice.
-    net = trade["net"]
-    rate = net / (OPTION_MULTIPLIER * trade["entry"])
-    return f"{net:+,.2f} 美元 · {rate:+.2%}"
-
-
-def trend_trade_card(trade: dict, *, closed: bool = False) -> discord.Embed:
-    """One option on actual quotes, with the price and outcome before the signal details."""
-    if trade.get("proxy"):
-        raise ValueError("Trend requires an option quote")
-    signal = restore_signal(trade)
-    entry = _et(datetime.fromisoformat(trade["entry_at"]))
-    priced = closed and _trend_priced(trade)
-    action = "模拟入场"
-    line = f"1 张 · 卖一 **${trade['entry']:.2f}** · {entry:%H:%M:%S} ET"
-    if closed:
-        if priced:
-            action = "模拟离场"
-            end = _et(datetime.fromisoformat(trade["exit_at"]))
-            line = (
-                f"1 张 · 买一 **${trade['exit']:.2f}** · {end:%H:%M:%S} ET\n"
-                f"净盈亏 **{_trend_pnl(trade)}**"
+    for room, rows in by_room.items():
+        for start in range(0, len(rows), 6):
+            page = f" · 第 {start // 6 + 1} 页" if len(rows) > 6 else ""
+            card.add_field(
+                name=ROOMS[room] + page, value="\n\n".join(rows[start : start + 6]), inline=False
             )
-        elif trade.get("unpriced"):
-            action, line = "离场未定价", "离场时未取得有效买价，未计盈亏"
-        else:
-            action, line = "等待离场", "等待有效买价，暂未计盈亏"
-        reason = EXIT_LABELS[trade["reason"]]
-        if trade.get("trigger"):
-            stamp = _et(datetime.fromisoformat(trade["trigger"]))
-            reason = f"{stamp:%H:%M} {reason}"
-        line += f"\n{entry:%H:%M:%S} 卖一入场 ${trade['entry']:.2f} · {reason}"
-    else:
-        line += f"\n最长持有 {signal.max_minutes} 分钟，收盘前退出"
-    card = discord.Embed(
-        title=f"{_TREND_LABEL} · {action} · {trade['contract']}",
-        description=f"{line}\n{entry:%Y-%m-%d} ET",
-        colour=0xE98181 if priced and trade["net"] < 0 else 0x70D5B6,
-    )
-    reason = signal.reason.removeprefix("W1 · 区间突破 · ")
-    card.add_field(
-        name=f"{_et(signal.ts):%H:%M} 触发 · {trade['symbol']} ${signal.reference:,.2f}",
-        value=f"标的目标 ${signal.target:,.2f} · 失效位 ${signal.stop:,.2f}\n{reason}",
-        inline=False,
-    )
-    card.set_footer(text=_TREND_FOOTER)
-    return card
-
-
-def trend_daily_card(day: date, state: dict) -> discord.Embed:
-    """Only price delivered option entries from the separate trend ledger."""
-    receipts = state.get("receipts", {})
-    settled = []
-    missed = missing = 0
-    for index, trade in enumerate(state.get("trades", [])):
-        if trade.get("proxy"):
-            continue
-        receipt = receipts.get(f"entry{index}")
-        if trade.get("missed_entry") or type(receipt) is not int or receipt <= 0:
-            missed += 1
-        elif _trend_priced(trade):
-            settled.append(trade)
-        else:
-            missing += 1
-
-    count = len(settled)
-    wins = sum(t["net"] > 0 for t in settled)
-    losses = sum(t["net"] < 0 for t in settled)
-    total = fsum(t["net"] for t in settled)
-    amount = f"{total:+,.2f} 美元" if count else "—"
-    rate = f"{wins / count:.1%}" if count else "—"
-    card = discord.Embed(
-        title=f"{_TREND_LABEL} · 期权模拟 · 收盘",
-        description=(
-            f"净盈亏 **{amount}** · 胜率 **{rate}**\n"
-            f"已计 {count} 笔 · {wins} 胜 {losses} 负 {count - wins - losses} 平\n"
-            f"{day:%Y-%m-%d} ET · 卖一入场，买一离场"
-        ),
-        colour=0xE98181 if total < 0 else 0x70D5B6,
-    )
-    # Keep every block short enough for a mobile screen and Discord's field limit.
-    for start in range(0, count, 6):
-        rows = []
-        for t in settled[start : start + 6]:
-            opened = _et(datetime.fromisoformat(t["entry_at"]))
-            ended = _et(datetime.fromisoformat(t["exit_at"]))
-            rows.append(
-                f"**{t['contract']}** · {opened:%H:%M}–{ended:%H:%M}\n"
-                f"${t['entry']:.2f} → ${t['exit']:.2f} · {_trend_pnl(t)}"
-            )
-        card.add_field(
-            name=f"交易明细 {start + 1}–{start + len(rows)}",
-            value="\n\n".join(rows),
-            inline=False,
-        )
     details = (
+        f"未投递入场 {missed} 笔 · 未定价 {missing} 笔 · 报价筛除 {state.get('skipped', 0)} 次\n"
         f"已检查 {state.get('observed', '—')}/{state.get('expected', '—')} 分钟"
-        f" · 行情不完整 {state.get('incomplete', 0)} 分钟\n"
-        f"未投递入场 {missed} 笔 · 未定价 {missing} 笔 · 报价筛除 {state.get('skipped', 0)} 次"
+        f" · 行情不完整 {state.get('incomplete', 0)} 分钟"
     )
     if state.get("errors"):
         details += f"\n策略计算异常 {state['errors']} 分钟"
@@ -365,8 +404,26 @@ def trend_daily_card(day: date, state: dict) -> discord.Embed:
             f"{name} {number}" for name, number in sorted(state["skip_reasons"].items())
         )
     card.add_field(name="行情与筛选", value=details, inline=False)
-    card.set_footer(text=_TREND_FOOTER)
+    if outcomes:
+        card.add_field(
+            name=f"ETF 方向观察 · {outcomes.total()} 次 · 不计入期权统计",
+            value=(
+                f"触及目标 {outcomes['TP']} 次 · 失效 {outcomes['SL']} 次\n"
+                f"到时或收盘 {outcomes['TIME'] + outcomes['CLOSE']} 次"
+                f" · 数据中断 {outcomes['GAP']} 次"
+            ),
+            inline=False,
+        )
+    card.set_footer(text="AXIS · 仅记录期权报价变化 · 未向券商下单")
     return card
+
+
+def daily_card(day: date, state: dict) -> discord.Embed:
+    return _quote_daily_card(day, state, "开盘首破", include_proxy=True)
+
+
+def trend_daily_card(day: date, state: dict) -> discord.Embed:
+    return _quote_daily_card(day, state, "区间突破动量")
 
 
 def _guild_sender(channel: discord.TextChannel) -> discord.Member:

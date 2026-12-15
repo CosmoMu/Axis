@@ -205,6 +205,7 @@ class Settings:
     llm_analysis_prompt_path: Path
     flow_simulation_enabled: bool = False
     flow_trend_enabled: bool = False
+    flow_reference_equity_usd: Decimal = Decimal("0")
     signal_auto_publish_enabled: bool = False
     signal_auto_publish_max_price_deviation_pct: Decimal = Decimal("25")
     stock_market_data_provider: str = "massive"
@@ -347,6 +348,7 @@ class Settings:
             analysis_enabled=_parse_bool("FEATURE_ANALYSIS_ENABLED", False),
             flow_simulation_enabled=_parse_bool("FEATURE_FLOW_SIMULATION_ENABLED", False),
             flow_trend_enabled=_parse_bool("FEATURE_FLOW_TREND_ENABLED", False),
+            flow_reference_equity_usd=_parse_decimal("FLOW_REFERENCE_EQUITY_USD", "0"),
             moomoo_enabled=_parse_bool("FEATURE_MOOMOO_ENABLED", False),
             daily_summary_enabled=_parse_bool("FEATURE_DAILY_SUMMARY_ENABLED", True),
             short_term_tracking_enabled=_parse_bool("FEATURE_SHORT_TERM_TRACKING_ENABLED", False),

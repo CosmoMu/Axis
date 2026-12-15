@@ -116,9 +116,12 @@ class AxisBot(commands.Bot):
             if discord_ids.get("guild_id") != settings.discord_guild_id:
                 raise ConfigurationError("FLOW 服务器 ID 不匹配。")
             self._flow_cog = FlowCog(
-                self, signal_input_service.database, discord_ids,
+                self,
+                signal_input_service.database,
+                discord_ids,
                 FlowQuotes(settings.moomoo_host, settings.moomoo_port),
                 trend_enabled=settings.flow_trend_enabled,
+                reference_equity_usd=settings.flow_reference_equity_usd,
             )
         self._legacy_alerts = all(
             channels.get(k) for k in ("short_term_alerts", "swing_alerts", "leaps_alerts")

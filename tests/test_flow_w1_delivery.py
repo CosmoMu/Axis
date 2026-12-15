@@ -59,7 +59,7 @@ async def test_w1_option_and_etf_alert_through_missing_exit_quote(side, label, s
         signal = trade["signal"]
         assert signal["strategy"] == "first" and signal["direction"] == side
         assert signal["max_minutes"] == 15
-        assert "W1 · 开盘区间首破 · 匹配 80/100（门槛 65）" in trade_card(trade).description
+        assert "匹配 80/100（门槛 65）" in str(trade_card(trade).to_dict())
 
     price = bars[-1].close
     bars.extend(
@@ -77,7 +77,7 @@ async def test_w1_option_and_etf_alert_through_missing_exit_quote(side, label, s
     assert proxy["exit_at"] == option["trigger"] == deadline.isoformat()
     assert not {"code", "contract", "entry", "exit", "net"} & proxy.keys()
     assert not {"exit_at", "exit", "net"} & option.keys()
-    assert "等待有效买价" in trade_card(option, closed=True).fields[-1].value
+    assert "等待有效买价" in trade_card(option, closed=True).description
 
     state = json.loads(json.dumps(restarted))
     retry = deadline.replace(second=40)
@@ -89,11 +89,13 @@ async def test_w1_option_and_etf_alert_through_missing_exit_quote(side, label, s
     option, proxy = state["trades"]
     assert option["exit_at"] == retry.isoformat() and option["trigger"] == deadline.isoformat()
     assert option["exit"] == 2.5 and option["net"] == 48
-    assert "+48.00" in trade_card(option, closed=True).fields[-1].value
+    assert "+25.00%" in trade_card(option, closed=True).description
     assert "盈亏" not in str(trade_card(proxy, closed=True).to_dict())
-    daily = daily_card(STAMP.date(), dict(state, observed=3, expected=389))
-    assert "已计 1 笔 · 未定价 0 笔" in daily.description and "+48.00" in daily.description
-    assert "ETF 方向提示 · 1 次" in daily.fields[-1].name
+    daily = daily_card(
+        STAMP.date(), dict(state, observed=3, expected=389, receipts={"entry0": 42, "entry1": 43})
+    )
+    assert "已计 1 笔" in daily.description and "+25.00%" in daily.fields[0].value
+    assert "ETF 方向观察 · 1 次" in daily.fields[-1].name
 
 
 @pytest.mark.asyncio

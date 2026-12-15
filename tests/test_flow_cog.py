@@ -86,17 +86,18 @@ async def test_sqlite_restart_same_signal_single_dashboard_and_close(monkeypatch
     feed = AsyncMock()
     feed.bars.return_value = bars
     code = f"US.{symbol}261218C101000"
-    feed.select.return_value = OptionQuote(
+    initial = OptionQuote(
         code, 1.50 if proxy else 1.95, 2, now, symbol, date(2026, 12, 18), 101, "CALL"
     )
-    feed.quotes.return_value = {
+    feed.quotes.return_value = {code: initial}
+    exit_quotes = {
         code: OptionQuote(code, 2.5, 2.55, now + minute, "SPY", date(2026, 12, 18), 101, "CALL")
     }
     bot = MagicMock()
     bot.get_guild.return_value = SimpleNamespace(id=1)
     posts = []
 
-    async def publish(channel, card, image, existing):
+    async def publish(channel, card, image, existing, **kwargs):
         posts.append((channel, card, image, existing))
         return SimpleNamespace(id=existing or len(posts))
 
@@ -108,19 +109,27 @@ async def test_sqlite_restart_same_signal_single_dashboard_and_close(monkeypatch
 
     try:
         await restart().tick(now)
+        if proxy:
+            assert all(m[0] != "flow_index_options" for m in posts)
+            async with db.session() as session:
+                payload = (await session.get(FlowSession, (1, now.date()))).payload
+            assert payload["trades"] == [] and payload["skipped"] == 1
+            return
         assert len(posts) == 5
-        assert "开盘区间首破" in posts[0][1].description
+        assert posts[0][1].title.startswith("入场 · ")
+        assert posts[0][1].fields[0].name == "开盘首破"
         assert posts[1][0] == flow.TRACKER and "跟踪中 **1**" in posts[1][1].description
         assert "剩余 15 分钟" in posts[1][1].fields[0].name
         assert posts[0][0] == "flow_index_options" and posts[0][2].startswith(b"\x89PNG")
         await restart().tick(now)
         assert len(posts) == 5
+        feed.quotes.return_value = exit_quotes
         for series in bars.values():
             series.append(Bar(end + minute, 100, 110, 100, 110, 1000))
         cog = restart()
         await cog.tick(now + minute)
         assert len(posts) == 8 and posts[-1][0] == "flow_radar" and posts[-1][-1]
-        assert "模拟离场" in posts[-3][1].title
+        assert "离场 · " in posts[-3][1].title
         assert posts[-2][0] == flow.TRACKER and posts[-2][-1] == 2
         await cog.tick(now.replace(hour=16))
         await restart().tick(now.replace(hour=17))
@@ -128,18 +137,11 @@ async def test_sqlite_restart_same_signal_single_dashboard_and_close(monkeypatch
         assert posts[-2][0] == flow.TRACKER and "今日跟踪结束" in posts[-2][1].description
         async with db.session() as session:
             payload = (await session.get(FlowSession, (1, now.date()))).payload
-        assert payload["shadow"]["finished"] and len(payload["shadow"]["plans"]) == 7
-        assert len(payload["trades"]) == 1
-        if proxy:
-            feed.quotes.assert_not_awaited()
-            assert "GLD → MGC / GC" in posts[0][1].title
-            assert "GLD → MGC / GC" in posts[5][1].title
-            assert "触及目标 1 次" in posts[-1][1].fields[-1].value
-            assert "已计 0 笔" in posts[-1][1].description
-        else:
-            assert "+48.00" in posts[-1][1].description
-            assert "100.0%" in posts[-1][1].description
-        assert feed.select.await_count == 1
+        assert "shadow" not in payload
+        assert len(payload["trades"]) == 1 and "net" not in payload["trades"][0]
+        assert "+25.00%" in posts[-1][1].fields[0].value
+        assert "100.0%" in posts[-1][1].description
+        assert feed.quotes.await_count == 3
         await restart().tick(now + timedelta(days=1))
         assert len(posts) == 10 and feed.bars.await_count == 3
     finally:

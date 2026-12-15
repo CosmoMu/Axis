@@ -1,4 +1,4 @@
-"""Private FLOW simulation. Both strategies use the existing restricted channels."""
+"""Read-only intraday quote alerts. Both strategies use the existing restricted channels."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import asyncio
 import logging
 from copy import deepcopy
 from datetime import date, datetime, time, timedelta
+from decimal import Decimal
 from time import monotonic
 
 import discord
@@ -21,6 +22,7 @@ from app.bot.flow_delivery import (
     deliver,
     find_delivery,
     option_room,
+    plan_card,
     private_room,
     tracking_card,
     trade_card,
@@ -31,12 +33,48 @@ from app.db.models import FlowSession
 from app.db.session import Database
 from app.integrations.flow_quotes import SYMBOLS, FlowQuotes, PollQuotes
 from app.services.flow import advance, finish, restore_signal
-from app.services.flow_shadow import PLANS, observe, settle_shadow
+from app.services.flow_plan import premium_limit
 from app.services.flow_watch import observe_watch, unpack, watch_marker
 from app.services.flow_weighted import ACTIVE, TREND
 from app.services.trading_calendar import ET, TradingCalendarService
 
 logger = logging.getLogger(__name__)
+
+
+def shared_signal(a: dict, b: dict) -> bool:
+    """Only combine identical quote observations, never a later re-entry."""
+    if not a.get("code") or a.get("proxy") or b.get("proxy"):
+        return False
+    if any(a.get(k) != b.get(k) for k in ("symbol", "code", "entry", "entry_at")):
+        return False
+    return all(
+        a["signal"][k] == b["signal"][k]
+        for k in ("ts", "direction", "reference", "target", "stop", "max_minutes")
+    )
+
+
+def _shared_entries(state: dict, trend: dict | None) -> dict[int, int]:
+    if not trend:
+        return {}
+    pairs = {}
+    for i, a in enumerate(state["trades"]):
+        if a.get("missed_entry"):
+            continue
+        for j, b in enumerate(trend["trades"]):
+            if b.get("missed_entry") or not shared_signal(a, b):
+                continue
+            # Existing separate messages keep their own links. A fresh pair is
+            # delivered once by the opening-range strategy, in the same transaction.
+            first = state["receipts"].get(f"entry{i}")
+            second = trend.get("receipts", {}).get(f"entry{j}")
+            if first == second and first != "deleted":
+                pairs[i] = j
+            break
+    return pairs
+
+
+def _same_exit(a: dict, b: dict) -> bool:
+    return all(a.get(k) == b.get(k) for k in ("reason", "trigger", "exit", "exit_at", "unpriced"))
 
 
 class FlowCog(commands.Cog):
@@ -48,12 +86,14 @@ class FlowCog(commands.Cog):
         feed: FlowQuotes,
         *,
         trend_enabled: bool = False,
+        reference_equity_usd: Decimal | None = None,
     ):
         self.bot = bot
         self.database = database
         self.ids = ids
         self.feed = feed
         self.trend_enabled = trend_enabled
+        self.premium_cap = premium_limit(reference_equity_usd)
         self.retry_close = None
         self.calendar = TradingCalendarService()
         self.last = None
@@ -63,7 +103,7 @@ class FlowCog(commands.Cog):
 
     async def cog_load(self):
         self.monitor.start()
-        logger.info("event=flow_simulation_started mode=private_paper strategy=%s", ACTIVE.key)
+        logger.info("event=flow_alerts_started mode=quotes_only strategy=%s", ACTIVE.key)
 
     async def cog_unload(self):
         self.monitor.cancel()
@@ -89,32 +129,15 @@ class FlowCog(commands.Cog):
             logger.warning("event=flow_preflight_failed error_type=%s", type(exc).__name__)
         else:
             logger.info(
-                "event=flow_ready rooms=%d primary=%s silent_comparisons=%d",
+                "event=flow_ready rooms=%d primary=%s",
                 len(ROOMS),
                 ACTIVE.key,
-                len(PLANS),
             )
             if self.trend_enabled:
                 logger.info(
-                    "event=flow_trend_ready strategy=%s delivery=channels mode=paper", TREND.key
+                    "event=flow_trend_ready strategy=%s delivery=channels mode=quotes_only",
+                    TREND.key,
                 )
-
-    @staticmethod
-    async def compare(state, bars=None, now=None, close=None):
-        # Run only on the bars already obtained. Discard incomplete writes if a
-        # comparison fails. The real-time W1 card path must remain usable.
-        snapshot = {"shadow": deepcopy(state["shadow"])} if "shadow" in state else {}
-        try:
-            if bars is None:
-                settle_shadow(snapshot)
-            else:
-                await asyncio.to_thread(observe, snapshot, bars, now, close)
-        except Exception as exc:
-            logger.warning("event=flow_shadow_failed error_type=%s", type(exc).__name__)
-            state["shadow_errors"] = state.get("shadow_errors", 0) + 1
-        else:
-            if "shadow" in snapshot:
-                state["shadow"] = snapshot["shadow"]
 
     def _channel_trend(self, state: dict) -> dict | None:
         # Never replay a private trade or use a DM receipt to edit a guild message.
@@ -150,8 +173,18 @@ class FlowCog(commands.Cog):
 
     async def _advance_plans(self, state, bars, now, close):
         enabled = self.trend_enabled and not state.get("finished")
-        feed = PollQuotes(self.feed) if enabled else self.feed
-        await advance(state, bars, feed, now, close, weighted=True)
+        feed = PollQuotes(self.feed)
+        await advance(
+            state,
+            bars,
+            feed,
+            now,
+            close,
+            weighted=True,
+            quotes_only=True,
+            budgeted=True,
+            premium_cap=self.premium_cap,
+        )
         self._count(state, bars, now, close)
         if not enabled:
             return
@@ -162,9 +195,20 @@ class FlowCog(commands.Cog):
             return
         trend = deepcopy(ledger)
         # Both plans see the same minute and book. A failed secondary calculation must
-        # never roll back a W1 fill or create a partial option trade.
+        # never roll back the first strategy or create an incomplete signal.
         try:
-            await advance(trend, bars, feed, now, close, weighted=True, plan=TREND)
+            await advance(
+                trend,
+                bars,
+                feed,
+                now,
+                close,
+                weighted=True,
+                plan=TREND,
+                quotes_only=True,
+                budgeted=True,
+                premium_cap=self.premium_cap,
+            )
         except Exception as exc:
             logger.warning("event=flow_trend_failed error_type=%s", type(exc).__name__)
             trend = ledger
@@ -229,12 +273,14 @@ class FlowCog(commands.Cog):
                 session.add(row)
             state = deepcopy(row.payload)
             await self._advance_plans(state, bars, now, close)
-            await self.compare(state, bars, now, close)
             row.payload = state
             await session.commit()
         retry = len(bars) < len(SYMBOLS) and now.second < 20
         pending = any(
-            "reason" in t and not t.get("unpriced") and "exit_at" not in t and not t.get("proxy")
+            ("reason" in t or ("plan" in t and not t.get("missed_entry")))
+            and not t.get("unpriced")
+            and "exit_at" not in t
+            and not t.get("proxy")
             for book in (state, self._channel_trend(state) or {})
             for t in book.get("trades", [])
         )
@@ -251,7 +297,6 @@ class FlowCog(commands.Cog):
             finish(state)
             if trend := self._channel_trend(state):
                 finish(trend)
-            await self.compare(state)
             row.payload = state
             await session.commit()
         await self.publish(day, {}, datetime.now(ET), dashboard=False)
@@ -266,6 +311,8 @@ class FlowCog(commands.Cog):
             receipts = state.setdefault("receipts", {})
             trend = self._channel_trend(state)
             failures = set()
+            pairs = _shared_entries(state, trend)
+            paired_trend = {j: i for i, j in pairs.items()}
 
             async def send(key, marker, card, image=None, slot=None, *, silent=False, book=state):
                 # Two plans may post to the same room with the same marker.
@@ -305,31 +352,76 @@ class FlowCog(commands.Cog):
                 for i, trade in enumerate(book["trades"]):
                     if trade.get("missed_entry"):
                         continue
+                    shared = False
+                    if book is trend and i in paired_trend:
+                        # Reuse the message ID for both ledgers. Distinct exit triggers
+                        # still get their own card.
+                        primary = paired_trend[i]
+                        original = state["trades"][primary]
+                        if original.get("missed_entry"):
+                            trade["missed_entry"] = True
+                            continue
+                        entry_id = receipts.get(f"entry{primary}")
+                        if entry_id is None:
+                            failures.add(TREND.key)
+                            continue
+                        sent[f"entry{i}"] = entry_id
+                        for n in range(len(trade.get("plan", {}).get("events", []))):
+                            marker = f"plan{primary}_{n}"
+                            if marker in receipts:
+                                sent[f"plan{i}_{n}"] = receipts[marker]
+                        if "reason" not in trade:
+                            continue
+                        if _same_exit(original, trade):
+                            for suffix in ("", "_slot"):
+                                source = f"exit{primary}{suffix}"
+                                if source in receipts:
+                                    sent[f"exit{i}{suffix}"] = receipts[source]
+                            if f"exit{i}" not in sent or ACTIVE.key in failures:
+                                failures.add(TREND.key)
+                            continue
+                    elif book is state and i in pairs:
+                        other = trend["trades"][pairs[i]]
+                        shared = "reason" not in trade or _same_exit(trade, other)
                     symbol = trade["symbol"]
                     key = option_room(symbol)
                     signal = restore_signal(trade)
                     marker = f"entry{i}"
                     deadline = signal.ts + timedelta(minutes=1)
-                    elapsed = monotonic() - started if book is trend and started is not None else 0
+                    elapsed = monotonic() - started if started is not None else 0
                     if marker not in sent and (
                         "reason" in trade or now + timedelta(seconds=elapsed) >= deadline
                     ):
                         # Look for a lost channel receipt after a crash. Never send a stale entry
                         # or follow an unseen signal with an orphan exit or a claimed win.
-                        if book is trend:
+                        if book is trend or shared:
                             channel = private_room(guild, self.ids, key)
-                            matched = await find_delivery(channel, render(trade))
+                            matched = await find_delivery(channel, render(trade, shared=shared))
                             if matched:
                                 sent[marker] = matched.id
                         if marker not in sent:
                             trade["missed_entry"] = True
                             continue
+                    for n, event in enumerate(trade.get("plan", {}).get("events", [])):
+                        event_key = f"plan{i}_{n}"
+                        if event_key in sent:
+                            continue
+                        stamp = datetime.fromisoformat(event["at"])
+                        if "reason" in trade or now - stamp >= timedelta(minutes=1):
+                            sent[event_key] = "expired"
+                            continue
+                        await send(
+                            key,
+                            event_key,
+                            plan_card(trade, event, trend=book is trend, shared=shared),
+                            book=book,
+                        )
                     if "reason" in trade:
                         settled = "exit_at" in trade or trade.get("unpriced", False)
                         await send(
                             key,
                             f"exit{i}",
-                            render(trade, closed=True),
+                            render(trade, closed=True, shared=shared),
                             slot=int(settled),
                             book=book,
                         )
@@ -344,7 +436,7 @@ class FlowCog(commands.Cog):
                                 logger.warning(
                                     "event=flow_chart_failed error_type=%s", type(exc).__name__
                                 )
-                        await send(key, marker, render(trade), image, book=book)
+                        await send(key, marker, render(trade, shared=shared), image, book=book)
 
             await publish_trades(state)
             if trend:

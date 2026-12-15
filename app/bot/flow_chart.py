@@ -162,7 +162,7 @@ def render_flow_chart(symbol: str, bars: Sequence[Bar], signal: Signal) -> bytes
     draw.ellipse((x - 11, y - 11, x + 11, y + 11), accent, "#090e14", 4)
     label(1040, 717, "成交量", "VOLUME", 24, _GREY)
     draw.line((32, 801, 1248, 801), _GRID, 2)
-    label(32, 825, "标的价格 · 模拟研究", "UNDERLYING / PAPER", 23, _GREY)
+    label(32, 825, "标的价格 · 信号观察", "UNDERLYING / SIGNAL", 23, _GREY)
     number(1244, 825, "AXIS FLOW", 22, _GREY, "rm")
     output = io.BytesIO()
     image.save(output, format="PNG")
