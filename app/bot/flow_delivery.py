@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 from io import BytesIO
 from math import isfinite
 
@@ -12,7 +13,6 @@ import discord
 from app.bot.flow_cards import _et
 from app.integrations.flow_quotes import ETF_FUTURES, SYMBOLS
 from app.services.flow import EXIT_LABELS, restore_signal
-from app.services.flow_plan import required_equity
 from app.services.flow_strategy import _close
 
 # Both channel strategies share the existing tracker ID and underlying minute bars.
@@ -108,6 +108,10 @@ def quote_change(trade: dict) -> float | None:
     return (end - start) / start
 
 
+def _premium(ask: float, qty: int) -> Decimal:
+    return Decimal(str(ask)) * qty * 100
+
+
 def _option_notice(trade: dict, strategy: str, closed: bool, shared: bool) -> discord.Embed:
     signal = restore_signal(trade)
     start = _et(datetime.fromisoformat(trade["entry_at"]))
@@ -130,10 +134,16 @@ def _option_notice(trade: dict, strategy: str, closed: bool, shared: bool) -> di
         line = f"{EXIT_LABELS[trade['reason']]} · {status}\n入场参考 ${price:.2f}"
     plan = trade.get("plan")
     if plan and not closed:
-        initial_cost = round(price * plan["qty"] * 100, 2)
-        line += f"\n计划 {plan['qty']} 张 · ${initial_cost:,.2f} · SL ${price * 0.8:.2f}"
-        if plan["budget"] is None:
-            line += f"\n账户需 ≥ ${required_equity(initial_cost):,} · 不足跳过"
+        # Reconstruct the original notice even after the plan has changed. Discord
+        # receipt recovery compares these exact fields with the published message.
+        initial_cost = _premium(price, plan["qty"])
+        if "entry_target" in plan:
+            line += f"\n首笔目标 ${plan['entry_target']:,.2f} · 初始 SL ${price * 0.8:.2f}"
+            line += f"\n计划 {plan['qty']} 张 · 权利金 ${initial_cost:,.2f}"
+            if plan.get("conditional"):
+                line += "\n条件提醒 · 按基础目标估算，请核对张数"
+        else:
+            line += f"\n计划 {plan['qty']} 张 · ${initial_cost:,.2f} · SL ${price * 0.8:.2f}"
     elif plan and closed and change is not None:
         line += " · 剩余全部退出"
     card = discord.Embed(
@@ -158,12 +168,13 @@ def _option_notice(trade: dict, strategy: str, closed: bool, shared: bool) -> di
         times += f" · 最长跟踪 {signal.max_minutes} 分钟"
     if plan and not closed:
         summary += f"\n期权 TP1 ${price * 1.2:.2f} · TP2 ${price * 1.4:.2f}"
-        if plan["budget"] is None:
-            summary += "\n含加仓总权利金 ≤ 账户 20% · 未含费用"
-        elif not plan["can_add"] and not plan["events"]:
-            summary += "\n额度不足以预留加仓 · 仅首笔"
-        else:
-            summary += "\n最多顺势加 1 张 · 总权利金 ≤ 参考权益 20%"
+        if "total_target" in plan:
+            if plan.get("allow_add"):
+                summary += f"\n顺势加仓后合计目标 ${plan['total_target']:,.2f}"
+            else:
+                summary += "\n仅首笔 · 不加仓"
+    if not closed and trade.get("selection_note"):
+        detail += f"\n选约 · {trade['selection_note']}"
     if plan and closed:
         summary += f"\n参考均价 ${plan['basis']:.2f} · 最后 SL ${plan['sl']:.2f}"
     card.add_field(name=strategy, value=f"{summary}\n{detail}", inline=False)
@@ -196,18 +207,18 @@ def plan_card(trade: dict, event: dict, *, trend: bool, shared: bool) -> discord
         title = f"加仓提醒 · {trade['contract']}"
         line = f"参考卖一 **${event['price']:.2f}** · 计划加 {qty} 张"
         plan = trade["plan"]
-        line += f"\n合计 ${plan['spent']:,.2f}"
-        if plan["budget"] is None:
-            line += f" · 账户需 ≥ ${required_equity(plan['spent']):,}，不足不加"
+        total = _premium(trade["entry"], plan["qty"]) + _premium(event["price"], qty)
+        line += f"\n计划合计 {event['remaining']} 张 · 权利金 ${total:,.2f}"
+        line += "\n"
+        if "total_target" in plan:
+            line += f"合计目标 ${plan['total_target']:,.2f} · "
+        line += f"**SL → ${event['sl']:.2f}**"
     else:
         title = f"{action} · {trade['contract']}"
         change = f"计划减 {qty} 张" if qty else "仅上调 SL"
         line = f"参考买一 **${event['price']:.2f}** · {change}"
-    card = discord.Embed(
-        title=title,
-        description=f"{line}\n**SL → ${event['sl']:.2f}** · 计划余 {event['remaining']} 张",
-        colour=0x70D5B6,
-    )
+        line += f"\n**SL → ${event['sl']:.2f}** · 计划余 {event['remaining']} 张"
+    card = discord.Embed(title=title, description=line, colour=0x70D5B6)
     label = "区间突破动量" if trend else "开盘首破"
     if shared:
         label = "开盘首破 + 区间突破动量 · 同一信号"
@@ -215,8 +226,8 @@ def plan_card(trade: dict, event: dict, *, trend: bool, shared: bool) -> discord
     if action == "ADD":
         detail += " · 不再加仓"
         detail += f"\n新 TP1 ${event['basis'] * 1.2:.2f} · TP2 ${event['basis'] * 1.4:.2f}"
-        if plan["budget"] is None:
-            detail += "\n后续按加仓计划跟踪，未加仓沿用原计划"
+        if plan.get("conditional"):
+            detail += "\n条件提醒 · 未加仓时沿用原计划"
     elif action == "TP2":
         detail += " · 最高买一回撤 15% 提醒离场"
     else:

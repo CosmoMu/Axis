@@ -11,6 +11,7 @@ from app.bot.flow_delivery import (
     daily_card,
     deliver,
     find_delivery,
+    plan_card,
     trade_card,
     trend_daily_card,
     trend_trade_card,
@@ -75,6 +76,132 @@ def test_real_notice_is_compact_and_excludes_simulation(render):
     loss = render(priced(exit=1.75, net=-27, reason="SL"), closed=True)
     assert "失效位" in loss.description and "-12.50%" in loss.description
     assert loss.colour != end.colour
+
+
+@pytest.mark.parametrize("render", [trade_card, trend_trade_card])
+def test_conditionally_sized_entry_and_add_are_stable_when_the_plan_changes(render):
+    plan = dict(
+        entry_target=300,
+        total_target=500,
+        conditional=True,
+        qty=3,
+        remaining=3,
+        allow_add=True,
+        can_add=True,
+        spent=300,
+        sl=0.80,
+        basis=1.00,
+    )
+    note = "价差 2.0% · Delta 0.48"
+    trade = dict(sample(), entry=1.00, plan=plan, selection_note=note)
+    original = render(trade, shared=True)
+    assert "首笔目标 $300.00" in original.description
+    assert "计划 3 张 · 权利金 $300.00" in original.description
+    assert "条件提醒" in original.description and "SL $0.80" in original.description
+    assert "合计目标 $500.00" in original.fields[0].value
+    assert original.fields[0].value.endswith(f"选约 · {note}")
+
+    event = dict(
+        action="ADD",
+        qty=2,
+        remaining=5,
+        price=1.10,
+        basis=1.04,
+        sl=0.936,
+        at=(STAMP + timedelta(minutes=1)).isoformat(),
+    )
+    plan.update(remaining=5, can_add=False, spent=520, sl=0.936, basis=1.04, events=[event])
+    add = plan_card(trade, event, trend=False, shared=True)
+    assert "计划加 2 张" in add.description and "$1.10" in add.description
+    assert "计划合计 5 张 · 权利金 $520.00" in add.description
+    assert "合计目标 $500.00" in add.description and "SL → $0.94" in add.description
+    assert "参考均价 $1.04" in add.fields[0].value
+    assert "TP1 $1.25 · TP2 $1.46" in add.fields[0].value
+    assert "条件提醒" in add.fields[0].value and note not in str(add.to_dict())
+
+    plan.update(remaining=3, sl=1.04)
+    assert render(trade, shared=True).to_dict() == original.to_dict()
+    assert plan_card(trade, event, trend=False, shared=True).to_dict() == add.to_dict()
+    close = render(priced(entry=1, plan=plan, selection_note=note), closed=True)
+    assert note not in str(close.to_dict())
+    for card in (original, add, close):
+        assert all(
+            word not in str(card.to_dict())
+            for word in (
+                "账户需",
+                "本金",
+                "权益",
+                "20%",
+                "加 1 张",
+                "成交",
+                "模拟",
+            )
+        )
+
+
+def test_custom_targets_and_rounded_contract_premiums_are_distinct():
+    plan = dict(
+        entry_target=500,
+        total_target=1000,
+        conditional=False,
+        qty=4,
+        allow_add=True,
+        can_add=False,
+        reference_equity_usd=5000,
+        spent=1140,
+    )
+    trade = dict(sample(), entry=1.35, plan=plan)
+    entry = trade_card(trade)
+    assert "首笔目标 $500.00" in entry.description and "权利金 $540.00" in entry.description
+    assert "合计目标 $1,000.00" in entry.fields[0].value and "选约" not in entry.fields[0].value
+    event = dict(
+        action="ADD",
+        price=1.50,
+        qty=4,
+        remaining=8,
+        basis=1.425,
+        sl=1.2825,
+        at=(STAMP + timedelta(minutes=1)).isoformat(),
+    )
+    add = plan_card(trade, event, trend=True, shared=False)
+    assert "计划加 4 张" in add.description and "计划合计 8 张" in add.description
+    assert "权利金 $1,140.00" in add.description and "合计目标 $1,000.00" in add.description
+    for card in (entry, add):
+        assert all(
+            word not in str(card.to_dict()) for word in ("条件提醒", "5,000", "5000", "本金")
+        )
+
+
+def test_single_entry_and_legacy_plans_never_advertise_unavailable_adds_or_new_targets():
+    plan = dict(entry_target=300, total_target=500, qty=1, allow_add=False)
+    first = trend_trade_card(dict(sample(), entry=5, plan=plan))
+    assert "仅首笔" in first.fields[0].value and "合计目标" not in first.fields[0].value
+    old = dict(sample(), plan=dict(qty=3, budget=None, minimum=500, spent=820))
+    event = dict(
+        action="ADD",
+        price=2.2,
+        qty=1,
+        remaining=4,
+        basis=2.05,
+        sl=1.845,
+        at=(STAMP + timedelta(minutes=1)).isoformat(),
+    )
+    entry = trade_card(old)
+    add = plan_card(old, event, trend=False, shared=False)
+    assert "计划 3 张" in entry.description and "$600.00" in entry.description
+    assert "计划合计 4 张" in add.description and "$820.00" in add.description
+    for card in (entry, add):
+        assert all(
+            word not in str(card.to_dict())
+            for word in (
+                "首笔目标",
+                "合计目标",
+                "条件提醒",
+                "本金",
+                "账户需",
+                "20%",
+            )
+        )
 
 
 def test_pending_unpriced_and_proxy_never_imply_an_option_exit():

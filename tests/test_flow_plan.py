@@ -1,13 +1,14 @@
 """Deterministic option alert guidance, including restarts and skipped price levels."""
 
 import json
+import math
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 import pytest
 
 from app.integrations.flow_quotes import OptionQuote
-from app.services.flow_plan import premium_limit, required_equity, start_plan, step_plan
+from app.services.flow_plan import PremiumTargets, premium_targets, start_plan, step_plan
 from app.services.trading_calendar import ET
 
 _START = datetime(2026, 12, 15, 10, 5, tzinfo=ET)
@@ -26,64 +27,81 @@ def _quote(second: int, bid: float, ask: float | None = None) -> OptionQuote:
     )
 
 
-@pytest.mark.parametrize("ask", [0.499, 6.00001, 0, -1, float("nan"), float("inf")])
+@pytest.mark.parametrize("ask", [0.499, 5.00001, 0, -1, float("nan"), float("inf")])
 def test_refuse_out_of_range_premium(ask):
     with pytest.raises(ValueError):
-        start_plan(ask, budget=600)
+        start_plan(ask, targets=premium_targets(Decimal("1000")))
 
 
 @pytest.mark.parametrize(
-    ("equity", "bound"),
+    ("equity", "initial", "total"),
     [
-        ("0", None),
-        ("0.01", 0),
-        ("2499.99", 499.99),
-        ("2500", 500),
-        ("3000.04", 600),
-        ("3000.05", 600.01),
+        ("0", 300, 500),
+        ("200", 300, 500),
+        ("1000", 300, 500),
+        ("2500", 300, 500),
+        ("2700", 300, 540),
+        ("3000", 300, 600),
+        ("3000.05", 300.01, 600.01),
+        ("4000", 400, 800),
+        ("7500", 750, 1500),
+        ("10000", 1000, 2000),
     ],
 )
-def test_reference_equity_caps_premium_rounded_down(equity, bound):
-    assert premium_limit(Decimal(equity)) == bound
+def test_separate_targets_round_up_to_cent(equity, initial, total):
+    t = premium_targets(Decimal(equity))
+    assert (t.entry, t.total) == (Decimal(str(initial)), Decimal(str(total)))
+    assert (t.equity is None) == (equity == "0")
 
 
-def test_no_reference_reports_conditional_threshold_and_no_balance_assumption():
-    assert premium_limit(None) is None
+@pytest.mark.parametrize("invalid", ["-1", "Infinity", "NaN"])
+def test_invalid_reference_rejected(invalid):
     with pytest.raises(ValueError):
-        premium_limit(Decimal("-1"))
-    plan = start_plan(2.70, budget=None)
-    assert plan["qty"] == 2 and plan["budget"] is None
-    assert required_equity(plan["spent"]) == 2700
-    assert required_equity(540.01) == 2701
-    assert step_plan(plan, _quote(1, 2.92, 3.00), confirmed=True) is None
-    assert plan["added"] and required_equity(plan["spent"]) == 4200
+        premium_targets(Decimal(invalid))
 
 
-def test_all_cent_prices_respect_cap_including_highest_allowed_add():
-    for balance in (2500, 2700, 3000, 5000):
-        cap = premium_limit(Decimal(balance))
+def test_missing_balance_means_conditional_base_plan():
+    assert premium_targets(None) == premium_targets(Decimal(0))
+    plan = start_plan(1, targets=premium_targets())
+    assert plan["conditional"] and plan["qty"] == 3
+    assert step_plan(plan, _quote(1, 1.08, 1.10), confirmed=True) is None
+    assert plan["remaining"] == 5 and plan["spent"] == 520
+
+
+def test_all_cent_prices_round_each_stage_up_using_remaining_cost_only():
+    for balance in (300, 499, 500, 520, 1000, 2600, 4000, 10000):
+        targets = premium_targets(Decimal(balance))
         for cents in range(50, 1001):
             ask = Decimal(cents) / 100
-            minimum_spent = ((500 + cents - 1) // cents) * cents
-            if minimum_spent > cap:
+            qty = math.ceil(targets.entry / cents)
+            spent = qty * cents
+            if spent > targets.entry_limit:
                 with pytest.raises(ValueError):
-                    start_plan(float(ask), budget=cap)
+                    start_plan(float(ask), targets=targets)
                 continue
-            plan = start_plan(float(ask), budget=cap)
-            assert plan["spent"] == minimum_spent
-            can_add = plan["can_add"]
-            high = ask * Decimal("1.15")
-            book = _quote(1, float(ask * Decimal("1.08")), float(high))
+            plan = start_plan(float(ask), targets=targets)
+            assert plan["qty"] == qty and plan["spent"] == spent
+            assert Decimal(spent - cents) < targets.entry <= spent
+            high = Decimal(cents) * Decimal("1.15")
+            book = _quote(1, float(ask * Decimal("1.08")), float(high / 100))
             assert step_plan(plan, book, confirmed=True) is None
-            assert plan["added"] is can_add
-            assert plan["remaining"] == plan["qty"] + int(can_add)
-            assert not plan["can_add"]
-            expected = (ask * plan["qty"] + high * int(can_add)) * 100
-            assert 500 <= Decimal(str(plan["spent"])) == expected <= cap
+            added_qty = math.ceil((targets.total - spent) / high)
+            if spent + added_qty * high > balance:
+                added_qty = 0
+            assert plan["added_qty"] == added_qty
+            assert plan["remaining"] == qty + added_qty
+            assert Decimal(str(plan["spent"])) == spent + added_qty * high
+            assert plan["spent"] <= balance
+            if added_qty:
+                assert spent + (added_qty - 1) * high < targets.total <= spent + added_qty * high
+
+
+def _custom(ask, entry, total):
+    return start_plan(ask, targets=PremiumTargets(Decimal(entry), Decimal(total), None))
 
 
 def test_confirmed_add_only_once_and_never_reprices_first_reference():
-    plan = start_plan(1, budget=500, minimum=100)
+    plan = _custom(1, 100, 200)
     for second, (bid, ask, confirmed) in enumerate(
         [(1.0799, 1.10, True), (1.08, 1.10, False), (1.11, 1.1501, True), (1.15, 1.15, True)]
     ):
@@ -112,14 +130,14 @@ def test_confirmed_add_only_once_and_never_reprices_first_reference():
 
 def test_spread_screen_applies_to_add_but_never_blocks_stop(monkeypatch):
     monkeypatch.setattr("app.services.flow_plan.entry_spread_ok", lambda quote: False)
-    plan = start_plan(1, budget=500, minimum=100)
+    plan = _custom(1, 100, 200)
     assert step_plan(plan, _quote(1, 1.08, 1.11), confirmed=True) is None
     assert not plan["events"]
     assert step_plan(plan, _quote(2, 0.75, 1.05), confirmed=False) == "PREMIUM_SL"
 
 
 def test_tp_after_add_uses_average_and_trails_without_duplicate_notifications():
-    plan = start_plan(0.8, budget=500, minimum=160)
+    plan = _custom(0.8, 160, 240)
     assert step_plan(plan, _quote(1, 0.87, 0.9), confirmed=True) is None
     assert plan["basis"] == pytest.approx(2.5 / 3)
     assert step_plan(plan, _quote(2, 0.99), confirmed=True) is None
@@ -145,7 +163,7 @@ def test_tp_after_add_uses_average_and_trails_without_duplicate_notifications():
 
 @pytest.mark.parametrize(("ask", "tp1", "tp2", "reduce_by"), [(2, 2.4, 2.8, 0), (1.5, 1.8, 2.1, 1)])
 def test_last_contract_protected_at_tp1_and_fully_released_at_tp2(ask, tp1, tp2, reduce_by):
-    plan = start_plan(ask, budget=500, minimum=300 if ask == 1.5 else 200)
+    plan = _custom(ask, 300 if ask == 1.5 else 200, 500)
     assert step_plan(plan, _quote(1, tp1), confirmed=True) is None
     assert plan["remaining"] == 1 and plan["sl"] == ask
     assert plan["events"][0]["qty"] == reduce_by
@@ -156,7 +174,7 @@ def test_last_contract_protected_at_tp1_and_fully_released_at_tp2(ask, tp1, tp2,
 
 
 def test_tp1_disables_add_even_if_price_retests_the_add_band():
-    plan = start_plan(0.5, budget=500, minimum=150)
+    plan = _custom(0.5, 150, 200)
     assert step_plan(plan, _quote(1, 0.60), confirmed=True) is None
     assert step_plan(plan, _quote(2, 0.55), confirmed=True) is None
     assert plan["remaining"] == 2 and not plan["added"]
@@ -165,7 +183,7 @@ def test_tp1_disables_add_even_if_price_retests_the_add_band():
 
 @pytest.mark.parametrize("add", [False, True])
 def test_gap_across_both_targets_combines_reductions(add):
-    plan = start_plan(0.50, budget=500, minimum=150)
+    plan = _custom(0.50, 150, 200)
     if add:
         assert step_plan(plan, _quote(1, 0.55), confirmed=True) is None
     assert step_plan(plan, _quote(2, 0.90), confirmed=True) is None
@@ -175,13 +193,13 @@ def test_gap_across_both_targets_combines_reductions(add):
 
 
 def test_gap_to_final_exit_does_not_also_announce_a_partial():
-    plan = start_plan(1.5, budget=500, minimum=300)
+    plan = _custom(1.5, 300, 500)
     assert step_plan(plan, _quote(1, 2.2), confirmed=False) == "TP_FINAL"
     assert not plan["events"] and plan["exit_qty"] == 2
 
 
 def test_invalid_duplicate_or_old_quotes_cannot_change_state_after_restart():
-    plan = start_plan(1, budget=500, minimum=100)
+    plan = _custom(1, 100, 200)
     assert step_plan(plan, _quote(2, 1.08), confirmed=False) is None
     snapshot = json.loads(json.dumps(plan))
     for quote in (
@@ -195,61 +213,50 @@ def test_invalid_duplicate_or_old_quotes_cannot_change_state_after_restart():
         assert plan == snapshot
 
 
-@pytest.mark.parametrize(
-    ("ask", "budget", "minimum", "qty", "reserve"),
-    [
-        (1, 700, 500, 5, True),
-        (1, 614.99, 500, 5, False),
-        (1, 615, 500, 5, True),
-        (1.35, 700, 500, 4, True),
-        (1.35, 540, 500, 4, False),
-        (0.50, 500, 500, 10, False),
-        (4, 1000, 500, 2, False),
-        (5, 1200, 500, 1, True),
-        (6, 600, 500, 1, False),
-    ],
-)
-def test_custom_limits_choose_whole_contracts(ask, budget, minimum, qty, reserve):
-    plan = json.loads(json.dumps(start_plan(ask, budget=budget, minimum=minimum)))
-    assert plan["qty"] == qty and plan["can_add"] is reserve
-    assert plan["minimum"] == minimum <= plan["spent"] <= budget == plan["budget"]
-    if minimum:
-        assert (qty - 1) * 100 * ask < minimum
-    bid, high = (float(Decimal(str(ask)) * Decimal(m)) for m in ("1.08", "1.15"))
-    assert step_plan(plan, _quote(1, bid, high), confirmed=True) is None
-    assert plan["added"] is reserve
-    assert plan["spent"] == pytest.approx((qty * ask + int(reserve) * high) * 100)
-    assert plan["spent"] <= budget
+def test_size_at_new_ask_rechecks_available_depth_and_equity():
+    from dataclasses import replace
+
+    plan = start_plan(1, targets=premium_targets(Decimal(520)))
+    thin = replace(_quote(1, 1.08, 1.10), ask_size=1)
+    assert step_plan(plan, thin, confirmed=True) is None and not plan["added"]
+    assert step_plan(plan, _quote(2, 1.09, 1.12), confirmed=True) is None and not plan["added"]
+    assert step_plan(plan, _quote(3, 1.08, 1.10), confirmed=True) is None
+    assert plan["added_qty"] == 2 and plan["spent"] == 520
+    assert plan["sl"] == pytest.approx(0.936)
+    assert step_plan(plan, _quote(4, 1.09, 1.10), confirmed=True) is None
+    assert len(plan["events"]) == 1
 
 
-@pytest.mark.parametrize(
-    ("ask", "budget", "minimum"),
-    [
-        (1.35, 539.99, 500),
-        (3, 500, 500),
-        (4, 399, 0),
-        (1, 200, 201),
-        (1, 200, -1),
-        (1, float("inf"), 1),
-        (1, 200, float("nan")),
-        (1, 0, 0),
-        (1, None, 0),
-        (1, 600, 0),
-        (0.499, 500, 500),
-    ],
-)
-def test_unreachable_or_invalid_custom_limits_rejected(ask, budget, minimum):
-    with pytest.raises(ValueError):
-        start_plan(ask, budget=budget, minimum=minimum)
+def test_restart_respects_legacy_add_cap_and_single_contract():
+    old = _custom(1, 300, 500)
+    for key in (
+        "entry_target",
+        "total_target",
+        "allow_add",
+        "added_qty",
+        "conditional",
+        "add_limit",
+    ):
+        old.pop(key)
+    old["budget"] = 410
+    assert step_plan(old, _quote(1, 1.09, 1.11), confirmed=True) is None and not old["added"]
+    assert step_plan(old, _quote(2, 1.08, 1.10), confirmed=True) is None
+    assert old["remaining"] == 4 and old["spent"] == 410
+    old.pop("added_qty")
+    assert step_plan(old, _quote(3, 1.23), confirmed=True) is None
+    assert old["remaining"] == 2 and old["stage"] == 1
 
 
-def test_large_custom_position_still_scales_out_in_two_stages():
-    plan = start_plan(1, budget=700, minimum=500)
-    assert step_plan(plan, _quote(1, 1.10, 1.12), confirmed=True) is None
-    assert plan["spent"] == 612 and plan["basis"] == 1.02
-    assert step_plan(plan, _quote(2, 1.224), confirmed=False) is None
-    assert step_plan(plan, _quote(3, 1.428), confirmed=False) is None
-    assert [(e["qty"], e["remaining"]) for e in plan["events"]] == [(1, 6), (3, 3), (1, 2)]
-    assert plan["sl"] == 1.224
-    assert step_plan(plan, _quote(4, 1.224), confirmed=False) == "PREMIUM_SL"
-    assert plan["exit_qty"] == 2
+def test_large_multicontract_add_and_two_profit_levels_survive_restart():
+    plan = start_plan(1, targets=premium_targets(Decimal("6000")))
+    assert plan["qty"] == 6 and plan["entry_target"] == 600 and plan["total_target"] == 1200
+    assert step_plan(plan, _quote(1, 1.09, 1.10), confirmed=True) is None
+    assert plan["spent"] == 1260 and plan["basis"] == 1.05
+    plan = json.loads(json.dumps(plan))
+    assert step_plan(plan, _quote(2, 1.25), confirmed=True) is None and plan["stage"] == 0
+    assert step_plan(plan, _quote(3, 1.26), confirmed=False) is None
+    assert step_plan(plan, _quote(4, 1.47), confirmed=False) is None
+    assert [(e["qty"], e["remaining"]) for e in plan["events"]] == [(6, 12), (6, 6), (1, 5)]
+    assert plan["sl"] == 1.26
+    assert step_plan(plan, _quote(5, 1.26), confirmed=False) == "PREMIUM_SL"
+    assert plan["exit_qty"] == 5

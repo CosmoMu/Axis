@@ -20,8 +20,10 @@ from app.integrations.flow_quotes import (
     budget_codes,
     contract_code,
     entry_spread_ok,
+    selection_note,
+    target_costs,
 )
-from app.services.flow_plan import ENTRY_MINIMUM, start_plan, step_plan
+from app.services.flow_plan import PremiumTargets, premium_targets, start_plan, step_plan
 from app.services.flow_strategy import (
     COOLDOWN_MINUTES,
     MAX_LOSSES,
@@ -94,28 +96,16 @@ def option_hurdle(signal: Signal, quote: OptionQuote, *, quotes_only: bool = Fal
     """Explain a rejected, otherwise valid book. Missing Greeks never imply high decay."""
     if not entry_spread_ok(quote):
         return f"期权买卖价差超过中间价的 {MAX_ENTRY_SPREAD:.0%}"
-    if quote.symbol not in ETF_FUTURES:
+    if quote.symbol not in ETF_FUTURES and not quotes_only:
         return None
-    delta, theta = quote.delta, quote.theta
-    direction = 1 if signal.direction == "CALL" else -1
-    if (
-        delta is None
-        or not 0 < direction * delta <= 1
-        or theta is None
-        or not math.isfinite(theta)
-        or theta > 0
-    ):
+    costs = target_costs(signal, quote)
+    if costs is None:
         return None
-    # First-order scenario at the target, in premium per share. Theta is per
-    # calendar day. Never use this estimate as a fill or as realized P&L.
-    # Decimal inputs preserve exact ties at both thresholds, including the spread.
-    distance = Decimal(str(signal.target)) - Decimal(str(signal.reference))
-    move = abs(Decimal(str(delta)) * distance)
+    move, decay = costs
     spread = Decimal(str(quote.ask)) - Decimal(str(quote.bid))
     friction = spread
     if not quotes_only:
         friction += Decimal(str(ROUND_TRIP_FEE)) / OPTION_MULTIPLIER
-    decay = -Decimal(str(theta)) * min(PROXY_MINUTES, signal.max_minutes) / (24 * 60)
     if move <= friction:
         return "期权目标涨幅估算不足以覆盖价差" + ("" if quotes_only else "和手续费")
     if move <= friction + decay:
@@ -184,7 +174,7 @@ def _book_ok(
     """Validate the original contract and the quote received inside this decision window."""
     day = signal.ts.date()
     allowed = (
-        budget_codes(symbol, signal.direction, signal.reference, day)
+        budget_codes(symbol, signal.direction, signal.reference, day, expiry=quote.expiry)
         if budgeted
         else (contract_code(symbol, signal.direction, signal.reference, day),)
     )
@@ -221,7 +211,7 @@ async def advance(
     plan: Plan = ACTIVE,
     quotes_only: bool = False,
     budgeted: bool = False,
-    premium_cap: float | None = None,
+    targets: PremiumTargets | None = None,
 ) -> None:
     """In quote-only mode both plans require fresh option books and record no fills or P&L."""
     if state.get("finished"):
@@ -231,6 +221,8 @@ async def advance(
     if budgeted and (not quotes_only or not isinstance(feed, PollQuotes)):
         raise ValueError("Budget plans require shared, quote-only data")
     strict_book = trend or quotes_only
+    if budgeted and targets is None:
+        targets = premium_targets()
     if plan != ACTIVE and not (weighted and trend):
         raise ValueError("Unsupported option simulation plan")
     if weighted:
@@ -350,7 +342,7 @@ async def advance(
         if weighted and sum(t["signal"]["direction"] == signal.direction for t in history) >= 2:
             continue
         if budgeted:
-            if premium_cap is not None and premium_cap < ENTRY_MINIMUM:
+            if targets.entry_limit < targets.entry:
                 _skip(state, "可用额度低于首笔门槛")
                 continue
             quote = await feed.select_budget(
@@ -358,8 +350,10 @@ async def advance(
                 signal.direction,
                 signal.reference,
                 now,
-                budget=premium_cap,
-                minimum=ENTRY_MINIMUM,
+                budget=float(targets.entry_limit),
+                minimum=float(targets.entry),
+                signal=signal,
+                total_target=float(targets.total),
             )
         else:
             quote = await feed.select(symbol, signal.direction, signal.reference, now)
@@ -409,7 +403,8 @@ async def advance(
             trade["entry_bid"] = quote.bid
         if budgeted:
             try:
-                trade["plan"] = start_plan(quote.ask, budget=premium_cap, minimum=ENTRY_MINIMUM)
+                trade["plan"] = start_plan(quote.ask, targets=targets)
+                trade["selection_note"] = selection_note(quote)
             except ValueError:
                 _skip(state, "无符合预算与行情要求的合约")
                 continue

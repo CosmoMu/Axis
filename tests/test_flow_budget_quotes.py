@@ -61,11 +61,11 @@ async def test_confirms_real_books_once_across_strategies_and_tracking():
 
 
 @pytest.mark.asyncio
-async def test_budget_is_required_and_default_minimum_is_five_hundred():
+async def test_budget_is_required_and_default_minimum_is_three_hundred():
     poll = _poll(_book(700, 0.50))
     with pytest.raises(TypeError, match="budget"):
         await poll.select_budget("SPY", "CALL", 700, NOW)
-    assert await poll.select_budget("SPY", "CALL", 700, NOW, budget=499.99) is None
+    assert await poll.select_budget("SPY", "CALL", 700, NOW, budget=299.99) is None
     poll.source.quotes.assert_not_awaited()
     assert await poll.select_budget("SPY", "CALL", 700, NOW, budget=500) == _book(700, 0.50)
     assert await _poll(_book(700, 0.49)).select_budget("SPY", "CALL", 700, NOW, budget=None) is None

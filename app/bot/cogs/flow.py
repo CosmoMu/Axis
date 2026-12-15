@@ -33,7 +33,7 @@ from app.db.models import FlowSession
 from app.db.session import Database
 from app.integrations.flow_quotes import SYMBOLS, FlowQuotes, PollQuotes
 from app.services.flow import advance, finish, restore_signal
-from app.services.flow_plan import premium_limit
+from app.services.flow_plan import premium_targets
 from app.services.flow_watch import observe_watch, unpack, watch_marker
 from app.services.flow_weighted import ACTIVE, TREND
 from app.services.trading_calendar import ET, TradingCalendarService
@@ -93,7 +93,7 @@ class FlowCog(commands.Cog):
         self.ids = ids
         self.feed = feed
         self.trend_enabled = trend_enabled
-        self.premium_cap = premium_limit(reference_equity_usd)
+        self.targets = premium_targets(reference_equity_usd)
         self.retry_close = None
         self.calendar = TradingCalendarService()
         self.last = None
@@ -183,7 +183,7 @@ class FlowCog(commands.Cog):
             weighted=True,
             quotes_only=True,
             budgeted=True,
-            premium_cap=self.premium_cap,
+            targets=self.targets,
         )
         self._count(state, bars, now, close)
         if not enabled:
@@ -207,7 +207,7 @@ class FlowCog(commands.Cog):
                 plan=TREND,
                 quotes_only=True,
                 budgeted=True,
-                premium_cap=self.premium_cap,
+                targets=self.targets,
             )
         except Exception as exc:
             logger.warning("event=flow_trend_failed error_type=%s", type(exc).__name__)

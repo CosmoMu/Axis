@@ -43,6 +43,16 @@ def series(both=False, symbol="AMD"):
     return bars
 
 
+def confirm_breakout(bars):
+    # A later close confirms the direction without reaching the underlying target.
+    for symbol, rows in bars.items():
+        rows.append(
+            Bar(STAMP + MINUTE, 100.7, 101.3, 100.6, 101.2, 1600)
+            if symbol == "AMD"
+            else replace(rows[-1], ts=STAMP + MINUTE)
+        )
+
+
 @pytest.mark.asyncio
 async def test_tick_books_share_only_one_poll_and_retry_unavailable_book():
     feed = AsyncMock(spec=FlowQuotes)
@@ -180,10 +190,11 @@ async def test_trend_distinct_ledger_retry_close_and_restart(desk, both, symbol,
 
 
 @pytest.mark.asyncio
-async def test_shared_plan_entry_add_tp1_and_stop_are_each_published_once(desk):
+@pytest.mark.parametrize("equity", [None, Decimal("1000")])
+async def test_shared_plan_entry_add_tp1_and_stop_are_each_published_once(desk, equity):
     bars = series(both=True)
     desk.feed.bars.return_value = bars
-    cog = desk.start()
+    cog = desk.start(reference_equity_usd=equity)
     expected_ids = {}
 
     async def poll(now, bid, ask, marker, title):
@@ -200,7 +211,7 @@ async def test_shared_plan_entry_add_tp1_and_stop_are_each_published_once(desk):
         expected_ids[marker] = mid
         # Both an ordinary retry and a fresh process must honor the same stored receipts.
         await cog.tick(now)
-        await desk.start().tick(now)
+        await desk.start(reference_equity_usd=equity).tick(now)
         assert [m[2] for m in desk.messages if m[0] == STOCK] == list(expected_ids.values())
         payload = await desk.read()
         for ledger in (payload, payload["trend"]):
@@ -214,45 +225,78 @@ async def test_shared_plan_entry_add_tp1_and_stop_are_each_published_once(desk):
 
     trade, entry = await poll(NOW, 0.98, 1, "entry0", "入场")
     plan = trade["plan"]
-    assert plan["budget"] is None and plan["minimum"] == 500
-    assert plan["qty"] == plan["remaining"] == 5 and plan["spent"] == 500
-    assert "5 张" in entry.description and "账户需 ≥ $2,500" in entry.description
+    assert (plan["entry_target"], plan["total_target"]) == (300, 500)
+    assert plan["conditional"] is (equity is None)
+    assert plan["qty"] == plan["remaining"] == 3 and plan["spent"] == 300
+    assert plan["allow_add"] and plan["can_add"] and not plan["added"]
+    assert plan["added_qty"] == 0
+    assert "首笔目标 $300.00" in entry.description and "计划 3 张" in entry.description
+    assert "合计目标 $500.00" in str(entry.to_dict())
+    assert ("条件提醒" in str(entry.to_dict())) is (equity is None)
 
-    # A subsequent closed minute confirms the breakout while the original target stays clear.
-    for symbol, rows in bars.items():
-        rows.append(
-            Bar(STAMP + MINUTE, 100.7, 101.3, 100.6, 101.2, 1600)
-            if symbol == "AMD"
-            else replace(rows[-1], ts=STAMP + MINUTE)
-        )
+    confirm_breakout(bars)
     later = NOW + MINUTE
-    trade, add = await poll(later, 1.10, 1.12, "plan0_0", "加仓")
+    # ceil(($500 - $300) / $110) = 2. The target is not a hard cap.
+    trade, add = await poll(later, 1.09, 1.10, "plan0_0", "加仓")
     plan = trade["plan"]
-    assert plan["added"] and plan["remaining"] == 6 and plan["basis"] == 1.02
-    assert plan["qty"] == 5 and plan["spent"] == 612
-    assert "$1.12" in add.description and "6 张" in add.description
-    assert "账户需 ≥ $3,060" in add.description and "不足不加" in add.description
+    assert plan["allow_add"] and not plan["can_add"] and plan["added"]
+    assert plan["qty"] == 3 and plan["added_qty"] == 2
+    assert plan["remaining"] == 5 and plan["basis"] == 1.04 and plan["spent"] == 520
+    assert "计划加 2 张" in add.description and "合计 5 张" in add.description
+    assert "$520.00" in add.description and "$1.04" in str(add.to_dict())
+    assert ("条件提醒" in str(add.to_dict())) is (equity is None)
 
-    trade, tp = await poll(later + timedelta(seconds=8), 1.23, 1.25, "plan0_1", "TP1")
+    trade, tp = await poll(later + timedelta(seconds=8), 1.25, 1.27, "plan0_1", "TP1")
     plan = trade["plan"]
-    assert plan["remaining"] == 3 and plan["sl"] == 1.02
-    assert "$1.23" in tp.description and "3 张" in tp.description
+    assert plan["remaining"] == 3 and plan["sl"] == 1.04
+    assert "减 2 张" in tp.description and "余 3 张" in tp.description
 
-    trade, close = await poll(later + timedelta(seconds=16), 1.01, 1.03, "exit0", "离场")
-    assert trade["reason"] == "PREMIUM_SL" and trade["exit"] == 1.01
-    assert "SL" in close.description and "$1.01" in close.description
+    trade, close = await poll(later + timedelta(seconds=16), 1.03, 1.05, "exit0", "离场")
+    assert trade["reason"] == "PREMIUM_SL" and trade["exit"] == 1.03
+    assert "SL" in close.description and "+3.00%" in close.description
     plan = trade["plan"]
     assert plan["remaining"] == 0 and plan["exit_qty"] == 3
-    assert [(e["action"], e["qty"]) for e in plan["events"]] == [("ADD", 1), ("TP1", 3)]
+    assert [(e["action"], e["qty"]) for e in plan["events"]] == [("ADD", 2), ("TP1", 2)]
+    # The final bid is below the new plan basis, but above the original $1 ask.
+    await cog.tick(CLOSE)
+    await desk.start(reference_equity_usd=equity).tick(CLOSE + MINUTE)
+    summaries = [m for m in desk.messages if m[0] == RESULTS]
+    assert len(summaries) == 2 and sum(map(is_trend, summaries)) == 1
+    for _, card, _, _ in summaries:
+        assert "已计 1 笔" in card.description and "+3.00%" in card.fields[0].value
 
 
 @pytest.mark.asyncio
-async def test_equity_cap_below_minimum_blocks_both_strategies(desk):
+@pytest.mark.parametrize("equity,added_qty", [("1000", 1), ("570", 0)])
+async def test_add_uses_actual_initial_premium_and_respects_equity(desk, equity, added_qty):
+    bars = series(both=True)
+    desk.feed.bars.return_value = bars
+    desk.feed.quotes.return_value = {BOOK.code: replace(BOOK, bid=1.38, ask=1.40)}
+    cog = desk.start(reference_equity_usd=Decimal(equity))
+    await cog.tick(NOW)
+    confirm_breakout(bars)
+    # The first three cost $420. One more at $155 covers the $80 gap to $500.
+    # At $570 of equity the same $575 total is not allowed.
+    later = NOW + MINUTE
+    desk.feed.quotes.return_value = {BOOK.code: replace(BOOK, timestamp=later, bid=1.53, ask=1.55)}
+    await cog.tick(later)
+    payload = await desk.read()
+    for ledger in (payload, payload["trend"]):
+        [trade] = ledger["trades"]
+        plan = trade["plan"]
+        assert plan["qty"] == 3 and plan["added_qty"] == added_qty
+        assert plan["spent"] == 420 + 155 * added_qty
+        assert plan["spent"] <= Decimal(equity)
+    assert sum(m[0] == STOCK for m in desk.messages) == 1 + added_qty
+
+
+@pytest.mark.asyncio
+async def test_equity_below_entry_target_blocks_both_strategies(desk):
     desk.feed.bars.return_value = series(both=True)
     desk.feed.quotes.return_value = {BOOK.code: replace(BOOK, bid=0.98, ask=1)}
     for _ in range(2):
-        await desk.start(reference_equity_usd=Decimal("2400")).tick(NOW)
-    # 20% of $2,400 leaves $480, less than the $500 floor even with an otherwise valid book.
+        await desk.start(reference_equity_usd=Decimal("299.99")).tick(NOW)
+    desk.feed.quotes.assert_not_awaited()
     payload = await desk.read()
     for ledger in (payload, payload["trend"]):
         assert ledger["trades"] == []
@@ -379,24 +423,37 @@ def test_channel_alerts_require_separate_opt_in_and_do_not_unlock_execution(monk
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("equity,expected", [("2699.99", 0), ("2700", 2), ("3000", 2), ("5000", 2)])
+@pytest.mark.parametrize(
+    "equity,entry_target,total_target,qty,allow_add",
+    [
+        ("1000", 300, 500, 0, False),  # Two at $270 would already exceed the total.
+        ("2699", 300, 539.8, 0, False),
+        ("2700", 300, 540, 2, False),  # The first entry exactly reaches the target.
+        ("3000", 300, 600, 2, True),
+        ("5000", 500, 1000, 2, True),
+        ("6000", 600, 1200, 3, True),  # Round the first entry up, not down.
+    ],
+)
 async def test_strict_equity_handles_integer_contracts_and_preserves_private_limit(
-    desk, equity, expected
+    desk, equity, entry_target, total_target, qty, allow_add
 ):
     desk.feed.bars.return_value = series(both=True)
     desk.feed.quotes.return_value = {BOOK.code: replace(BOOK, bid=2.69, ask=2.70)}
     await desk.start(reference_equity_usd=Decimal(equity)).tick(NOW)
     payload = await desk.read()
     cards = [m[1] for m in desk.messages if m[0] == STOCK]
-    if not expected:
+    if not qty:
         assert not cards and not payload["trades"] and not payload["trend"]["trades"]
         return
     [card] = cards
-    assert "账户需" not in card.description and "$540.00" in card.description
+    assert "条件提醒" not in str(card.to_dict()) and f"${qty * 270:,.2f}" in card.description
     assert f"${Decimal(equity):,.2f}" not in str(card.to_dict())
     assert "同一信号" in card.fields[0].name
     assert len([m[1] for m in desk.messages if m[0] == flow.TRACKER][-1].fields) == 1
     for record in (payload, payload["trend"]):
         [trade] = record["trades"]
-        assert trade["plan"]["qty"] == expected
-        assert trade["plan"]["can_add"] is (equity == "5000")
+        plan = trade["plan"]
+        assert not plan["conditional"]
+        assert (plan["entry_target"], plan["total_target"]) == (entry_target, total_target)
+        assert plan["qty"] == qty and plan["spent"] == qty * 270
+        assert plan["can_add"] is plan["allow_add"] is allow_add

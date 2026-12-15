@@ -153,7 +153,16 @@ async def test_select_confirms_exact_contract_and_batches_tracking():
     ctx.get_market_snapshot.return_value = 0, pd.DataFrame([_snapshot(NVDA), _snapshot(SPY)])
     selected = await feed.select("SPY", "CALL", 704.5, NOW.astimezone(UTC))
     assert selected == OptionQuote(
-        SPY, 1.90, 1.95, NOW.replace(second=8), "SPY", date(2026, 12, 11), 705, "CALL"
+        SPY,
+        1.90,
+        1.95,
+        NOW.replace(second=8),
+        "SPY",
+        date(2026, 12, 11),
+        705,
+        "CALL",
+        bid_size=3,
+        ask_size=4,
     )
     ctx.get_market_snapshot.assert_called_once_with([SPY])
     tracked = await feed.quotes(

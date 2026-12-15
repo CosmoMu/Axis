@@ -149,7 +149,7 @@ categories:
       - key: flow_index_options
         name: "⚡・指数与黄金"
         type: text
-        topic: "SPY、QQQ、GLD 期权实时盘口提醒。首笔至少 500 美元，含一次顺势加仓的权利金上限为参考权益的 20%，不含手续费。未设权益时仅提示条件。不读取账户、不下单。"
+        topic: "SPY、QQQ、GLD 期权实时盘口提醒。首笔目标为参考权益的 10%（最低 300 美元）。最多顺势加仓一次，含首笔累计目标为 20%（最低 500 美元）。两次均向上取整到整张。未设权益时仅按最低金额提示条件。不读取账户、不下单。"
         everyone_view: false
         everyone_send: false
         newcomer_view: false
@@ -164,7 +164,7 @@ categories:
       - key: flow_stock_options
         name: "🎯・个股期权"
         type: text
-        topic: "NVDA、AMD、TSLA、AAPL、MSFT 期权实时盘口提醒。首笔至少 500 美元，含一次顺势加仓的权利金上限为参考权益的 20%，不含手续费。未设权益时仅提示条件。不读取账户、不下单。"
+        topic: "NVDA、AMD、TSLA、AAPL、MSFT 期权实时盘口提醒。首笔目标为参考权益的 10%（最低 300 美元）。最多顺势加仓一次，含首笔累计目标为 20%（最低 500 美元）。两次均向上取整到整张。未设权益时仅按最低金额提示条件。不读取账户、不下单。"
         everyone_view: false
         everyone_send: false
         newcomer_view: false

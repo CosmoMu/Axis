@@ -17,7 +17,7 @@ from typing import Any
 
 from app.integrations.massive_market_data import MarketDataProviderError, massive_option_ticker
 from app.integrations.moomoo_market_data import _quote_time, moomoo_option_code
-from app.services.flow_strategy import Bar
+from app.services.flow_strategy import Bar, Signal
 from app.services.trading_calendar import ET, TradingCalendarService
 
 SYMBOLS = ("SPY", "QQQ", "NVDA", "AMD", "TSLA", "AAPL", "MSFT", "GLD")
@@ -49,6 +49,10 @@ class OptionQuote:
     delta: float | None = None
     theta: float | None = None
     received_at: datetime | None = field(default=None, compare=False)
+    bid_size: int | None = None
+    ask_size: int | None = None
+    volume: int | None = None
+    open_interest: int | None = None
 
 
 def entry_spread_ok(quote: OptionQuote) -> bool:
@@ -80,7 +84,9 @@ def _budget_distance(symbol: str) -> Decimal:
     return Decimal("0.015") if symbol in ETF_FUTURES else Decimal("0.04")
 
 
-def budget_codes(symbol: str, side: str, spot: float, day: date) -> tuple[str, ...]:
+def budget_codes(
+    symbol: str, side: str, spot: float, day: date, *, expiry: date | None = None
+) -> tuple[str, ...]:
     """Near-to-far search keys only. A key never establishes that a contract is listed."""
     symbol, side = symbol.strip().upper(), side.strip().upper()
     if symbol not in SYMBOLS or side not in {"CALL", "PUT"}:
@@ -96,7 +102,9 @@ def budget_codes(symbol: str, side: str, spot: float, day: date) -> tuple[str, .
     rounding = ROUND_CEILING if direction == 1 else ROUND_FLOOR
     strike = (price / step).to_integral_value(rounding=rounding) * step
     limit = price * _budget_distance(symbol)
-    expiry = day + timedelta(days=(4 - day.weekday()) % 7 or 7)
+    expiry = expiry or day + timedelta(days=(4 - day.weekday()) % 7 or 7)
+    if not 1 <= (expiry - day).days <= 7:
+        return ()
     codes = []
     while 0 < strike < 100_000 and abs(strike - price) <= limit and len(codes) < 32:
         codes.append(moomoo_option_code(massive_option_ticker(symbol, expiry, strike, side)))
@@ -104,21 +112,97 @@ def budget_codes(symbol: str, side: str, spot: float, day: date) -> tuple[str, .
     return tuple(codes)
 
 
+def selection_note(quote: OptionQuote) -> str:
+    spread = 2 * (quote.ask - quote.bid) / (quote.ask + quote.bid)
+    days = (quote.expiry - _local(quote.timestamp).date()).days
+    parts = [f"距到期 {days} 天", f"价差 {spread:.1%}"]
+    if quote.delta is not None:
+        parts.append(f"Δ {quote.delta:+.2f}")
+    if quote.bid_size is not None and quote.ask_size is not None:
+        parts.append(f"买一/卖一 {quote.bid_size:,}/{quote.ask_size:,} 张")
+    if quote.volume is not None:
+        parts.append(f"成交 {quote.volume:,} 张")
+    return " · ".join(parts)
+
+
+def target_costs(signal: Signal, quote: OptionQuote) -> tuple[Decimal, Decimal] | None:
+    """First-order screen only. Never report these estimates as observed changes."""
+    delta, theta = quote.delta, quote.theta
+    side = 1 if signal.direction == "CALL" else -1
+    if (
+        delta is None
+        or not 0 < side * delta <= 1
+        or theta is None
+        or not math.isfinite(theta)
+        or theta > 0
+    ):
+        return None
+    move = abs(Decimal(str(signal.target)) - Decimal(str(signal.reference))) * abs(
+        Decimal(str(delta))
+    )
+    decay = -Decimal(str(theta)) * min(15, signal.max_minutes) / (24 * 60)
+    return move, decay
+
+
 def _budget_rank(
-    quote: OptionQuote, spot: float, budget: Decimal | None, minimum: Decimal
+    quote: OptionQuote,
+    spot: float,
+    budget: Decimal | None,
+    minimum: Decimal,
+    signal: Signal | None = None,
+    total: Decimal | None = None,
 ) -> tuple[float, bool, float] | None:
-    """Rank the smallest whole-contract entry for this book, never an assumed fill."""
+    """Prefer executable size, low friction and small whole-contract overshoots."""
     unit = Decimal(str(quote.ask)) * _CONTRACT_SIZE
     initial = math.ceil(minimum / unit)
     premium = initial * unit
     if budget is not None and premium > budget:
         return None
-    # A single contract cannot be scaled out. Weigh that, a full distance
-    # band or a full spread band like 10% over the requested premium.
-    excess = float((premium - minimum) / minimum)
+    if quote.ask_size is not None and quote.ask_size < initial:
+        return None
+    spread = Decimal(str(quote.ask)) - Decimal(str(quote.bid))
+    # Apply the hurdle before ranking, so an unsuitable top pick cannot hide a better one.
+    costs = target_costs(signal, quote) if signal else None
+    if costs is not None:
+        move, decay = costs
+        if move <= spread + decay:
+            return None
+        friction = float((spread + decay) / move)
+    else:
+        friction = 0.0
+    relative_spread = float(
+        2 * spread / (Decimal(str(quote.ask)) + Decimal(str(quote.bid))) / MAX_ENTRY_SPREAD
+    )
     distance = abs(quote.strike / spot - 1) / float(_budget_distance(quote.symbol))
-    spread = (quote.ask - quote.bid) * 2 / (quote.ask + quote.bid) / float(MAX_ENTRY_SPREAD)
-    score = 10 * excess + (initial == 1) + distance + spread
+    excess = float((premium - minimum) / minimum)
+    add_excess = 0.0
+    if total is not None and total > premium:
+        # Check the extremes of the add band for sizing only. Use the actual ask at trigger.
+        gap = total - premium
+        add_excess = max(
+            float((math.ceil(gap / c) * c - gap) / total)
+            for c in (unit * Decimal("1.08"), unit * Decimal("1.15"))
+        )
+    delta_gap = abs(abs(quote.delta) - 0.45) / 0.20 if quote.delta is not None else 1.0
+    thin_bid = quote.bid_size is not None and quote.bid_size < initial
+    activity = sum(
+        math.log1p(min(v, 10000)) / math.log1p(10000)
+        for v in (quote.volume, quote.open_interest)
+        if v is not None
+    )
+    score = (
+        10 * excess
+        + 3 * add_excess
+        + 3 * relative_spread
+        + 2 * friction
+        + 0.75 * distance
+        + delta_gap
+        + 0.75 * (initial == 1)
+        + thin_bid
+        - 0.25 * activity
+    )
+    if signal is not None and costs is None:
+        score += 1.0
     return score, quote.delta is None, distance
 
 
@@ -177,17 +261,24 @@ def _parse_contract(code: str, today: date) -> tuple[str, date, float, str] | No
         expiry = datetime.strptime(match[2], "%y%m%d").date()
     except ValueError:
         return None
-    if expiry < today or expiry.weekday() != 4 or (expiry - today).days > 7:
+    if not 1 <= (expiry - today).days <= 7:
         return None
     return match[1], expiry, int(match[4]) / 1000, "CALL" if match[3] == "C" else "PUT"
 
 
-def _optional_greek(value: Any) -> float | None:
+def _optional_number(value: Any) -> float | None:
     try:
         number = float(value)
     except (TypeError, ValueError, OverflowError):
         return None
     return number if math.isfinite(number) else None
+
+
+def _quantity(value: Any) -> int | None:
+    number = _optional_number(value)
+    if number is None or number < 0 or not number.is_integer():
+        return None
+    return int(number)
 
 
 def _valid_book(
@@ -236,6 +327,7 @@ class FlowQuotes:
         self._context: Any = None
         self._subscribed = False
         self._snapshots: deque[float] = deque()
+        self._dates: dict[str, tuple[date, tuple[date, ...], float]] = {}
         self._bar_minute: datetime | None = None
         self._bars: dict[str, list[Bar]] = {}
         self._retry_at = 0.0
@@ -313,6 +405,36 @@ class FlowQuotes:
         if errors == len(SYMBOLS):
             self._disconnect()
 
+    async def expirations(self, symbol: str, now: datetime) -> tuple[date, ...]:
+        """Cache confirmed non-0DTE listings per underlying, not market prices."""
+        return await asyncio.to_thread(self._read_expirations, symbol, _local(now))
+
+    def _read_expirations(self, symbol: str, now: datetime) -> tuple[date, ...]:
+        with self._lock:
+            if symbol not in SYMBOLS or not self._calendar.is_market_open(now):
+                return ()
+            day = now.date()
+            cached = self._dates.get(symbol)
+            if cached and cached[0] == day and (cached[1] or monotonic() < cached[2]):
+                return cached[1]
+            dates = set()
+            try:
+                status, frame = self._connect().get_option_expiration_date(code=f"US.{symbol}")
+                if status == self._sdk.RET_OK:
+                    for item in frame["strike_time"]:
+                        try:
+                            expiry = date.fromisoformat(str(item)[:10])
+                        except ValueError:
+                            continue
+                        if 1 <= (expiry - day).days <= 7:
+                            dates.add(expiry)
+            except Exception:
+                # A matching fresh book is still mandatory on the fallback Friday.
+                pass
+            result = tuple(sorted(dates))
+            self._dates[symbol] = (day, result, monotonic() + 300)
+            return result
+
     async def select(
         self, symbol: str, side: str, spot: float, now: datetime
     ) -> OptionQuote | None:
@@ -349,9 +471,13 @@ class FlowQuotes:
                             code,
                             *book,
                             *wanted[code],
-                            delta=_optional_greek(row.get("option_delta")),
-                            theta=_optional_greek(row.get("option_theta")),
+                            delta=_optional_number(row.get("option_delta")),
+                            theta=_optional_number(row.get("option_theta")),
                             received_at=received,
+                            bid_size=_quantity(row.get("bid_vol")),
+                            ask_size=_quantity(row.get("ask_vol")),
+                            volume=_quantity(row.get("volume")),
+                            open_interest=_quantity(row.get("option_open_interest")),
                         )
             except Exception:
                 self._disconnect()
@@ -433,7 +559,9 @@ class PollQuotes:
         now: datetime,
         *,
         budget: float | None,
-        minimum: float = 500.0,
+        minimum: float = 300.0,
+        signal: Signal | None = None,
+        total_target: float | None = None,
     ) -> OptionQuote | None:
         """A missing cap allows a conditional quote only with a positive minimum."""
         local = _local(now)
@@ -444,13 +572,23 @@ class PollQuotes:
         codes = budget_codes(symbol, side, spot, local.date())
         if not codes:
             return None
+        if signal is not None:
+            dates = await self.source.expirations(symbol, local)
+            listed = tuple(
+                code
+                for expiry in dates
+                if isinstance(expiry, date)
+                for code in budget_codes(symbol, side, spot, local.date(), expiry=expiry)
+            )
+            codes = listed or codes
         books = await self.quotes(list(codes), now)
+        total = Decimal(str(total_target)) if total_target is not None else None
         cap = Decimal(str(budget)) if budget is not None else None
         floor = Decimal(str(minimum))
         ranked = []
         for code, book in books.items():
             if _budget_book_ok(code, book, local):
-                rank = _budget_rank(book, float(spot), cap, floor)
+                rank = _budget_rank(book, float(spot), cap, floor, signal, total)
                 if rank is not None:
                     ranked.append((rank, book))
         return min(ranked, key=lambda item: item[0])[1] if ranked else None
