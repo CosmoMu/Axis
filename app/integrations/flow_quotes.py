@@ -16,6 +16,7 @@ from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal, InvalidO
 from time import monotonic
 from typing import Any
 
+from app.integrations.flow_spxw import comparison_codes, match_delta, weekly_listings
 from app.integrations.massive_market_data import MarketDataProviderError, massive_option_ticker
 from app.integrations.moomoo_market_data import _quote_time, moomoo_option_code
 from app.services.flow_journal import FlowJournal
@@ -25,7 +26,7 @@ from app.services.flow_strategy import Bar, Signal
 from app.services.trading_calendar import ET, TradingCalendarService
 
 SYMBOLS = ("SPY", "QQQ", "NVDA", "AMD", "TSLA", "AAPL", "MSFT", "GLD")
-# Display references only. OpenD requests are restricted to SYMBOLS and their options.
+# SPXW is a separate read-only comparison. It never joins the signal universe.
 ETF_FUTURES = {"SPY": "MES / ES", "QQQ": "MNQ / NQ", "GLD": "MGC / GC"}
 MAX_ENTRY_SPREAD = Decimal("0.08")
 MAX_SNAPSHOT_AGE = timedelta(seconds=15)
@@ -471,6 +472,7 @@ class FlowQuotes:
         self._subscribed = False
         self._snapshots: deque[float] = deque()
         self._dates: dict[str, tuple[date, tuple[date, ...], float]] = {}
+        self._spxw_listings: dict[date, tuple[float, dict]] = {}
         self.opening_enabled = False
         self.prior_bars: dict[str, list[Bar]] = {}
         self._prior_day: date | None = None
@@ -618,6 +620,77 @@ class FlowQuotes:
 
     async def lotto_quotes(self, codes: list[str], now: datetime) -> dict[str, OptionQuote]:
         return await asyncio.to_thread(self._read_quotes, list(codes), _local(now), lotto=True)
+
+    async def spxw_reference(self, spy_code: str, now: datetime) -> dict | None:
+        """Use the existing context at low priority. A missing mapping never blocks SPY."""
+        try:
+            async with asyncio.timeout(1.25):
+                return await asyncio.to_thread(self._read_spxw, spy_code, _local(now))
+        except Exception as exc:
+            logger.warning("event=flow_spxw_unavailable error_type=%s", type(exc).__name__)
+            return None
+
+    def _read_spxw(self, spy_code: str, now: datetime) -> dict | None:
+        match = (
+            _OPTION.fullmatch(spy_code)
+            if isinstance(spy_code, str) and spy_code.isascii()
+            else None
+        )
+        if not match or match[1] != "SPY" or not self._calendar.is_market_open(now):
+            return None
+        expiry = datetime.strptime(match[2], "%y%m%d").date()
+        if not 0 <= (expiry - now.date()).days <= 7 or not self._lock.acquire(blocking=False):
+            return None
+        try:
+            tick = monotonic()
+            if sum(tick - t < 30 for t in self._snapshots) >= 8:
+                return None
+            expires, listings = self._spxw_listings.get(expiry, (0, {}))
+            if tick >= expires:
+                day = expiry.isoformat()
+                status, frame = self._connect().get_option_chain("US..SPX", start=day, end=day)
+                if status != self._sdk.RET_OK:
+                    self._spxw_listings[expiry] = (tick + 30, {})
+                    return None
+                listings = weekly_listings(frame.to_dict("records"), expiry)
+                self._spxw_listings = {d: v for d, v in self._spxw_listings.items() if v[0] > tick}
+                self._spxw_listings[expiry] = (tick + (600 if listings else 30), listings)
+            side = "CALL" if match[3] == "C" else "PUT"
+            strike = int(match[4]) / 1000
+            codes = comparison_codes(listings, side, strike)
+            if not codes or monotonic() - tick > 1:
+                return None
+            wanted = {code: listings[code] for code in codes}
+            wanted[spy_code] = ("SPY", expiry, strike, side)
+            books, seen = {}, set()
+            for row, received in self._snapshot_rows(list(wanted), now, shadow=True):
+                code = row["code"]
+                if code in seen:
+                    books.pop(code, None)
+                    continue
+                seen.add(code)
+                spec = wanted[code]
+                if not all(
+                    k in row
+                    for k in (
+                        "stock_owner",
+                        "option_type",
+                        "option_strike_price",
+                        "option_contract_size",
+                        "strike_time",
+                        "option_valid",
+                        "bid_vol",
+                        "ask_vol",
+                    )
+                ):
+                    continue
+                if book := _valid_book(row, received, spec):
+                    books[code] = OptionQuote(
+                        code, *book, *spec, delta=_optional_number(row.get("option_delta"))
+                    )
+            return match_delta(spy_code, books, _local(self._clock()), MAX_SNAPSHOT_AGE)
+        finally:
+            self._lock.release()
 
     async def sample_shadow(self, now: datetime) -> None:
         """One best-effort post-alert batch. Never retry or reconnect for research."""

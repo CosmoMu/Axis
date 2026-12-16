@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -12,6 +13,7 @@ import discord
 
 from app.bot.flow_cards import _et
 from app.integrations.flow_quotes import ETF_FUTURES, SYMBOLS
+from app.integrations.flow_spxw import MAX_DELTA_DIFFERENCE
 from app.services.flow import ETF_RULE, EXIT_LABELS, restore_signal
 from app.services.flow_plan import POLICIES
 from app.services.flow_strategy import _close
@@ -142,6 +144,48 @@ def _premium(ask: float, qty: int) -> Decimal:
     return Decimal(str(ask)) * qty * 100
 
 
+def spxw_line(item: dict, *, compact: bool = False) -> str:
+    """Render the frozen Delta comparison without touching the original SPY plan."""
+    if "spxw" not in item or item.get("proxy") or _shadow(item):
+        return ""
+    # LOTTO has no symbol field. Its contract key must identify SPY unambiguously.
+    if "symbol" in item:
+        if item["symbol"] != "SPY":
+            return ""
+    elif not re.fullmatch(r"US\.SPY[0-9]{6}[CP][0-9]+", str(item.get("code"))):
+        return ""
+    missing = "" if compact else "SPXW 暂无可靠匹配"
+    match = item["spxw"]
+    if not isinstance(match, dict):
+        return missing
+    contract = match.get("contract")
+    if not isinstance(contract, str) or not contract.startswith("SPXW "):
+        return missing
+    spy, delta, bid, ask = (match.get(k) for k in ("spy_delta", "delta", "bid", "ask"))
+    if (
+        not all(type(v) in (int, float) and isfinite(v) for v in (spy, delta, bid, ask))
+        or not 0 < bid <= ask
+        or not 0 < abs(spy) <= 1
+        or not 0 < abs(delta) <= 1
+        or spy * delta <= 0
+        or abs(spy - delta) > MAX_DELTA_DIFFERENCE + 1e-12
+    ):
+        return missing
+    try:
+        stamp = datetime.fromisoformat(match.get("quote_at"))
+        if stamp.tzinfo is None:
+            return missing
+        stamp = _et(stamp)
+    except (TypeError, ValueError, OverflowError):
+        return missing
+    if compact:
+        return f"**{contract}** · Δ 近似参考"
+    return (
+        f"**{contract}** · Δ 近似 {spy:.2f} → {delta:.2f}\n"
+        f"{stamp:%H:%M:%S} ET 买一 ${bid:.2f} · 卖一 ${ask:.2f} · 仅对照"
+    )
+
+
 def _option_notice(trade: dict, strategy: str, closed: bool, shared: bool) -> discord.Embed:
     signal = restore_signal(trade)
     start = _et(datetime.fromisoformat(trade["entry_at"]))
@@ -181,6 +225,8 @@ def _option_notice(trade: dict, strategy: str, closed: bool, shared: bool) -> di
             line += f"\n计划 {plan['qty']} 张 · ${initial_cost:,.2f} · SL ${price * 0.8:.2f}"
     elif plan and closed and change is not None:
         line += " · 剩余全部退出"
+    if reference := spxw_line(trade, compact=closed):
+        line += f"\n\n{reference}"
     card = discord.Embed(
         title=f"{action} · {trade['contract']}",
         description=line,
@@ -236,7 +282,8 @@ def _option_notice(trade: dict, strategy: str, closed: bool, shared: bool) -> di
     if plan and closed:
         summary += f"\n参考均价 ${plan['basis']:.2f} · 最后 SL ${plan['sl']:.2f}"
     card.add_field(name=strategy, value=f"{summary}\n{detail}", inline=False)
-    card.set_footer(text=f"AXIS · {start:%m/%d} ET · {times} · 仅行情提醒")
+    scope = "计划仅适用 SPY" if trade.get("spxw") else "仅行情提醒"
+    card.set_footer(text=f"AXIS · {start:%m/%d} ET · {times} · {scope}")
     return card
 
 
@@ -279,6 +326,8 @@ def plan_card(trade: dict, event: dict, *, trend: bool, shared: bool) -> discord
         change = f"计划减 {qty} 张" if qty else "仅上调 SL"
         line = f"参考买一 **${event['price']:.2f}** · {change}"
         line += f"\n**SL → ${event['sl']:.2f}** · 计划余 {event['remaining']} 张"
+    if reference := spxw_line(trade, compact=True):
+        line += f"\n{reference}"
     card = discord.Embed(title=title, description=line, colour=0x70D5B6)
     label = _strategy(trade, _MOMENTUM if trend else "开盘首破", shared)
     detail = f"参考均价 ${event['basis']:.2f}"
@@ -408,6 +457,8 @@ def tracking_card(day: date, state: dict, bars: dict, now: datetime, ids: dict) 
             trailing = plan.get("trail_active")
             label_sl = "移动 SL" if trailing else "SL"
             ref += f"\n计划余 {plan['remaining']} 张 · {label_sl} ${plan['sl']:.2f}"
+        if reference := spxw_line(trade, compact=True):
+            ref += f"\n{reference}"
         card.add_field(
             name=f"{strategy} · {label} · {side} · {status}", value=f"{line}\n{ref}", inline=False
         )

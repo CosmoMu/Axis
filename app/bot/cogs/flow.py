@@ -32,6 +32,7 @@ from app.bot.flow_delivery import (
 from app.bot.flow_etf_cards import publish_etf
 from app.bot.flow_lotto_card import publish_lotto
 from app.bot.flow_opening import opening_card, opening_change, opening_chart
+from app.bot.flow_spxw_lookup import SpxwLookup
 from app.db.models import FlowSession
 from app.db.session import Database
 from app.integrations.flow_quotes import MAX_SNAPSHOT_AGE, SYMBOLS, FlowQuotes, PollQuotes
@@ -109,6 +110,7 @@ class FlowCog(commands.Cog):
         self.database = database
         self.ids = ids
         self.feed = feed
+        self.lookup_spxw = SpxwLookup()
         self._sample: asyncio.Task | None = None
         self._reviewed: date | None = None
         self._retry_review: datetime | None = None
@@ -148,6 +150,11 @@ class FlowCog(commands.Cog):
             await asyncio.gather(self._sample, return_exceptions=True)
         await self.feed.close()
 
+    @commands.Cog.listener()
+    async def on_message(self, message: discord.Message) -> None:
+        if self.etf_enabled:
+            await self.lookup_spxw(message, self.ids, self.feed, datetime.now(ET))
+
     @tasks.loop(seconds=8)
     async def monitor(self):
         if not self.bot.is_ready():
@@ -175,6 +182,7 @@ class FlowCog(commands.Cog):
             if self.etf_enabled:
                 logger.info("event=flow_etf_ready symbols=QQQ,SPY mode=channel_alerts controls=2")
                 logger.info("event=flow_spy_lotto_ready before_close=15 mode=quotes_only")
+                logger.info("event=flow_spxw_ready mode=delta_reference room=%s", TRACKER)
             if self.trend_enabled:
                 logger.info(
                     "event=flow_trend_ready strategy=%s delivery=channels mode=quotes_only",
@@ -363,6 +371,46 @@ class FlowCog(commands.Cog):
         except Exception as exc:
             logger.warning("event=flow_shadow_review_failed error_type=%s", type(exc).__name__)
 
+    async def _compare_spy(self, before: dict, state: dict, now: datetime, started: float) -> None:
+        """Freeze the comparison in the same transaction as a newly selected contract."""
+        old_count = len(before.get("trend", {}).get("trades", ()))
+        records = [
+            trade
+            for trade in state["trend"].get("trades", [])[old_count:]
+            if trade.get("symbol") == "SPY"
+            and trade.get("entry_rule") == ETF_RULE
+            and not (
+                trade.get("opening_shadow") or trade.get("etf_shadow") or trade.get("missed_entry")
+            )
+        ]
+        item = state.get(flow_lotto.KEY)
+        if (
+            item
+            and item["phase"] in ("watch", "active")
+            and item["phase"] != before.get(flow_lotto.KEY, {}).get("phase")
+        ):
+            records.append(item)
+        for record in records:
+            record["spxw"] = None
+            try:
+                stamp = datetime.fromisoformat(record.get("entry_at") or record["quote_at"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if stamp.tzinfo is None:
+                continue
+            # Preserve the original SPY publication budget, including Discord delivery.
+            deadline = min(stamp + MAX_SNAPSHOT_AGE, now.replace(second=26, microsecond=0))
+            elapsed = timedelta(seconds=monotonic() - started)
+            if deadline - (now + elapsed) < timedelta(seconds=4):
+                continue
+            try:
+                async with asyncio.timeout(1.3):
+                    ref = await self.feed.spxw_reference(record["code"], now)
+                if isinstance(ref, dict):
+                    record["spxw"] = ref
+            except Exception as exc:
+                logger.warning("event=flow_spxw_failed error_type=%s", type(exc).__name__)
+
     async def tick(self, now: datetime):
         today = now.date()
         if today != self.checked and (self.retry_prior is None or now >= self.retry_prior):
@@ -418,20 +466,22 @@ class FlowCog(commands.Cog):
                 session.add(row)
             state = deepcopy(row.payload)
             poll = await self._advance_plans(state, bars, now, close)
-            lotto_enabled = self.etf_enabled and self._channel_trend(state) is not None
-            if lotto_enabled and now >= close - timedelta(minutes=15):
+            channel_etfs = self.etf_enabled and self._channel_trend(state) is not None
+            if channel_etfs and now >= close - timedelta(minutes=15):
                 try:
                     await flow_lotto.advance_lotto(
                         state, bars, poll or PollQuotes(self.feed), now, close
                     )
                 except Exception as exc:
                     logger.warning("event=flow_spy_lotto_failed error_type=%s", type(exc).__name__)
+            if channel_etfs:
+                await self._compare_spy(row.payload, state, now, started)
             row.payload = state
             await session.commit()
         retry = len(bars) < len(SYMBOLS) and now.second < 20
-        if lotto_enabled and now.second < 20 and minute == close - timedelta(minutes=15):
+        if channel_etfs and now.second < 20 and minute == close - timedelta(minutes=15):
             retry = retry or flow_lotto.KEY not in state
-        pending = (lotto_enabled and flow_lotto.needs_poll(state)) or any(
+        pending = (channel_etfs and flow_lotto.needs_poll(state)) or any(
             needs_quotes(t)
             for book in (state, self._channel_trend(state) or {})
             for t in book.get("trades", [])

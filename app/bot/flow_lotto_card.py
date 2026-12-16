@@ -5,7 +5,7 @@ from math import isfinite
 
 import discord
 
-from app.bot.flow_delivery import TRACKER
+from app.bot.flow_delivery import TRACKER, spxw_line
 from app.integrations.flow_quotes import MAX_SNAPSHOT_AGE
 from app.services.flow_lotto import ENTRY_WINDOW, KEY
 from app.services.trading_calendar import ET
@@ -85,8 +85,12 @@ def lotto_card(item: dict) -> discord.Embed:
         if phase == "active":
             tp = "+20% 已达，SL ≥ 确认卖一" if item.get("tp1") else "+20% 上移 SL 至确认卖一"
             levels += f"\n{tp} · +40% 结束跟踪"
-        card.add_field(name="期权跟踪", value=levels, inline=False)
+        card.add_field(
+            name="SPY 期权跟踪" if item.get("spxw") else "期权跟踪", value=levels, inline=False
+        )
 
+    if reference := spxw_line(item, compact=phase == "closed"):
+        lines.append(f"\n{reference}")
     card.description = "\n".join([*lines, stamp])
     if phase != "closed":
         # Once confirmed, only the option quote advances. Spot and volume stay
