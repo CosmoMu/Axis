@@ -1,0 +1,134 @@
+"""Private SPY/QQQ breakout observations, rendered from frozen event data."""
+
+from datetime import datetime, timedelta
+
+import discord
+
+from app.integrations.flow_quotes import MAX_SNAPSHOT_AGE
+from app.services.flow_etf import MINUTE, marker
+from app.services.trading_calendar import ET
+
+_STATES = {
+    "updated": ("观察已确认", 0x8994A2),
+    "pending": ("待确认", 0xFFD166),
+    "confirmed": ("已确认", 0x56E6AC),
+    "failed": ("未守住", 0xDE8884),
+    "expired": ("已过期", 0x8994A2),
+    "unpriced": ("正股已确认", 0x79CABF),
+    "official": ("正式跟踪中", 0x79CABF),
+}
+
+
+def _et(value: str) -> datetime:
+    stamp = datetime.fromisoformat(value)
+    return stamp.astimezone(ET) if stamp.tzinfo else stamp.replace(tzinfo=ET)
+
+
+def etf_card(item: dict) -> discord.Embed:
+    """Render one alert or its resolution without consulting the clock or broker."""
+    up = item["side"] == "CALL"
+    direction = "向上突破" if up else "向下跌破"
+    level = f"${item['level']:,.2f}"
+    status = item["status"]
+    option = item.get("option")
+    if status == "confirmed" and not (
+        option
+        and option.get("contract")
+        and 0 < (option.get("bid") or 0) <= (option.get("ask") or 0) < float("inf")
+    ):
+        status = "unpriced"
+    label, colour = _STATES[status]
+    trigger = _et(item["ts"])
+    due = _et(item["due"])
+    lines = [f"**{direction} {level}** · 触发 ${item['price']:,.2f} · 量比 {item['rvol']:.2f} 倍"]
+    if status == "pending":
+        condition = "高于" if up else "低于"
+        lines.append(
+            f"**{due:%H:%M} ET** 看 3 分钟收盘，{condition} {level} 且 5 分钟方向不变才确认。"
+        )
+    elif status == "expired":
+        lines.append("行情已过时，跳过本次确认。")
+    else:
+        if item.get("close") is not None:
+            lines.append(f"{due:%H:%M} ET · 3 分钟收盘 **${item['close']:,.2f}**")
+        if status == "failed":
+            held = (item.get("close", item["level"]) - item["level"]) * (1 if up else -1)
+            if held > 0:
+                lines.append("价格仍在区间外，但方向条件未延续，观察结束。")
+            else:
+                lines.append("价格跌回突破位，观察结束。" if up else "价格收回跌破位，观察结束。")
+        elif status == "updated":
+            lines.append("已确认，期权报价见后续确认卡。")
+        elif status == "unpriced":
+            lines.append("未筛到合格的期权报价，仅记录正股走势。")
+        elif status == "official":
+            lines.append("已进入正式跟踪，以正式入场卡为准。")
+
+    # Delivery recovery compares the body, not the footer. Keep the original ET
+    # session and minute visible even when this message is edited or replayed.
+    lines.append(f"触发时间 `{trigger:%Y-%m-%d %H:%M} ET`")
+    card = discord.Embed(
+        title=f"{item['symbol']} · {'看涨' if up else '看跌'} · {label}",
+        description="\n".join(lines),
+        colour=colour,
+    )
+    if status == "confirmed":
+        ask = option["ask"]
+        card.add_field(
+            name=option["contract"],
+            value=f"参考卖一 **${ask:.2f}** · 买卖价差 ${ask - option['bid']:.2f}",
+            inline=False,
+        )
+    if status in {"pending", "confirmed"}:
+        card.add_field(
+            name=f"15 分钟 · {item['bias15']}",
+            value=(
+                f"区间 ${item['low15']:,.2f} – ${item['high15']:,.2f}\n"
+                f"5 分钟 VWAP ${item['vwap']:,.2f}"
+            ),
+            inline=False,
+        )
+    card.set_footer(text="AXIS · 仅供观察 · 非正式入场 · 不计战绩")
+    return card
+
+
+async def publish_etf(state: dict, send, clock) -> None:
+    """One fresh warning, at most one confirmation. Finish the first card in place."""
+    receipts = state.get("receipts", {})
+    for item in state.get("etf_watch", {}).get("events", []):
+        key = marker(item)
+        stamp = datetime.fromisoformat(item["ts"])
+        due = datetime.fromisoformat(item["due"])
+        status = item["status"]
+        if status == "pending" and (
+            state.get("finished") or clock() >= due + timedelta(seconds=26)
+        ):
+            status = item["status"] = "expired"
+        if status == "pending":
+            if key not in receipts and stamp <= clock() < stamp + MINUTE:
+                await send("flow_market", key, etf_card(item), slot=status)
+            continue
+        if not isinstance(receipts.get(key), int):
+            continue
+        if status == "confirmed":
+            second = key + "_confirm"
+            if second not in receipts:
+                quote = item.get("option") or {}
+                stamp = datetime.fromisoformat(quote.get("timestamp", item["due"]))
+                if (
+                    state.get("finished")
+                    or clock() >= due + MINUTE
+                    or clock() - stamp > MAX_SNAPSHOT_AGE
+                ):
+                    status = item["status"] = "expired"
+                elif due <= clock():
+                    await send("flow_market", second, etf_card(item))
+                    if second not in receipts:
+                        continue
+                else:
+                    continue
+            if status == "confirmed":
+                status = "updated"
+        if receipts.get(key + "_slot") != status:
+            card = etf_card(dict(item, status=status))
+            await send("flow_market", key, card, slot=status, silent=True)

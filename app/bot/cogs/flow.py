@@ -29,11 +29,13 @@ from app.bot.flow_delivery import (
     trend_daily_card,
     trend_trade_card,
 )
+from app.bot.flow_etf_cards import publish_etf
 from app.bot.flow_opening import opening_card, opening_change, opening_chart
 from app.db.models import FlowSession
 from app.db.session import Database
 from app.integrations.flow_quotes import SYMBOLS, FlowQuotes, PollQuotes
 from app.services.flow import advance, finish, needs_quotes, restore_signal
+from app.services.flow_etf import advance_etf
 from app.services.flow_opening import opening_snapshot
 from app.services.flow_opening_rules import ETFS, LIVE_MODE, board_active, cut_time, update_board
 from app.services.flow_plan import CONTROLS, PRIMARY, premium_targets
@@ -91,6 +93,7 @@ class FlowCog(commands.Cog):
         *,
         trend_enabled: bool = False,
         opening_enabled: bool = False,
+        etf_enabled: bool = False,
         reference_equity_usd: Decimal | None = None,
     ):
         self.bot = bot
@@ -102,6 +105,7 @@ class FlowCog(commands.Cog):
         self._retry_review: datetime | None = None
         self.trend_enabled = trend_enabled
         self.opening_enabled = opening_enabled
+        self.etf_enabled = etf_enabled and trend_enabled
         self._cut: datetime | None = None
         self._opening: dict[str, dict] = {}
         if opening_enabled:
@@ -159,6 +163,8 @@ class FlowCog(commands.Cog):
                 len(ROOMS),
                 ACTIVE.key,
             )
+            if self.etf_enabled:
+                logger.info("event=flow_etf_ready symbols=QQQ,SPY mode=observation")
             if self.trend_enabled:
                 logger.info(
                     "event=flow_trend_ready strategy=%s delivery=channels mode=quotes_only",
@@ -318,6 +324,7 @@ class FlowCog(commands.Cog):
         else:
             self._count(trend, bars, now, close)
             state["trend"] = trend
+            return feed
 
     async def _after_close(self, now: datetime) -> None:
         """Use the existing FLOW session close. No network, orders, or channel messages."""
@@ -390,7 +397,7 @@ class FlowCog(commands.Cog):
                 row = FlowSession(guild_id=identity[0], session_date=today, payload={})
                 session.add(row)
             state = deepcopy(row.payload)
-            await self._advance_plans(state, bars, now, close)
+            poll = await self._advance_plans(state, bars, now, close)
             row.payload = state
             await session.commit()
         retry = len(bars) < len(SYMBOLS) and now.second < 20
@@ -399,7 +406,7 @@ class FlowCog(commands.Cog):
             for book in (state, self._channel_trend(state) or {})
             for t in book.get("trades", [])
         )
-        await self.publish(today, bars, now, dashboard=not retry, started=started)
+        await self.publish(today, bars, now, dashboard=not retry, started=started, poll=poll)
         # Low priority. Production decisions and channel delivery always run first.
         if (
             type(self.feed) is FlowQuotes
@@ -423,7 +430,7 @@ class FlowCog(commands.Cog):
             await session.commit()
         await self.publish(day, {}, datetime.now(ET), dashboard=False)
 
-    async def publish(self, day, bars, now, *, dashboard, started=None):
+    async def publish(self, day, bars, now, *, dashboard, started=None, poll=None):
         guild = self.bot.get_guild(self.ids["guild_id"])
         if not guild:
             raise RuntimeError("FLOW guild unavailable")
@@ -440,6 +447,8 @@ class FlowCog(commands.Cog):
                 # Two plans may post to the same room with the same marker.
                 sent = book.setdefault("receipts", {})
                 strategy = TREND.key if book is trend else ACTIVE.key
+                if marker.startswith("etf_"):
+                    strategy = "etf"
                 existing = sent.get(marker)
                 if existing == "deleted" or (
                     existing and (slot is None or sent.get(marker + "_slot") == slot)
@@ -584,6 +593,22 @@ class FlowCog(commands.Cog):
                     logger.warning(
                         "event=flow_trend_delivery_failed error_type=%s", type(exc).__name__
                     )
+            # Submit official alerts first. ETF observations share this poll's quote cache.
+            if self.etf_enabled and trend:
+
+                def clock():
+                    elapsed = monotonic() - started if started is not None else 0
+                    return now + timedelta(seconds=elapsed)
+
+                try:
+                    deadline = now.replace(second=26, microsecond=0)
+                    if poll and not state.get("finished") and clock() < deadline:
+                        close = self.calendar.session_close(day).astimezone(ET)
+                        await advance_etf(state, bars, poll, self.targets, now, close)
+                    await publish_etf(state, send, clock)
+                except Exception as exc:
+                    logger.warning("event=flow_etf_failed error_type=%s", type(exc).__name__)
+
             if state.get("finished"):
                 if receipts.get(TRACKER) and receipts.get(TRACKER) != "deleted":
                     await send(

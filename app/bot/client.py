@@ -123,6 +123,7 @@ class AxisBot(commands.Bot):
                 FlowQuotes(settings.moomoo_host, settings.moomoo_port),
                 trend_enabled=settings.flow_trend_enabled,
                 opening_enabled=True,
+                etf_enabled=settings.flow_trend_enabled,
                 reference_equity_usd=settings.flow_reference_equity_usd,
             )
         self._legacy_alerts = all(
