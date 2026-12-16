@@ -238,7 +238,9 @@ def test_card_names_confirmation_price_failure_and_follow_through(invert):
     assert ("不高于 102.00" if invert else "不低于 98.00") in lines
     assert "震荡" in text.fields[-1].value and "中点反转" in text.fields[-1].value
     confirmed = opening_change("SPY", two, one)
-    assert "已确认" in confirmed.description
+    assert "已确认" in confirmed.title
+    assert "09:40" in confirmed.description and "09:45" in confirmed.description
+    assert "确认依据" in confirmed.description and "失效条件" in confirmed.description
     assert ("不高于 101.00" if invert else "不低于 99.00") in confirmed.description
     assert "下一根" not in confirmed.description
 

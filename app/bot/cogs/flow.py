@@ -35,7 +35,7 @@ from app.db.session import Database
 from app.integrations.flow_quotes import SYMBOLS, FlowQuotes, PollQuotes
 from app.services.flow import advance, finish, needs_quotes, restore_signal
 from app.services.flow_opening import opening_snapshot
-from app.services.flow_opening_rules import ETFS, LIVE_MODE, START, cut_time, update_board
+from app.services.flow_opening_rules import ETFS, LIVE_MODE, board_active, cut_time, update_board
 from app.services.flow_plan import CONTROLS, PRIMARY, premium_targets
 from app.services.flow_portfolio import daily as review_portfolio
 from app.services.flow_watch import observe_watch, unpack, watch_marker
@@ -198,7 +198,7 @@ class FlowCog(commands.Cog):
             state["incomplete"] = state.get("incomplete", 0) + 1
 
     def _opening_context(self, bars: dict, now: datetime) -> dict | None:
-        if not self.opening_enabled or not START <= now.time() < time(11, 31):
+        if not self.opening_enabled or not board_active(now):
             return None
         cut = cut_time(now)
         if cut != self._cut:
@@ -217,40 +217,48 @@ class FlowCog(commands.Cog):
 
     async def _opening_board(self, state, guild, now):
         """Keep a single mutable card and issue only fresh, confirmed changes."""
-        if not self._opening or cut_time(now) != self._cut or now.time() >= time(11, 31):
+        if not self._opening or cut_time(now) != self._cut or not board_active(now):
             return
         receipts = state["receipts"]
         existing = receipts.get("opening")
-        if existing == "deleted":
-            return
         book = deepcopy(state.get("opening_board", {}))
         version, changes = update_board(book, now, self._opening)
-        if version and receipts.get("opening_slot") != version:
-            card = opening_card(self._opening)
-            image = await asyncio.to_thread(opening_chart, self._opening)
-            channel = private_room(guild, self.ids, "flow_market")
+        failure = None
+        if version and existing != "deleted" and receipts.get("opening_slot") != version:
             try:
+                card = opening_card(self._opening)
+                image = await asyncio.to_thread(opening_chart, self._opening)
+                channel = private_room(guild, self.ids, "flow_market")
                 msg = await deliver(channel, card, existing=existing, image=image)
-            except discord.NotFound:
+                receipts["opening"] = msg.id
+                receipts["opening_slot"] = version
+            except discord.NotFound as exc:
                 if existing:
                     receipts["opening"] = "deleted"
-                    return
-                raise
-            receipts["opening"] = msg.id
-            receipts["opening_slot"] = version
+                else:
+                    failure = exc
+            except Exception as exc:
+                # A failed chart edit must not suppress a fresh text confirmation.
+                failure = exc
         for symbol, old, current in changes:
             marker = f"opening_{symbol}_{current['asof']}"
-            if marker in receipts:
+            try:
+                if marker not in receipts:
+                    channel = private_room(guild, self.ids, "flow_market")
+                    alert = opening_change(symbol, current, old)
+                    if isinstance(board_id := receipts.get("opening"), int):
+                        alert.url = (
+                            f"https://discord.com/channels/{guild.id}/{channel.id}/{board_id}"
+                        )
+                    msg = await deliver(channel, alert)
+                    receipts[marker] = msg.id
                 book["alerts"][symbol].append(current["asof"])
-                continue
-            channel = private_room(guild, self.ids, "flow_market")
-            alert = opening_change(symbol, current, old)
-            alert.url = (
-                f"https://discord.com/channels/{guild.id}/{channel.id}/{receipts['opening']}"
-            )
-            msg = await deliver(channel, alert)
-            book["alerts"][symbol].append(current["asof"])
-            receipts[marker] = msg.id
+            except Exception as exc:
+                failure = exc
+        if failure is not None:
+            # Persist successful receipts, but retry the transition from the prior
+            # snapshot on the next tick while the confirmation minute is fresh.
+            raise failure
         state["opening_board"] = book
 
     async def _advance_plans(self, state, bars, now, close):
@@ -597,6 +605,7 @@ class FlowCog(commands.Cog):
                         await self._opening_board(state, guild, now)
                     except Exception as exc:
                         # Retry from fresh data. The board never blocks entry/exit receipts.
+                        failures.add("opening")
                         logger.warning(
                             "event=flow_opening_delivery_failed error_type=%s", type(exc).__name__
                         )

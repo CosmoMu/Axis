@@ -15,7 +15,7 @@ from app.db.models import FlowSession, GuildConfig
 from app.db.session import Database
 from app.integrations.flow_quotes import FlowQuotes, OptionQuote
 from app.services.flow_opening import opening_snapshot
-from app.services.flow_opening_rules import ETFS, entry_context, update_board
+from app.services.flow_opening_rules import ETFS, board_active, entry_context, update_board
 from app.services.flow_strategy import Bar
 from app.services.trading_calendar import ET
 
@@ -70,30 +70,70 @@ async def test_durable_single_board_including_updated_charts_and_transitions(mon
     assert "已确认" in calls[4][1].fields[0].value
     assert len({png for _, _, png in calls if png}) == 5
     assert calls[-1][1].url.endswith("/1/17/99")
-    assert "结构变化" in calls[-1][1].title
+    assert "向上延续已确认" in calls[-1][1].title
     assert state["receipts"]["opening"] == 99
     assert state["opening_board"]["alerts"]["SPY"] == [(OPEN + 40 * MIN).isoformat()]
 
 
-def test_cooldown_alert_cap_and_no_delayed_or_overnight_transition():
+def test_range_alert_never_blocks_direction_and_established_states_do_not_repeat():
     book = {}
     notices = []
-    for n in range(30, 121, 5):
+    # Includes a false probe back into the old range, a reversal within
+    # 15 minutes of a confirmation and a fresh confirmation after invalidation.
+    for n, regime, side in (
+        (10, "pending", 0),
+        (15, "range", 0),
+        (20, "pending", 0),
+        (25, "range", 0),
+        (30, "continuation", 1),
+        (35, "continuation", 1),
+        (40, "reversal", -1),
+        (45, "pending", 0),
+        (50, "reversal", -1),
+        (55, "range", 0),
+    ):
         now = OPEN + n * MIN
-        snap = data(n)["SPY"]
-        if n % 10:
-            snap.update(regime="continuation", side=1)
-        version, changes = update_board(book, now, {"SPY": snap})
+        snap = data(n)["GLD"] | dict(regime=regime, side=side)
+        _, changes = update_board(book, now, {"GLD": snap})
         if changes:
-            book["alerts"]["SPY"].append(snap["asof"])
+            book["alerts"]["GLD"].append(snap["asof"])
             notices.append(n)
-        assert version
-    assert notices == [35, 55]
-    assert update_board(book, OPEN + 125 * MIN, data(125)) == (None, [])
+        book = json.loads(json.dumps(book))
+        assert update_board(book, now, {"GLD": snap}) == (None, [])
+    assert notices == [15, 30, 40, 50, 55]
+
+
+def test_confirmation_no_delayed_or_overnight_transition():
     old = {}
     update_board(old, OPEN + 30 * MIN, data(30))
     moved = data(40)["SPY"] | {"regime": "continuation", "side": 1}
     assert not update_board(old, OPEN + 40 * MIN, {"SPY": moved})[1]
+    old = {}
+    update_board(old, OPEN + 35 * MIN, data(35))
+    assert not update_board(old, OPEN + 41 * MIN, {"SPY": moved})[1]
+    assert not update_board({}, OPEN + 40 * MIN, {"SPY": moved})[1]
+    assert update_board({}, OPEN + 45 * MIN, {"SPY": moved}) == (None, [])
+    assert update_board({}, OPEN + 390 * MIN, data(390)) == (None, [])
+
+
+def test_afternoon_confirmations_continue_without_extending_morning_strategies():
+    cog = flow.FlowCog(None, None, {}, SimpleNamespace(), opening_enabled=True)
+    book = {}
+    rows = series(375)
+    for i in range(376, 386):
+        price = 100.0 + (i - 376) * 0.2
+        rows.append(Bar(OPEN + i * MIN, price, price + 0.25, price - 0.01, price + 0.2, 1000))
+    for n in (375, 380, 385):
+        now = OPEN + n * MIN
+        snapshots = cog._opening_context({"SPY": rows[:n]}, now)
+        assert entry_context("SPY", "CALL", now, snapshots) is None
+        _, changes = update_board(book, now, snapshots)
+        assert len(changes) == int(n == 385)
+    assert changes[0][2]["side"] == 1
+    assert cog._opening_context({"SPY": rows}, OPEN + 390 * MIN) is None
+    early = datetime(2026, 11, 27, 13, tzinfo=ET)
+    assert board_active(early - 5 * MIN) and not board_active(early)
+    assert not board_active(datetime(2026, 12, 12, 10, tzinfo=ET))
 
 
 def test_candidate_uses_only_most_recent_five_minute_cut_and_stock_context_is_not_filter():
@@ -186,3 +226,58 @@ def test_next_bar_condition_is_replaced_when_it_expires_without_new_alert():
         version, notices = update_board(book, now, {"SPY": snap})
         assert version and not notices
         assert update_board(book, now, {"SPY": snap}) == (None, [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed", ["board", "SPY"])
+async def test_confirmation_delivery_isolated_from_board_and_other_symbols(monkeypatch, failed):
+    cog = flow.FlowCog(None, None, {}, SimpleNamespace(), opening_enabled=True)
+    guild = SimpleNamespace(id=1)
+    state = {"receipts": {"opening": 7}, "opening_board": {}}
+    update_board(state["opening_board"], OPEN + 10 * MIN, data(10))
+    now = OPEN + 15 * MIN
+    rows = series(5)
+    for n in range(6, 16):
+        price = 100 + (n - 6) * 0.2
+        rows.append(Bar(OPEN + n * MIN, price, price + 0.25, price - 0.01, price + 0.2, 100))
+    cog._opening_context({"SPY": rows, "QQQ": rows}, now)
+    attempts = []
+
+    async def send(room, card, **kwargs):
+        assert room.id == 17
+        name = "board" if kwargs.get("existing") else card.title.split()[1]
+        attempts.append(name)
+        if name == failed and attempts.count(name) == 1:
+            raise TimeoutError()
+        if name != "board":
+            assert card.url.endswith("/1/17/7")
+            assert "09:45" in card.description
+        return SimpleNamespace(id=7 if name == "board" else 20 + len(attempts))
+
+    monkeypatch.setattr(flow, "deliver", send)
+    monkeypatch.setattr(
+        flow,
+        "private_room",
+        lambda g, ids, key: SimpleNamespace(id=17 if key == "flow_market" else 0),
+    )
+    with pytest.raises(TimeoutError):
+        await cog._opening_board(state, guild, now)
+    assert attempts == ["board", "SPY", "QQQ"]
+    state = json.loads(json.dumps(state))
+    await cog._opening_board(state, guild, now + timedelta(seconds=12))
+    await cog._opening_board(state, guild, now + timedelta(seconds=20))
+    assert attempts == ["board", "SPY", "QQQ", failed]
+    assert state["opening_board"]["alerts"] == {"SPY": [now.isoformat()], "QQQ": [now.isoformat()]}
+
+
+def test_late_symbol_can_confirm_in_same_minute_without_repeating_others():
+    book = {}
+    now = OPEN + 30 * MIN
+    update_board(book, now - 5 * MIN, data(25))
+    confirmed = data(30)["SPY"] | {"regime": "continuation", "side": 1}
+    _, first = update_board(book, now, {"SPY": confirmed})
+    assert [s for s, _, _ in first] == ["SPY"]
+    later = {"SPY": confirmed, "GLD": confirmed}
+    _, more = update_board(book, now + timedelta(seconds=16), later)
+    assert [s for s, _, _ in more] == ["GLD"]
+    assert update_board(book, now + timedelta(seconds=24), later) == (None, [])

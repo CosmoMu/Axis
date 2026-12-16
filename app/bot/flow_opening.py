@@ -138,18 +138,44 @@ def opening_card(snapshots: dict[str, dict], *, replay: bool = False) -> discord
 
 def opening_change(symbol: str, snapshot: dict, previous: dict) -> discord.Embed:
     """A compact, standalone alert linking the previous reading to the new one."""
-    color = {1: 0x56E6AC, -1: 0xFF8585}.get(snapshot.get("side"), 0x86E6C8)
+    side = snapshot["side"]
+    color = {1: 0x56E6AC, -1: 0xFF8585}.get(side, 0xFFD180)
+    title = f"AXIS · {symbol} 开盘结构变化{_price(snapshot)}"
+    summary = f"{previous['headline']} → **{snapshot['headline']}**"
+    if snapshot["regime"] == "range":
+        title = f"🟡 {symbol} · 震荡已确认{_price(snapshot)}"
+        low, high = _quote(snapshot["k1_low"]), _quote(snapshot["k1_high"])
+        detail = f"两侧先后突破失败，收回首根区间 **{low}–{high}**。"
+    elif side and snapshot.get("anchor") is not None:
+        arrow, body, zone, edge, invalid = (
+            ("🟢", "阳", "上", "高", "不高于") if side == 1 else ("🔴", "阴", "下", "低", "不低于")
+        )
+        level = _quote(snapshot["anchor"])
+        direction = "向上" if side == 1 else "向下"
+        if snapshot["anchor"] == snapshot.get("mid"):
+            name = f"中点{direction}反转"
+            reason = (
+                f"测试缺口中点 {level} 后，连续两根{body}线，第二根收在前一根最{edge}价{zone}方。"
+            )
+        else:
+            name = direction + ("反转" if snapshot["regime"] == "reversal" else "延续")
+            reason = f"连续两根{body}线收在首根{edge}点 {level} {zone}方，第二根收得更{edge}。"
+        title = f"{arrow} {symbol} · {name}已确认{_price(snapshot)}"
+        summary = f"上次判断　{previous['headline']}"
+        a, b = snapshot["bars"][-2:]
+        detail = (
+            f"**确认依据**　{reason}\n"
+            f"{a['time']}　{_quote(a['close'])}　→　{b['time']}　{_quote(b['close'])}\n"
+            f"**失效条件**　5 分钟收盘{invalid} {level}。"
+        )
+    else:
+        detail = _details(snapshot)
     card = discord.Embed(
-        title=f"AXIS · {symbol} 开盘结构变化{_price(snapshot)}",
-        description=(
-            f"{previous['headline']} → **{snapshot['headline']}**\n"
-            f"`{_asof(snapshot):%Y-%m-%d %H:%M} ET`\n\n{_details(snapshot)}"
-        ),
+        title=title,
+        description=f"`{_asof(snapshot):%Y-%m-%d %H:%M} ET`\n{summary}\n\n{detail}",
         color=color,
     )
-    if "first_leg" in snapshot:
-        card.add_field(name="AXIS 如何确认", value=_RULES, inline=False)
-    card.set_footer(text="5 分钟收盘确认 · 仅作结构观察")
+    card.set_footer(text="AXIS · 5 分钟收盘确认 · 仅作结构观察")
     return card
 
 
