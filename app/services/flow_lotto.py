@@ -22,6 +22,7 @@ from app.services.flow_weighted import breakout_volume
 
 log = logging.getLogger(__name__)
 KEY = "spy_lotto"
+CONFIRM_KEY = "spy_lotto_confirmation"
 MIN = timedelta(minutes=1)
 ENTRY_WINDOW = timedelta(seconds=26)
 EXITS = {
@@ -120,6 +121,26 @@ def _end(item: dict, reason: str, at: datetime, q: OptionQuote | None = None) ->
     )
 
 
+def receipt_key(state: dict) -> str:
+    """A later confirmation gets its own message. Direct and legacy entries keep theirs."""
+    receipts = state.get("receipts", {})
+    if state[KEY]["phase"] in ("active", "closed") and (
+        CONFIRM_KEY in receipts or receipts.get(KEY + "_slot") == "watch"
+    ):
+        return CONFIRM_KEY
+    return KEY
+
+
+def pending_close(state: dict) -> bool:
+    """Retry an interrupted final edit independently of the daily reports."""
+    item = state.get(KEY)
+    if not item or item["phase"] not in ("closed", "skip"):
+        return False
+    receipts = state.get("receipts", {})
+    marker = receipt_key(state)
+    return type(receipts.get(marker)) is int and receipts.get(marker + "_slot") != item["phase"]
+
+
 def finish_lotto(state: dict) -> None:
     """Recovery after an outage must not substitute a later or next-day quote."""
     item = state.get(KEY)
@@ -173,7 +194,7 @@ async def advance_lotto(
     if not start <= minute < close or state.get("finished"):
         return
     item = state.get(KEY)
-    receipt = state.get("receipts", {}).get(KEY)
+    receipt = state.get("receipts", {}).get(receipt_key(state) if item else KEY)
     if receipt == "deleted" or (item and item["phase"] in ("closed", "skip")):
         return
     initial = item is None
@@ -182,14 +203,11 @@ async def advance_lotto(
             return
         item = dict(start=start.isoformat(), cutoff=cutoff.isoformat(), finish=end.isoformat())
     elif not receipt:
-        # Keep the first card deterministic until its receipt is durable.
-        if minute > start:
+        # Never follow an unacknowledged confirmation. Publication can recover its ID.
+        if item["phase"] == "watch" and minute > start:
             item.update(phase="skip", reason="起始提醒未送达，取消跟踪")
         return
     elif item["phase"] == "active":
-        if state["receipts"].get(KEY + "_slot") == "watch":
-            # The pending update must be delivered fresh before tracking can start.
-            return
         await _track(item, feed, now, minute)
         return
     if minute > cutoff:
@@ -254,5 +272,7 @@ async def advance_lotto(
 def needs_poll(state: dict) -> bool:
     item = state.get(KEY)
     return bool(
-        item and item["phase"] == "active" and state.get("receipts", {}).get(KEY) != "deleted"
+        item
+        and item["phase"] == "active"
+        and state.get("receipts", {}).get(receipt_key(state)) != "deleted"
     )

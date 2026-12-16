@@ -155,10 +155,11 @@ def test_lotto_reuses_original_put_reference_until_close_and_keeps_receipt_stamp
     for card in (first, updated):
         assert "Δ 近似 -0.45 → -0.46" in card.description
         assert "15:45:06 ET 买一 $5.10" in card.description
-        assert card.description.endswith("尾盘观察 · `2026-12-16 15:45 ET`")
+    assert first.description.endswith("尾盘观察 · `2026-12-16 15:45 ET`")
+    assert updated.description.endswith("突破确认 · `2026-12-16 15:49 ET`")
     assert "15:51:09 ET 买一 **$0.50**" in updated.description
     closed = lotto_card(active | {"phase": "closed"})
     assert "SPXW 12/16 7000P" in closed.description and "$5.10" not in closed.description
     skip = lotto_card(watch | {"phase": "skip"})
     assert "SPXW" not in skip.description and _same_lotto(first, skip)
-    assert _same_lotto(first, updated) and _same_lotto(first, closed)
+    assert not _same_lotto(first, updated) and _same_lotto(updated, closed)

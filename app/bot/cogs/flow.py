@@ -181,7 +181,9 @@ class FlowCog(commands.Cog):
             )
             if self.etf_enabled:
                 logger.info("event=flow_etf_ready symbols=QQQ,SPY mode=channel_alerts controls=2")
-                logger.info("event=flow_spy_lotto_ready before_close=15 mode=quotes_only")
+                logger.info(
+                    "event=flow_spy_lotto_ready before_close=15 mode=quotes_only confirmation=new"
+                )
                 logger.info("event=flow_spxw_ready mode=delta_reference room=%s", TRACKER)
             if self.trend_enabled:
                 logger.info(
@@ -205,7 +207,13 @@ class FlowCog(commands.Cog):
         if not state.get("receipts", {}).get("daily"):
             return True
         trend = self._channel_trend(state)
-        return bool(trend and not trend.get("receipts", {}).get("daily"))
+        return bool(
+            trend
+            and (
+                not trend.get("receipts", {}).get("daily")
+                or (self.etf_enabled and flow_lotto.pending_close(state))
+            )
+        )
 
     @staticmethod
     def _count(state: dict, bars: dict, now: datetime, close: datetime) -> None:
@@ -530,7 +538,7 @@ class FlowCog(commands.Cog):
                 strategy = TREND.key if book is trend else ACTIVE.key
                 if marker.startswith("etf_"):
                     strategy = "etf"
-                if marker == flow_lotto.KEY:
+                if marker in (flow_lotto.KEY, flow_lotto.CONFIRM_KEY):
                     strategy = "lotto"
                 existing = sent.get(marker)
                 if existing == "deleted" or (
@@ -697,8 +705,11 @@ class FlowCog(commands.Cog):
                     elapsed = monotonic() - started if started is not None else 0
                     return now + timedelta(seconds=elapsed)
 
+                async def recover_lotto(card):
+                    return await find_delivery(private_room(guild, self.ids, TRACKER), card)
+
                 try:
-                    await publish_lotto(state, send, clock())
+                    await publish_lotto(state, send, clock(), recover=recover_lotto)
                 except Exception as exc:
                     failures.add("lotto")
                     logger.warning(

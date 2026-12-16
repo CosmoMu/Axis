@@ -96,7 +96,10 @@ def test_no_quote_or_contract_is_invented():
 @pytest.mark.parametrize("phase", ["watch", "active", "closed", "skip"])
 def test_date_in_body_not_footer_and_disclosure_in_every_state(phase):
     card = lotto_card(_TRACK | {"phase": phase})
-    assert "2026-12-16 15:45 ET" in card.description
+    if phase in ("active", "closed"):
+        assert "突破确认 · `2026-12-16 15:48 ET`" in card.description
+    else:
+        assert "尾盘观察 · `2026-12-16 15:45 ET`" in card.description
     assert "未接入 MOC 失衡数据" in card.footer.text
     assert "不下单" in card.footer.text and "损失全部权利金" in card.footer.text
     assert len(card) < 480

@@ -1,4 +1,4 @@
-"""Single editable SPY closing-window alert. All values come from the session record."""
+"""SPY closing-window observation and separate breakout notification."""
 
 from datetime import datetime
 from math import isfinite
@@ -7,12 +7,12 @@ import discord
 
 from app.bot.flow_delivery import TRACKER, spxw_line
 from app.integrations.flow_quotes import MAX_SNAPSHOT_AGE
-from app.services.flow_lotto import ENTRY_WINDOW, KEY
+from app.services.flow_lotto import ENTRY_WINDOW, KEY, receipt_key
 from app.services.trading_calendar import ET
 
 _STATES = {
     "watch": ("待确认", 0xFFD166),
-    "active": ("跟踪中", 0x56E6AC),
+    "active": ("突破确认 · 跟踪中", 0x56E6AC),
     "closed": ("跟踪结束", 0x8994A2),
     "skip": ("观望", 0x8994A2),
 }
@@ -53,7 +53,7 @@ def lotto_card(item: dict) -> discord.Embed:
         ask = item.get("ask")
         if _price(ask) and item.get("contract") and quote_at:
             lines.append(f"候选卖一 **${ask:.2f}** · 每张权利金 ${ask * 100:,.2f}")
-            lines.append(f"{quote_at:%H:%M:%S} ET 报价 · 尚未触发")
+            lines.append(f"{quote_at:%H:%M:%S} ET 报价 · 尚未触发，确认后另发新卡")
         else:
             lines.append("暂无合格卖一，等待确认。")
         direction = "上方" if item["side"] == "CALL" else "下方"
@@ -69,6 +69,7 @@ def lotto_card(item: dict) -> discord.Embed:
     else:
         entry, bid = item["entry"], item.get("bid")
         entered = _et(item["entry_at"])
+        stamp = f"突破确认 · `{entered:%Y-%m-%d %H:%M} ET`"
         lines.append(
             f"{entered:%H:%M:%S} ET 确认卖一 **${entry:.2f}** · 每张权利金 ${entry * 100:,.2f}"
         )
@@ -108,29 +109,41 @@ def lotto_card(item: dict) -> discord.Embed:
     return card
 
 
-async def publish_lotto(state: dict, send, now: datetime) -> None:
-    """One message per session. Never start late or silently promote a stale entry."""
+async def publish_lotto(state: dict, send, now: datetime, *, recover=None) -> None:
+    """Notify once on confirmation, then edit only that message during tracking."""
     item = state.get(KEY)
-    receipts = state.get("receipts", {})
-    existing = receipts.get(KEY)
-    if not item or existing == "deleted":
+    if not item:
         return
-    start = _et(item["start"])
-    minute = now.replace(second=0, microsecond=0)
-    if not existing and (minute != start or state.get("finished")):
-        return
-    last = receipts.get(KEY + "_slot", "")
+    receipts = state.setdefault("receipts", {})
+    marker = receipt_key(state)
+    existing = receipts.get(marker)
     phase = item["phase"]
-    if phase == "watch" and existing:
+    if existing == "deleted" or (existing and phase == "watch"):
         return
-    if phase in ("watch", "active") and not last.startswith("active:"):
-        quote = _et(item["entry_at"] if phase == "active" else item["quote_at"])
+    if not existing and phase != "skip":
+        quote = _et(item["quote_at"] if phase == "watch" else item["entry_at"])
         if (
-            now - quote > MAX_SNAPSHOT_AGE
+            phase == "closed"
+            or state.get("finished")
+            or now - quote > MAX_SNAPSHOT_AGE
             or now >= quote.replace(second=0, microsecond=0) + ENTRY_WINDOW
         ):
-            item.update(phase="skip", reason="发送前报价已过期，本次不追价")
-            phase = "skip"
+            # If Discord accepted a confirmation before a crash, recover its ID.
+            # Never post a late entry or an orphan exit.
+            found = await recover(lotto_card(item)) if recover and phase != "watch" else None
+            if found:
+                existing = receipts[marker] = found.id
+            else:
+                item.update(phase="skip", reason="发送前报价已过期，本次不追价")
+                marker, phase = KEY, "skip"
+                existing = receipts.get(KEY)
+    if (
+        not existing
+        and marker == KEY
+        and (now.replace(second=0, microsecond=0) != _et(item["start"]) or state.get("finished"))
+    ):
+        return
+    last = receipts.get(marker + "_slot", "")
     slot = phase
     if phase == "active":
         trail = int(bool(item["plan"].get("trail_active")))
@@ -138,4 +151,4 @@ async def publish_lotto(state: dict, send, now: datetime) -> None:
             f"active:{item['asof']}:{trail}:{int(item['tp1'])}:{int(item.get('bid') is not None)}"
         )
     if slot != last:
-        await send(TRACKER, KEY, lotto_card(item), slot=slot, silent=bool(existing))
+        await send(TRACKER, marker, lotto_card(item), slot=slot, silent=bool(existing))

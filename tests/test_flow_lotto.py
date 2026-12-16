@@ -14,7 +14,7 @@ from app.bot.flow_lotto_card import lotto_card, publish_lotto
 from app.db.models import FlowSession, GuildConfig
 from app.db.session import Database
 from app.integrations.flow_quotes import OptionQuote, PollQuotes
-from app.services.flow_lotto import KEY, MIN, advance_lotto, finish_lotto, needs_poll
+from app.services.flow_lotto import CONFIRM_KEY, KEY, MIN, advance_lotto, finish_lotto, needs_poll
 from app.services.flow_strategy import Bar
 from app.services.trading_calendar import ET, TradingCalendarService
 
@@ -69,7 +69,7 @@ def session():
 
 
 @pytest.mark.parametrize("close,sign", [(CLOSE, 1), (EARLY, -1)])
-async def test_one_channel_card_through_restarts_price_change_and_trailing_stop(
+async def test_new_confirmation_through_restarts_price_change_and_trailing_stop(
     monkeypatch, close, sign
 ):
     assert TradingCalendarService().session_close(close.date()).astimezone(ET) == close
@@ -84,8 +84,8 @@ async def test_one_channel_card_through_restarts_price_change_and_trailing_stop(
 
     async def send(channel, card, existing=None, **options):
         if (card.title or "").startswith("SPY LOTTO"):
-            posts.append((channel, card, existing))
-            return SimpleNamespace(id=existing or 888)
+            posts.append((channel, card, existing, options.get("silent", False)))
+            return SimpleNamespace(id=existing or 887 + len(posts))
         return SimpleNamespace(id=999)
 
     monkeypatch.setattr(flow, "private_room", lambda g, ids, key: key)
@@ -113,6 +113,9 @@ async def test_one_channel_card_through_restarts_price_change_and_trailing_stop(
         await tick(0, 0.49)
         assert len(posts) == 1
         state = await tick(1, 0.59)
+        assert state["receipts"][KEY] == 888
+        assert state["receipts"][CONFIRM_KEY] == 889
+        assert state["receipts"][KEY + "_slot"] == "watch"
         assert state[KEY]["entry"] == 0.60
         assert state[KEY]["sl"] == 0.42
         assert state[KEY]["plan"]["qty"] == 1 and not state[KEY]["plan"]["can_add"]
@@ -126,9 +129,12 @@ async def test_one_channel_card_through_restarts_price_change_and_trailing_stop(
         assert not state["trades"] and not state["trend"]["trades"]
         await tick(4, 1.25)
         assert len(posts) == 4
-        assert [p[2] for p in posts] == [None, 888, 888, 888]
+        assert [p[2] for p in posts] == [None, None, 889, 889]
+        assert [p[3] for p in posts] == [False, False, True, True]
+        assert "突破确认" in posts[1][1].title
         assert {p[0] for p in posts} == {TRACKER}
-        assert _same_lotto(posts[0][1], posts[-1][1])
+        assert not _same_lotto(posts[0][1], posts[1][1])
+        assert _same_lotto(posts[1][1], posts[-1][1])
         assert source.lotto_quotes.await_count == 4
         source.quotes.assert_not_called()
     finally:
@@ -280,3 +286,109 @@ async def test_intraminute_volume_and_direction_gates():
     assert state[KEY]["phase"] == "watch" and state[KEY]["side"] == "CALL"
     await advance_lotto(state, bars(3), feed(book(START + 3 * MIN)), START + 3 * MIN, CLOSE)
     assert state[KEY]["phase"] == "skip" and "中断" in state[KEY]["reason"]
+
+
+async def _confirmed_after_watch():
+    state = session()
+    await advance_lotto(state, bars(), feed(book()), START, CLOSE)
+    original = lotto_card(state[KEY])
+    state["receipts"] = {KEY: 101, KEY + "_slot": "watch"}
+    await advance_lotto(state, bars(1), feed(book(START + MIN)), START + MIN, CLOSE)
+    return state, original
+
+
+async def test_discord_history_does_not_swallow_breakout_or_resend_after_lost_commit():
+    state, watch = await _confirmed_after_watch()
+    card = lotto_card(state[KEY])
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.guild.me.id = 42
+    messages = [SimpleNamespace(id=101, author=channel.guild.me, embeds=[watch])]
+
+    async def history(limit):
+        for msg in messages:
+            yield msg
+
+    channel.history = history
+    new = SimpleNamespace(id=202, author=channel.guild.me, embeds=[card])
+    channel.send.return_value = new
+    assert (await deliver(channel, card)).id == 202
+    channel.send.assert_awaited_once()
+    assert not channel.send.await_args.kwargs.get("silent")
+    messages.insert(0, new)
+    assert (await deliver(channel, card)).id == 202
+    channel.send.assert_awaited_once()
+    channel.get_partial_message.assert_not_called()
+
+
+async def test_stale_retry_can_only_recover_the_confirmation():
+    state, watch = await _confirmed_after_watch()
+    card = lotto_card(state[KEY])
+
+    async def recover(lookup):
+        assert not _same_lotto(lookup, watch)
+        assert _same_lotto(card, lookup)
+        return SimpleNamespace(id=202)
+
+    send = AsyncMock()
+    await publish_lotto(state, send, START + 2 * MIN, recover=recover)
+    assert state["receipts"][CONFIRM_KEY] == 202
+    assert state["receipts"][KEY] == 101
+    assert send.await_args.args[1] == CONFIRM_KEY and send.await_args.kwargs["silent"]
+    assert state[KEY]["phase"] == "active"
+
+
+async def test_immediate_confirmation_and_existing_single_card_remain_single():
+    state = session()
+    await advance_lotto(state, bars(first=0), feed(book()), START, CLOSE)
+    send = AsyncMock()
+    await publish_lotto(state, send, START)
+    assert send.await_args.args[1] == KEY and not send.await_args.kwargs["silent"]
+    state["receipts"] = {KEY: 101, KEY + "_slot": send.await_args.kwargs["slot"]}
+    await publish_lotto(state, send, START)
+    send.assert_awaited_once()
+    await advance_lotto(state, {}, feed(book(START + MIN, bid=0.81)), START + MIN, CLOSE)
+    await publish_lotto(state, send, START + MIN)
+    assert state[KEY]["phase"] == "closed"
+    assert send.await_count == 2 and send.await_args.args[1] == KEY
+    assert send.await_args.kwargs["silent"]
+
+
+async def test_deleted_confirmation_never_falls_back_to_observation():
+    state, _ = await _confirmed_after_watch()
+    state["receipts"][CONFIRM_KEY] = "deleted"
+    assert not needs_poll(state)
+    send = AsyncMock()
+    provider = feed(book(START + 2 * MIN))
+    await advance_lotto(state, {}, provider, START + 2 * MIN, CLOSE)
+    provider.source.lotto_quotes.assert_not_called()
+    await publish_lotto(state, send, START + 2 * MIN)
+    finish_lotto(state)
+    await publish_lotto(state, send, CLOSE)
+    send.assert_not_awaited()
+
+
+async def test_unconfirmed_deadline_only_edits_observation():
+    state = session()
+    await advance_lotto(state, bars(), feed(book()), START, CLOSE)
+    state["receipts"] = {KEY: 101, KEY + "_slot": "watch"}
+    await advance_lotto(state, {}, feed(None), START + 10 * MIN, CLOSE)
+    send = AsyncMock()
+    await publish_lotto(state, send, START + 10 * MIN)
+    assert send.await_args.args[1] == KEY and send.await_args.kwargs["silent"]
+    assert "观望" in send.await_args.args[2].title
+
+
+async def test_final_edit_retried_even_when_daily_reports_delivered():
+    state, _ = await _confirmed_after_watch()
+    state["receipts"].update({CONFIRM_KEY: 202, CONFIRM_KEY + "_slot": "active:1", "daily": 303})
+    state["trend"]["receipts"] = {"daily": 404}
+    finish_lotto(state)
+    cog = flow.FlowCog(
+        MagicMock(), MagicMock(), {}, AsyncMock(), trend_enabled=True, etf_enabled=True
+    )
+    assert cog._needs_close(state)
+    send = AsyncMock()
+    await publish_lotto(state, send, CLOSE)
+    assert send.await_args.args[1] == CONFIRM_KEY and send.await_args.kwargs["silent"]
+    state["receipts"][CONFIRM_KEY + "_slot"] = "closed"
+    assert not cog._needs_close(state)

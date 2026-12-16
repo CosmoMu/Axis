@@ -38,7 +38,7 @@
 14. 14_MOOMOO_ACTIVITY_MIRROR_SPEC.md — 私密 `真实账户记录`、Moomoo 只读操作同步与收盘汇总。
 15. [日内期权信号与报价复盘](15_PRIVATE_INTRADAY_SIMULATION.md) — 早盘结构、多周期突破、区间突破动量、W1 首破与每日对照。
     QQQ 和 SPY 用多周期突破发入场，原动量与 W1 仅作这两只 ETF 的黑盒对照。
-    SPY 尾盘 LOTTO 每日一张独立观察卡，仅此策略允许 SPY 当日到期提醒，沿用 FLOW 私密投递。
+    SPY 尾盘 LOTTO 观察后若突破确认则另发新卡，后续更新确认卡。仅此策略允许 SPY 当日到期提醒，沿用 FLOW 私密投递。
     SPY 正式卡和 LOTTO 附同到期同方向的 SPXW Delta 对照。在「交易信号」输入 `spxw` 可查用法。
     在管理员内测频道只发真实盘口信号。按 `FLOW_REFERENCE_EQUITY_USD` 计算权利金目标，
     首笔取 10% 与 300 美元的较大值，加仓后累计取 20% 与 500 美元的较大值，不含手续费。

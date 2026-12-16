@@ -580,13 +580,13 @@ def _guild_sender(channel: discord.TextChannel) -> discord.Member:
 
 
 def _same_lotto(old: discord.Embed, new: discord.Embed) -> bool:
-    # A retry can cross the freshness deadline and change the original card to "观望".
+    # Watch/skip and confirmation/close each share a stable stamp, never each other.
     prefix = "SPY LOTTO · 0DTE · "
     stamp = (new.description or "").split("\n")[-1]
     return (
         (new.title or "").startswith(prefix)
         and (old.title or "").startswith(prefix)
-        and stamp.startswith("尾盘观察 · `")
+        and stamp.startswith(("尾盘观察 · `", "突破确认 · `"))
         and (old.description or "").split("\n")[-1] == stamp
     )
 
