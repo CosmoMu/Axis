@@ -1,4 +1,4 @@
-"""Read-only intraday quote alerts. Both strategies use the existing restricted channels."""
+"""Read-only intraday quote alerts using the existing restricted channels."""
 
 from __future__ import annotations
 
@@ -33,9 +33,10 @@ from app.bot.flow_etf_cards import publish_etf
 from app.bot.flow_opening import opening_card, opening_change, opening_chart
 from app.db.models import FlowSession
 from app.db.session import Database
-from app.integrations.flow_quotes import SYMBOLS, FlowQuotes, PollQuotes
-from app.services.flow import advance, finish, needs_quotes, restore_signal
-from app.services.flow_etf import advance_etf
+from app.integrations.flow_quotes import MAX_SNAPSHOT_AGE, SYMBOLS, FlowQuotes, PollQuotes
+from app.services.flow import ETF_RULE, advance, finish, needs_quotes, restore_signal, scan_entries
+from app.services.flow_etf import advance_etf, reconcile_entries, sample_delivered
+from app.services.flow_etf_review import etf_review
 from app.services.flow_opening import opening_snapshot
 from app.services.flow_opening_rules import ETFS, LIVE_MODE, board_active, cut_time, update_board
 from app.services.flow_plan import CONTROLS, PRIMARY, premium_targets
@@ -64,10 +65,16 @@ def _shared_entries(state: dict, trend: dict | None) -> dict[int, int]:
         return {}
     pairs = {}
     for i, a in enumerate(state["trades"]):
-        if a.get("missed_entry") or a.get("opening_shadow"):
+        if a.get("missed_entry") or a.get("opening_shadow") or a.get("etf_shadow"):
             continue
         for j, b in enumerate(trend["trades"]):
-            if b.get("missed_entry") or not shared_signal(a, b):
+            if (
+                b.get("missed_entry")
+                or b.get("etf_shadow")
+                or b.get("opening_shadow")
+                or b.get("entry_rule") == ETF_RULE
+                or not shared_signal(a, b)
+            ):
                 continue
             # Existing separate messages keep their own links. A fresh pair is
             # delivered once by the opening-range strategy, in the same transaction.
@@ -164,7 +171,7 @@ class FlowCog(commands.Cog):
                 ACTIVE.key,
             )
             if self.etf_enabled:
-                logger.info("event=flow_etf_ready symbols=QQQ,SPY mode=observation")
+                logger.info("event=flow_etf_ready symbols=QQQ,SPY mode=channel_alerts controls=2")
             if self.trend_enabled:
                 logger.info(
                     "event=flow_trend_ready strategy=%s delivery=channels mode=quotes_only",
@@ -288,6 +295,7 @@ class FlowCog(commands.Cog):
             targets=self.targets,
             opening=snapshots,
             shadow_first=shadow_first,
+            defer_etfs=self.etf_enabled,
         )
         self._count(state, bars, now, close)
         if not enabled:
@@ -309,6 +317,7 @@ class FlowCog(commands.Cog):
                 close,
                 weighted=True,
                 plan=TREND,
+                defer_etfs=self.etf_enabled,
                 quotes_only=True,
                 budgeted=True,
                 targets=self.targets,
@@ -324,6 +333,14 @@ class FlowCog(commands.Cog):
         else:
             self._count(trend, bars, now, close)
             state["trend"] = trend
+            if self.etf_enabled:
+                try:
+                    await advance_etf(
+                        state, bars, feed, self.targets, now, close, live=True, opening=snapshots
+                    )
+                except Exception as exc:
+                    logger.warning("event=flow_etf_failed error_type=%s", type(exc).__name__)
+                    return None
             return feed
 
     async def _after_close(self, now: datetime) -> None:
@@ -481,7 +498,11 @@ class FlowCog(commands.Cog):
                 sent = book.setdefault("receipts", {})
                 render = trend_trade_card if book is trend else trade_card
                 for i, trade in enumerate(book["trades"]):
-                    if trade.get("missed_entry") or trade.get("opening_shadow"):
+                    if (
+                        trade.get("missed_entry")
+                        or trade.get("opening_shadow")
+                        or trade.get("etf_shadow")
+                    ):
                         continue
                     shared = False
                     if book is trend and i in paired_trend:
@@ -521,6 +542,10 @@ class FlowCog(commands.Cog):
                     signal = restore_signal(trade)
                     marker = f"entry{i}"
                     deadline = signal.ts + timedelta(minutes=1)
+                    if trade.get("entry_rule") == ETF_RULE:
+                        deadline = min(
+                            deadline, datetime.fromisoformat(trade["entry_at"]) + MAX_SNAPSHOT_AGE
+                        )
                     elapsed = monotonic() - started if started is not None else 0
                     if marker not in sent and (
                         "reason" in trade or now + timedelta(seconds=elapsed) >= deadline
@@ -578,6 +603,11 @@ class FlowCog(commands.Cog):
                             card.url = (
                                 f"https://discord.com/channels/{guild.id}/{channel_id}/{tracker_id}"
                             )
+                        if trade.get("entry_rule") == ETF_RULE:
+                            elapsed = monotonic() - started if started is not None else 0
+                            if now + timedelta(seconds=elapsed) >= deadline:
+                                trade["missed_entry"] = True
+                                continue
                         await send(key, marker, card, image, book=book)
                         if channel_id and isinstance(sent.get(marker), int):
                             trade["entry_channel_id"] = channel_id
@@ -593,7 +623,8 @@ class FlowCog(commands.Cog):
                     logger.warning(
                         "event=flow_trend_delivery_failed error_type=%s", type(exc).__name__
                     )
-            # Submit official alerts first. ETF observations share this poll's quote cache.
+            # Acknowledge an ETF confirmation only after the actual entry receipt.
+            # The former strategies run afterwards, reusing books from the same poll.
             if self.etf_enabled and trend:
 
                 def clock():
@@ -602,10 +633,41 @@ class FlowCog(commands.Cog):
 
                 try:
                     deadline = now.replace(second=26, microsecond=0)
-                    if poll and not state.get("finished") and clock() < deadline:
-                        close = self.calendar.session_close(day).astimezone(ET)
+                    watch = state.get("etf_watch", {})
+                    live = bool(watch.get("live_since"))
+                    close = self.calendar.session_close(day).astimezone(ET)
+                    if live:
+                        reconcile_entries(state)
+                    elif poll and not state.get("finished") and clock() < deadline:
+                        # Legacy observation snapshots cannot generate an official trade.
                         await advance_etf(state, bars, poll, self.targets, now, close)
                     await publish_etf(state, send, clock)
+                    if live and poll and not state.get("finished") and clock() < deadline:
+                        await sample_delivered(state, poll, now)
+                        for plan, book in ((ACTIVE, state), (TREND, trend)):
+                            if clock() >= deadline:
+                                break
+                            try:
+                                async with asyncio.timeout(3):
+                                    await scan_entries(
+                                        book,
+                                        bars,
+                                        poll,
+                                        now,
+                                        close,
+                                        plan=plan,
+                                        targets=self.targets,
+                                        opening=self._opening_context(bars, now),
+                                        etf_shadow=True,
+                                    )
+                            except Exception as exc:
+                                logger.warning(
+                                    "event=flow_etf_control_failed strategy=%s error_type=%s",
+                                    plan.key,
+                                    type(exc).__name__,
+                                )
+                    if live and state.get("finished"):
+                        watch["review"] = etf_review(state)
                 except Exception as exc:
                     logger.warning("event=flow_etf_failed error_type=%s", type(exc).__name__)
 

@@ -36,7 +36,8 @@
     Massive dormant rollback、四项显式配置、empty-key startup 与 SPX fail-closed 边界。
 13. 13_AXIS_SPY_0DTE_DESK_SPEC.md — 已退役记录；Scheduler、命令和会员频道已移除。
 14. 14_MOOMOO_ACTIVITY_MIRROR_SPEC.md — 私密 `真实账户记录`、Moomoo 只读操作同步与收盘汇总。
-15. [日内期权信号与报价复盘](15_PRIVATE_INTRADAY_SIMULATION.md) — 早盘结构、区间突破动量、W1 首破与每日对照
+15. [日内期权信号与报价复盘](15_PRIVATE_INTRADAY_SIMULATION.md) — 早盘结构、多周期突破、区间突破动量、W1 首破与每日对照。
+    QQQ 和 SPY 用多周期突破发入场，原动量与 W1 仅作这两只 ETF 的黑盒对照。
     在管理员内测频道只发真实盘口信号。按 `FLOW_REFERENCE_EQUITY_USD` 计算权利金目标，
     首笔取 10% 与 300 美元的较大值，加仓后累计取 20% 与 500 美元的较大值，不含手续费。
     未配置或设为 `0` 时仅按 300 / 500 美元发条件提醒。最多顺势加仓一次，可按差额增加多张。

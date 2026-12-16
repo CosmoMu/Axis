@@ -58,6 +58,8 @@ from app.services.flow_weighted import (
 
 logger = logging.getLogger(__name__)
 RULE = "trend"
+LIVE_ETFS = ("QQQ", "SPY")
+ETF_RULE = "etf_531_v1"
 MINUTE = timedelta(minutes=1)
 PROXY_MINUTES = 15
 ROUND_TRIP_FEE = 2.0
@@ -390,6 +392,7 @@ async def advance(
     targets: PremiumTargets | None = None,
     opening: dict | None = None,
     shadow_first: bool = False,
+    defer_etfs: bool = False,
 ) -> None:
     """In quote-only mode both plans require fresh option books and record no fills or P&L."""
     if state.get("finished"):
@@ -415,7 +418,6 @@ async def advance(
     journal = feed.journal if budgeted and weighted else None
     if journal:
         journal.bars(now, fresh)
-    seen = state.setdefault("seen", {})
     state["coverage"] = sorted(fresh)
     # Poll each contract once for all eligible variants. A completed public outcome
     # never gets overwritten by an alternative's later quote or exit.
@@ -491,17 +493,64 @@ async def advance(
                         _observe(leg, trade, quote, confirmed, True)
                     except Exception as exc:
                         _comparison_failed(leg, exc)
-    if minute >= close - 5 * MINUTE or now.second > 25:
+    await scan_entries(
+        state,
+        fresh,
+        feed,
+        now,
+        close,
+        weighted=weighted,
+        plan=plan,
+        quotes_only=quotes_only,
+        budgeted=budgeted,
+        targets=targets,
+        opening=opening,
+        shadow_first=shadow_first,
+        defer_etfs=defer_etfs,
+    )
+
+
+async def scan_entries(
+    state,
+    fresh,
+    feed,
+    now,
+    close,
+    *,
+    weighted=True,
+    plan=ACTIVE,
+    quotes_only=True,
+    budgeted=True,
+    targets=None,
+    opening=None,
+    shadow_first=False,
+    defer_etfs=False,
+    etf_shadow=False,
+) -> None:
+    """Run legacy candidates once. Deferred ETF controls run only after channel alerts."""
+    minute = now.replace(second=0, microsecond=0)
+    if state.get("finished") or minute >= close - 5 * MINUTE or now.second > 25:
         return
+    trend = plan == TREND
+    strict_book = trend or quotes_only
+    trades = state["trades"]
+    seen = state.setdefault("seen", {})
+    journal = feed.journal if budgeted and weighted else None
     for symbol, series in fresh.items():
+        if (defer_etfs and symbol in LIVE_ETFS) or (etf_shadow and symbol not in LIVE_ETFS):
+            continue
+        if not series or series[-1].ts != minute:
+            continue
         if seen.get(symbol) == minute.isoformat():
             continue
         seen[symbol] = minute.isoformat()
-        # Only the screened morning ETF universe is routed to the shadow ledger.
-        # W1 observations must never use up this afternoon's live quota.
         shadow = shadow_first and not trend and symbol in ETFS and minute.time() <= END
         history = [
-            t for t in trades if t["symbol"] == symbol and bool(t.get("opening_shadow")) == shadow
+            t
+            for t in trades
+            if t["symbol"] == symbol
+            and bool(t.get("etf_shadow")) == etf_shadow
+            and bool(t.get("opening_shadow")) == shadow
         ]
         if not eligible(history, minute):
             continue
@@ -517,7 +566,10 @@ async def advance(
             continue
         if weighted and sum(t["signal"]["direction"] == signal.direction for t in history) >= 2:
             continue
-        skip_log = state.setdefault("opening_shadow_skips", {}) if shadow else state
+        if etf_shadow:
+            skip_log = state.setdefault("etf_shadow_skips", {})
+        else:
+            skip_log = state.setdefault("opening_shadow_skips", {}) if shadow else state
         if budgeted:
             rvol = breakout_volume(series, len(series) - 1)
             if rvol < MIN_BREAKOUT_VOLUME:
@@ -595,31 +647,55 @@ async def advance(
         ):
             _skip(skip_log, "价差过宽" if rejected else "成本过高")
             continue
-        trade = dict(
-            symbol=symbol,
-            signal=signal_data(signal),
-            code=quote.code,
-            contract=f"{symbol} {quote.expiry:%m/%d} {quote.strike:g}{quote.side[0]}",
-            entry=quote.ask,
-            entry_at=quote.timestamp.isoformat(),
-        )
-        if quotes_only:
-            trade["entry_bid"] = quote.bid
         if budgeted:
             try:
-                trade["plan"] = start_plan(quote.ask, targets=targets, policy=PRIMARY)
-                trade["entry_rule"] = "volume_cost_v1"
-                if context:
-                    trade["opening"] = context
-                if shadow:
-                    trade["opening_shadow"] = True
-                trade["rvol"] = rvol
-                trade["selection_note"] = f"突破量 {rvol:.2f} 倍 · {selection_note(quote)}"
+                trade = budget_trade(signal, quote, targets, series, rvol, context)
             except ValueError:
                 _skip(skip_log, "无符合预算与行情要求的合约")
                 continue
-            try:
-                _start_comparisons(trade, targets, series)
-            except Exception as exc:
-                logger.warning("event=flow_controls_unavailable error_type=%s", type(exc).__name__)
+            if shadow:
+                trade["opening_shadow"] = True
+            if etf_shadow:
+                trade["etf_shadow"] = True
+        else:
+            trade = _entry(signal, quote)
+            if quotes_only:
+                trade["entry_bid"] = quote.bid
         trades.append(trade)
+
+
+def _entry(signal: Signal, quote: OptionQuote) -> dict:
+    return dict(
+        symbol=quote.symbol,
+        signal=signal_data(signal),
+        code=quote.code,
+        contract=f"{quote.symbol} {quote.expiry:%m/%d} {quote.strike:g}{quote.side[0]}",
+        entry=quote.ask,
+        entry_at=quote.timestamp.isoformat(),
+    )
+
+
+def budget_trade(
+    signal: Signal,
+    quote: OptionQuote,
+    targets: PremiumTargets,
+    series: list[Bar],
+    rvol: float,
+    context: dict | None,
+) -> dict:
+    """A screened option book starts the same risk plan for all production strategies."""
+    trade = _entry(signal, quote)
+    trade.update(
+        entry_bid=quote.bid,
+        plan=start_plan(quote.ask, targets=targets, policy=PRIMARY),
+        entry_rule="volume_cost_v1",
+        rvol=rvol,
+        selection_note=f"突破量 {rvol:.2f} 倍 · {selection_note(quote)}",
+    )
+    if context:
+        trade["opening"] = context
+    try:
+        _start_comparisons(trade, targets, series)
+    except Exception as exc:
+        logger.warning("event=flow_controls_unavailable error_type=%s", type(exc).__name__)
+    return trade

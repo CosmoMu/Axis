@@ -1,13 +1,16 @@
-"""Private ETF observations. No trade ledger, account access or inferred option fills."""
+"""QQQ and SPY breakout alerts using the existing channel ledger. No broker orders."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import replace
 from datetime import datetime, timedelta
 
 from app.integrations.flow_quotes import PollQuotes
-from app.services.flow_etf_quotes import follow_etf, screen_etf
+from app.services.flow import ETF_RULE, LIVE_ETFS, budget_trade, eligible
+from app.services.flow_etf_quotes import follow_etf, pick_etf, reference, screen_etf
+from app.services.flow_opening_rules import entry_context
 from app.services.flow_plan import PremiumTargets
 from app.services.flow_strategy import Bar, Signal, _sessions
 from app.services.flow_weighted import (
@@ -20,7 +23,7 @@ from app.services.flow_weighted import (
 )
 
 log = logging.getLogger(__name__)
-SYMBOLS = ("QQQ", "SPY")
+SYMBOLS = LIVE_ETFS
 MINUTE = timedelta(minutes=1)
 
 
@@ -143,12 +146,51 @@ async def _sample(item: dict, feed: PollQuotes, now: datetime) -> None:
         }
 
 
-async def _resolve(item, rows, feed, targets, now, close):
+def _allowed(state: dict, symbol: str, side: str, minute: datetime) -> bool:
+    # Preserve the day's limits across the switch. Shared Discord entries count once.
+    history = {}
+    for book in (state, state["trend"]):
+        for i, trade in enumerate(book.get("trades", [])):
+            if trade["symbol"] != symbol or (
+                trade.get("opening_shadow") or trade.get("etf_shadow") or trade.get("missed_entry")
+            ):
+                continue
+            receipt = book.get("receipts", {}).get(f"entry{i}")
+            key = receipt if type(receipt) is int else (book is state, i)
+            history[key] = trade
+    ordered = sorted(history.values(), key=lambda t: t["entry_at"])
+    return (
+        eligible(ordered, minute)
+        and all("exit_at" in trade and not trade.get("unpriced") for trade in ordered)
+        and sum(t["signal"]["direction"] == side for t in ordered) < 2
+    )
+
+
+def reconcile_entries(state: dict) -> None:
+    """Do not claim a channel alert was delivered until the tracker has a receipt."""
+    trend = state["trend"]
+    for item in state.get("etf_watch", {}).get("events", []):
+        if item["status"] != "sending":
+            continue
+        index = item["entry_index"]
+        receipt = trend.get("receipts", {}).get(f"entry{index}")
+        if type(receipt) is int and receipt > 0:
+            item["status"] = "official"
+        elif state.get("finished") or trend["trades"][index].get("missed_entry"):
+            item["status"] = "expired"
+
+
+async def _resolve(item, rows, feed, targets, now, close, state, opening):
     bar = rows[-1]
     item.update(close=bar.close, resolved_at=bar.ts.isoformat())
     d = 1 if item["side"] == "CALL" else -1
     if d * (bar.close - item["level"]) <= 0 or _direction(rows)[0] != d:
         item["status"] = "failed"
+        return
+    symbol = item["symbol"]
+    live = item.get("live", False)
+    if live and not _allowed(state, symbol, item["side"], bar.ts):
+        item["status"] = "blocked"
         return
     signal = _signal(rows, d)
     item["status"] = "unpriced"
@@ -156,12 +198,31 @@ async def _resolve(item, rows, feed, targets, now, close):
         return
     try:
         async with asyncio.timeout(3):
-            option = await screen_etf(feed, targets, item["symbol"], signal, now, close)
+            if not live:
+                option = await screen_etf(feed, targets, symbol, signal, now, close)
+                if option:
+                    item.update(status="confirmed", option=option)
+                return
+            quote = await pick_etf(feed, targets, symbol, signal, now, close)
+        if quote is None:
+            return
+        warning_at = datetime.fromisoformat(item["ts"])
+        direction = "上破" if d > 0 else "下破"
+        signal = replace(
+            signal,
+            reason=(
+                f"{warning_at:%H:%M} 放量{direction} ${item['level']:,.2f} · {item['score']} 分\n"
+                f"15 分钟偏向 · {item['bias15']} · 5 分钟方向延续 · 3 分钟收盘确认"
+            ),
+        )
+        context = entry_context(symbol, signal.direction, signal.ts, opening)
+        trade = budget_trade(signal, quote, targets, rows, item["rvol"], context)
+        trade.update(entry_rule=ETF_RULE, etf_trigger=item["ts"], breakout_level=item["level"])
+        trades = state["trend"]["trades"]
+        item.update(status="sending", entry_index=len(trades), option=reference(quote, targets))
+        trades.append(trade)
     except Exception as exc:
         log.warning("event=flow_etf_screen_failed error_type=%s", type(exc).__name__)
-        return
-    if option:
-        item.update(status="confirmed", option=option)
 
 
 async def advance_etf(
@@ -171,16 +232,35 @@ async def advance_etf(
     targets: PremiumTargets,
     now: datetime,
     close: datetime,
+    *,
+    live: bool = False,
+    opening: dict | None = None,
 ) -> None:
-    """Persist a bounded observation history, independently of both production plans."""
+    """Validate on a closed-bar prefix. Only a delivered live warning can start a plan."""
     minute = now.replace(second=0, microsecond=0)
-    events = state.setdefault("etf_watch", {}).setdefault("events", [])
+    watch = state.setdefault("etf_watch", {})
+    events = watch.setdefault("events", [])
+    if live:
+        ledger = state.get("trend") or {}
+        if (
+            ledger.get("delivery") != "channels"
+            or "owner_id" in ledger
+            or ledger.get("finished")
+            or state.get("finished")
+        ):
+            return
+        watch.setdefault("live_since", minute.isoformat())
     receipts = state.get("receipts", {})
     active = {
         t["symbol"]
         for ledger in (state, state.get("trend") or {})
         for t in ledger.get("trades", [])
-        if not (t.get("reason") or t.get("opening_shadow") or t.get("missed_entry"))
+        if not (
+            t.get("reason")
+            or t.get("opening_shadow")
+            or t.get("etf_shadow")
+            or t.get("missed_entry")
+        )
     }
     for symbol in SYMBOLS:
         history = [item for item in events if item["symbol"] == symbol]
@@ -189,25 +269,49 @@ async def advance_etf(
         fresh = rows and rows[-1].ts == minute and now.second < 26 and minute < close
         if current and current["status"] == "pending":
             due = datetime.fromisoformat(current["due"])
-            if symbol in active:
-                current.update(status="official", resolved_at=minute.isoformat())
+            if bool(current.get("live")) != live:
+                # A previously observational alert cannot silently become an entry.
+                current.update(status="expired", resolved_at=minute.isoformat())
+            elif symbol in active:
+                current.update(
+                    status="blocked" if live else "official", resolved_at=minute.isoformat()
+                )
             elif minute > due or (minute == due and now.second >= 26):
                 current.update(status="expired", resolved_at=minute.isoformat())
             elif minute == due and fresh:
-                if isinstance(receipts.get(marker(current)), int):
-                    await _resolve(current, rows, feed, targets, now, close)
+                receipt = receipts.get(marker(current))
+                if type(receipt) is int and receipt > 0:
+                    await _resolve(current, rows, feed, targets, now, close, state, opening)
                 else:
                     current.update(status="expired", resolved_at=minute.isoformat())
             continue
-        if not fresh or symbol in active or len(history) >= 3:
+        relevant = [e for e in history if bool(e.get("live")) == live]
+        if not fresh or symbol in active or len(relevant) >= 3:
             continue
-        if current and minute < datetime.fromisoformat(current["ts"]) + 15 * MINUTE:
+        if relevant and minute < datetime.fromisoformat(relevant[-1]["ts"]) + 15 * MINUTE:
             continue
         if item := warning(symbol, rows, close):
+            if live:
+                if not _allowed(state, symbol, item["side"], minute):
+                    continue
+                item["live"] = True
             events.append(item)
-    # Follow only an actually delivered confirmation, even if a later alert exists.
+    if not live:
+        await sample_delivered(state, feed, now)
+
+
+async def sample_delivered(state: dict, feed: PollQuotes, now: datetime) -> None:
+    """Observe the same option at +5/+15 even after the primary plan closes."""
+    events = state.get("etf_watch", {}).get("events", [])
+    receipts = state.get("receipts", {})
     for item in events:
-        if item["status"] == "confirmed" and isinstance(
-            receipts.get(marker(item) + "_confirm"), int
-        ):
+        if item.get("live"):
+            if item["status"] != "official" or not item.get("option"):
+                continue
+            receipt = state["trend"].get("receipts", {}).get(f"entry{item['entry_index']}")
+        elif item["status"] == "confirmed":
+            receipt = receipts.get(marker(item) + "_confirm")
+        else:
+            continue
+        if type(receipt) is int and receipt > 0:
             await _sample(item, feed, now)

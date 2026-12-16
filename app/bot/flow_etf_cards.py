@@ -1,4 +1,4 @@
-"""Private SPY/QQQ breakout observations, rendered from frozen event data."""
+"""Private SPY/QQQ breakout warnings, rendered from frozen event data."""
 
 from datetime import datetime, timedelta
 
@@ -17,6 +17,14 @@ _STATES = {
     "unpriced": ("正股已确认", 0x79CABF),
     "official": ("正式跟踪中", 0x79CABF),
 }
+_LIVE_STATES = {
+    "pending": _STATES["pending"],
+    "failed": ("未确认", 0xDE8884),
+    "expired": _STATES["expired"],
+    "unpriced": ("报价未通过", 0x8994A2),
+    "blocked": ("未通过风控", 0x8994A2),
+    "official": ("已确认", 0x79CABF),
+}
 
 
 def _et(value: str) -> datetime:
@@ -30,6 +38,7 @@ def etf_card(item: dict) -> discord.Embed:
     direction = "向上突破" if up else "向下跌破"
     level = f"${item['level']:,.2f}"
     status = item["status"]
+    live = item.get("live", False)
     option = item.get("option")
     if status == "confirmed" and not (
         option
@@ -37,7 +46,7 @@ def etf_card(item: dict) -> discord.Embed:
         and 0 < (option.get("bid") or 0) <= (option.get("ask") or 0) < float("inf")
     ):
         status = "unpriced"
-    label, colour = _STATES[status]
+    label, colour = (_LIVE_STATES if live else _STATES)[status]
     trigger = _et(item["ts"])
     due = _et(item["due"])
     lines = [f"**{direction} {level}** · 触发 ${item['price']:,.2f} · 量比 {item['rvol']:.2f} 倍"]
@@ -60,9 +69,17 @@ def etf_card(item: dict) -> discord.Embed:
         elif status == "updated":
             lines.append("已确认，期权报价见后续确认卡。")
         elif status == "unpriced":
-            lines.append("未筛到合格的期权报价，仅记录正股走势。")
+            if live:
+                lines.append("未筛到合格的期权报价，本次不入场。")
+            else:
+                lines.append("未筛到合格的期权报价，仅记录正股走势。")
+        elif status == "blocked":
+            lines.append("不符合正式跟踪的风控条件，本次不入场。")
         elif status == "official":
-            lines.append("已进入正式跟踪，以正式入场卡为准。")
+            if live:
+                lines.append("已进入正式跟踪，入场及后续提醒请看 **⚡・交易信号**。")
+            else:
+                lines.append("已进入正式跟踪，以正式入场卡为准。")
 
     # Delivery recovery compares the body, not the footer. Keep the original ET
     # session and minute visible even when this message is edited or replayed.
@@ -88,18 +105,24 @@ def etf_card(item: dict) -> discord.Embed:
             ),
             inline=False,
         )
-    card.set_footer(text="AXIS · 仅供观察 · 非正式入场 · 不计战绩")
+    if live:
+        note = "预警不代表入场，以「交易信号」为准" if status == "pending" else "仅行情提醒"
+        card.set_footer(text=f"AXIS · 多周期突破 · {note}")
+    else:
+        card.set_footer(text="AXIS · 仅供观察 · 非正式入场 · 不计战绩")
     return card
 
 
 async def publish_etf(state: dict, send, clock) -> None:
-    """One fresh warning, at most one confirmation. Finish the first card in place."""
+    """Edit live warnings in place. Only legacy observations can post a second card."""
     receipts = state.get("receipts", {})
     for item in state.get("etf_watch", {}).get("events", []):
         key = marker(item)
         stamp = datetime.fromisoformat(item["ts"])
         due = datetime.fromisoformat(item["due"])
         status = item["status"]
+        if status == "sending" or (item.get("live") and status not in _LIVE_STATES):
+            continue
         if status == "pending" and (
             state.get("finished") or clock() >= due + timedelta(seconds=26)
         ):
@@ -108,7 +131,7 @@ async def publish_etf(state: dict, send, clock) -> None:
             if key not in receipts and stamp <= clock() < stamp + MINUTE:
                 await send("flow_market", key, etf_card(item), slot=status)
             continue
-        if not isinstance(receipts.get(key), int):
+        if type(receipts.get(key)) is not int or receipts[key] <= 0:
             continue
         if status == "confirmed":
             second = key + "_confirm"

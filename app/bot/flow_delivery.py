@@ -12,17 +12,40 @@ import discord
 
 from app.bot.flow_cards import _et
 from app.integrations.flow_quotes import ETF_FUTURES, SYMBOLS
-from app.services.flow import EXIT_LABELS, restore_signal
+from app.services.flow import ETF_RULE, EXIT_LABELS, restore_signal
 from app.services.flow_plan import POLICIES
 from app.services.flow_strategy import _close
 
-# Both channel strategies share the existing tracker ID and underlying minute bars.
+# Channel strategies share the existing tracker ID and underlying minute bars.
 TRACKER = "flow_futures"
+_MULTI = "多周期突破"
+_MOMENTUM = "区间突破动量"
+_SHARED = "开盘首破 + 区间突破动量 · 同一信号"
 ROOMS = {
     "flow_market": "🧭・市场脉搏",
     TRACKER: "⚡・交易信号",
     "flow_radar": "📡・个股雷达",
 }
+
+
+def _multi(trade: dict) -> bool:
+    # Older QQQ/SPY alerts keep their original strategy, even after a restart.
+    return trade.get("entry_rule") == ETF_RULE
+
+
+def _shadow(trade: dict) -> bool:
+    return bool(trade.get("opening_shadow") or trade.get("etf_shadow"))
+
+
+def _require_visible(trade: dict) -> None:
+    if _shadow(trade):
+        raise ValueError("Shadow trades cannot be published")
+
+
+def _strategy(trade: dict, default: str, shared: bool = False) -> str:
+    if _multi(trade):
+        return _MULTI
+    return _SHARED if shared else default
 
 
 def private_room(guild: discord.Guild, ids: dict, key: str) -> discord.TextChannel:
@@ -107,7 +130,7 @@ def _proxy_card(trade: dict, *, demo: bool, closed: bool) -> discord.Embed:
 
 def quote_change(trade: dict) -> float | None:
     """Change from the observed ask to the observed bid, with no fill assumption."""
-    if trade.get("unpriced") or not trade.get("exit_at") or trade.get("proxy"):
+    if _shadow(trade) or trade.get("unpriced") or not trade.get("exit_at") or trade.get("proxy"):
         return None
     start, end = trade.get("entry"), trade.get("exit")
     if not all(type(v) in (int, float) and isfinite(v) and v > 0 for v in (start, end)):
@@ -163,16 +186,29 @@ def _option_notice(trade: dict, strategy: str, closed: bool, shared: bool) -> di
         description=line,
         colour=0xE98181 if change is not None and change < 0 else 0x70D5B6,
     )
-    if shared:
-        strategy = "开盘首破 + 区间突破动量 · 同一信号"
-    detail = signal.reason
-    for prefix in ("W1 · 开盘区间首破 · ", "W1 · 区间突破 · "):
-        detail = detail.removeprefix(prefix)
+    strategy = _strategy(trade, strategy, shared)
     ticker = trade["symbol"]
+    trigger_label = f"{_et(signal.ts):%H:%M} 确认" if _multi(trade) else "触发"
     summary = (
-        f"{ticker} 触发 ${signal.reference:,.2f} · 目标 ${signal.target:,.2f}"
+        f"{ticker} {trigger_label} ${signal.reference:,.2f} · 目标 ${signal.target:,.2f}"
         f" · 失效 ${signal.stop:,.2f}"
     )
+    if _multi(trade):
+        trigger = _et(datetime.fromisoformat(trade["etf_trigger"]))
+        move = "突破" if signal.direction == "CALL" else "跌破"
+        level = f"${trade['breakout_level']:,.2f}"
+        # Live reasons include the warning minute, original level, score and 15m bias.
+        detail = signal.reason
+        if level not in detail:
+            detail = (
+                f"{trigger:%H:%M} 预警 · {move} {level} · 量比 {trade['rvol']:.2f} 倍\n"
+                "5 分钟方向不变 · 3 分钟收盘确认"
+            )
+        detail = f"{trigger:%Y-%m-%d} {detail}"
+    else:
+        detail = signal.reason
+        for prefix in ("W1 · 开盘区间首破 · ", "W1 · 区间突破 · "):
+            detail = detail.removeprefix(prefix)
     times = f"{start:%H:%M:%S} 卖一"
     if change is not None:
         times += f" → {end:%H:%M:%S} 买一"
@@ -207,6 +243,7 @@ def _option_notice(trade: dict, strategy: str, closed: bool, shared: bool) -> di
 def trade_card(
     trade: dict, *, demo: bool = False, closed: bool = False, shared: bool = False
 ) -> discord.Embed:
+    _require_visible(trade)
     if trade.get("proxy"):
         return _proxy_card(trade, demo=demo, closed=closed)
     if demo:
@@ -215,13 +252,15 @@ def trade_card(
 
 
 def trend_trade_card(trade: dict, *, closed: bool = False, shared: bool = False) -> discord.Embed:
+    _require_visible(trade)
     if trade.get("proxy"):
         raise ValueError("Trend requires an option quote")
-    return _option_notice(trade, "区间突破动量", closed, shared)
+    return _option_notice(trade, _MOMENTUM, closed, shared)
 
 
 def plan_card(trade: dict, event: dict, *, trend: bool, shared: bool) -> discord.Embed:
     """Signal adjustments refer to a plan, never to account positions or fills."""
+    _require_visible(trade)
     stamp = _et(datetime.fromisoformat(event["at"]))
     qty = event["qty"]
     action = event["action"]
@@ -241,9 +280,7 @@ def plan_card(trade: dict, event: dict, *, trend: bool, shared: bool) -> discord
         line = f"参考买一 **${event['price']:.2f}** · {change}"
         line += f"\n**SL → ${event['sl']:.2f}** · 计划余 {event['remaining']} 张"
     card = discord.Embed(title=title, description=line, colour=0x70D5B6)
-    label = "区间突破动量" if trend else "开盘首破"
-    if shared:
-        label = "开盘首破 + 区间突破动量 · 同一信号"
+    label = _strategy(trade, _MOMENTUM if trend else "开盘首破", shared)
     detail = f"参考均价 ${event['basis']:.2f}"
     if action == "ADD":
         detail += " · 不再加仓"
@@ -256,6 +293,8 @@ def plan_card(trade: dict, event: dict, *, trend: bool, shared: bool) -> discord
         detail += " · SL 不低于参考均价"
     else:
         detail += " · SL 上移至参考均价"
+    if _multi(trade):
+        detail += f"\n{stamp:%Y-%m-%d %H:%M:%S} ET"
     card.add_field(name=label, value=detail, inline=False)
     card.set_footer(text=f"AXIS · {stamp:%m/%d %H:%M:%S} ET · 仅行情提醒")
     return card
@@ -300,22 +339,32 @@ def tracking_card(day: date, state: dict, bars: dict, now: datetime, ids: dict) 
     books = [("开盘首破", state)]
     trend = state.get("trend")
     if trend and trend.get("delivery") == "channels" and "owner_id" not in trend:
-        books.append(("区间突破动量", trend))
+        books.append((_MOMENTUM, trend))
     live = []
-    summary = []
-    for strategy, book in books:
+    active = Counter()
+    if state.get("etf_watch", {}).get("live_since"):
+        active[_MULTI] = 0
+    active.update({name: 0 for name, _ in books})
+    ended = Counter()
+    for default, book in books:
         receipts = book.get("receipts", {})
-        active = ended = 0
         for index, trade in enumerate(book.get("trades", [])):
+            if _shadow(trade):
+                continue
             receipt = receipts.get(f"entry{index}")
             if trade.get("missed_entry") or type(receipt) is not int or receipt <= 0:
                 continue
+            strategy = _strategy(trade, default)
+            active.setdefault(strategy, 0)
             if "exit_at" in trade or trade.get("unpriced"):
-                ended += 1
+                ended[strategy] += 1
             elif not finished and not book.get("finished"):
-                active += 1
+                active[strategy] += 1
                 live.append((strategy, receipt, trade))
-        summary.append(f"**{strategy}**　跟踪中 **{active}**　已结束 **{ended}**")
+    summary = [
+        f"**{name}**　跟踪中 **{count}**　已结束 **{ended[name]}**"
+        for name, count in active.items()
+    ]
     moment = f"{day:%Y-%m-%d} 收盘" if finished else f"{minute:%Y-%m-%d %H:%M} ET"
     card = discord.Embed(
         title="AXIS · 交易信号",
@@ -331,10 +380,10 @@ def tracking_card(day: date, state: dict, bars: dict, now: datetime, ids: dict) 
     if finished:
         card.description += "\n今日跟踪结束，收盘复盘见本频道。"
     for strategy, receipt, trade in live:
-        if sum(other == receipt for _, other, _ in live) > 1:
-            if strategy == "区间突破动量":
+        if strategy != _MULTI and sum(other == receipt for _, other, _ in live) > 1:
+            if strategy == _MOMENTUM:
                 continue
-            strategy = "开盘首破 + 区间突破动量 · 同一信号"
+            strategy = _SHARED
         symbol = trade["symbol"]
         signal = restore_signal(trade)
         side = "看涨" if signal.direction == "CALL" else "看跌"
@@ -349,7 +398,7 @@ def tracking_card(day: date, state: dict, bars: dict, now: datetime, ids: dict) 
         remaining = max(0, int((until - minute).total_seconds() // 60))
         status = "等待离场报价" if trade.get("reason") else f"剩余 {remaining} 分钟"
         line = f"标的 {price}　目标 ${signal.target:,.2f}　失效 ${signal.stop:,.2f}"
-        ref = f"{signal.ts:%H:%M} 触发"
+        ref = f"{signal.ts:%H:%M} " + ("确认" if _multi(trade) else "触发")
         room = trade.get("entry_channel_id") or ids.get("channels", {}).get(TRACKER)
         if room:
             ref = f"[{ref}](https://discord.com/channels/{ids['guild_id']}/{room}/{receipt})"
@@ -371,12 +420,15 @@ def _quote_daily_card(
 ) -> discord.Embed:
     """Use only delivered, fully priced signals from this strategy's own ledger."""
     receipts = state.get("receipts", {})
-    by_asset: dict[str, list[str]] = {"🧭 指数与黄金 ETF": [], "🎯 个股期权": []}
+    multi_group = f"🧭 {_MULTI}"
+    by_asset: dict[str, list[str]] = {multi_group: [], "🧭 指数与黄金 ETF": [], "🎯 个股期权": []}
+    strategies = set()
     outcomes = Counter()
     missed = missing = up = down = flat = 0
     for index, trade in enumerate(state.get("trades", [])):
-        if trade.get("opening_shadow"):
+        if _shadow(trade):
             continue
+        strategies.add(_strategy(trade, strategy))
         receipt = receipts.get(f"entry{index}")
         delivered = not trade.get("missed_entry") and type(receipt) is int and receipt > 0
         if trade.get("proxy"):
@@ -410,6 +462,8 @@ def _quote_daily_card(
         times = f"{opened:%H:%M}–{ended:%H:%M}" if opened else f"{ended:%H:%M} 离场"
         percent = f"{change:+.2%}" if change else "0.00%"
         group = "🧭 指数与黄金 ETF" if trade["symbol"] in ETF_FUTURES else "🎯 个股期权"
+        if _multi(trade):
+            group = multi_group
         by_asset[group].append(
             f"**{trade['contract']}** · {times}\n"
             f"${trade['entry']:.2f} → ${trade['exit']:.2f} · {percent}"
@@ -417,6 +471,8 @@ def _quote_daily_card(
 
     count = up + down + flat
     rate = f"{up / count:.1%}" if count else "—"
+    if _MULTI in strategies:
+        strategy = f"{strategy} + {_MULTI}" if strategy in strategies else _MULTI
     card = discord.Embed(
         title=f"{strategy} · 收盘",
         description=(
@@ -463,7 +519,7 @@ def daily_card(day: date, state: dict) -> discord.Embed:
 
 
 def trend_daily_card(day: date, state: dict) -> discord.Embed:
-    return _quote_daily_card(day, state, "区间突破动量")
+    return _quote_daily_card(day, state, _MOMENTUM)
 
 
 def _guild_sender(channel: discord.TextChannel) -> discord.Member:

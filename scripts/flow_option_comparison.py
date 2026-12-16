@@ -135,6 +135,8 @@ def _entries(state: dict, counts: Counter):
     for book in books:
         receipts = book.get("receipts", {})
         for i, trade in enumerate(book.get("trades", [])):
+            if trade.get("etf_shadow") or trade.get("opening_shadow"):
+                continue
             policy = (trade.get("plan") or {}).get("policy")
             if not isinstance(policy, str) or not policy or trade.get("proxy"):
                 continue

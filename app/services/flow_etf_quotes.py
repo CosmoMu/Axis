@@ -20,14 +20,14 @@ from app.services.flow_strategy import Signal
 _ETFS = {"SPY", "QQQ"}
 
 
-async def screen_etf(
+async def pick_etf(
     feed: PollQuotes,
     targets: PremiumTargets,
     symbol: str,
     signal: Signal,
     now: datetime,
     close: datetime,
-) -> dict | None:
+) -> OptionQuote | None:
     """Select a fresh, sized book at confirmation. Never project a stock fill."""
     minute = now.replace(second=0, microsecond=0)
     if (
@@ -81,7 +81,18 @@ async def screen_etf(
             ranked.append((score, book))
     if not ranked:
         return None
-    _, pick = min(ranked, key=lambda pair: pair[0])
+    return min(ranked, key=lambda pair: pair[0])[1]
+
+
+async def screen_etf(feed, targets, symbol, signal, now, close) -> dict | None:
+    pick = await pick_etf(feed, targets, symbol, signal, now, close)
+    if pick is None:
+        return None
+    return reference(pick, targets)
+
+
+def reference(pick: OptionQuote, targets: PremiumTargets) -> dict:
+    symbol = pick.symbol
     return {
         "contract": f"{symbol} {pick.expiry:%m/%d} {pick.strike:g}{pick.side[0]}",
         "code": pick.code,
