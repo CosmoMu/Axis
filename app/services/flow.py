@@ -24,6 +24,7 @@ from app.integrations.flow_quotes import (
     selection_note,
     target_costs,
 )
+from app.services.flow_opening_rules import END, ETFS, entry_context
 from app.services.flow_plan import (
     CONTROLS,
     POLICIES,
@@ -387,6 +388,8 @@ async def advance(
     quotes_only: bool = False,
     budgeted: bool = False,
     targets: PremiumTargets | None = None,
+    opening: dict | None = None,
+    shadow_first: bool = False,
 ) -> None:
     """In quote-only mode both plans require fresh option books and record no fills or P&L."""
     if state.get("finished"):
@@ -494,7 +497,12 @@ async def advance(
         if seen.get(symbol) == minute.isoformat():
             continue
         seen[symbol] = minute.isoformat()
-        history = [t for t in trades if t["symbol"] == symbol]
+        # Only the screened morning ETF universe is routed to the shadow ledger.
+        # W1 observations must never use up this afternoon's live quota.
+        shadow = shadow_first and not trend and symbol in ETFS and minute.time() <= END
+        history = [
+            t for t in trades if t["symbol"] == symbol and bool(t.get("opening_shadow")) == shadow
+        ]
         if not eligible(history, minute):
             continue
         # A hypothetical share commission cannot rule out a directional alert.
@@ -509,6 +517,7 @@ async def advance(
             continue
         if weighted and sum(t["signal"]["direction"] == signal.direction for t in history) >= 2:
             continue
+        skip_log = state.setdefault("opening_shadow_skips", {}) if shadow else state
         if budgeted:
             rvol = breakout_volume(series, len(series) - 1)
             if rvol < MIN_BREAKOUT_VOLUME:
@@ -516,13 +525,14 @@ async def advance(
                     journal.candidate(
                         now, plan, symbol, signal, rvol, targets, fresh, skip="VOLUME"
                     )
-                _skip(state, "突破成交量不足前 20 分钟均量的 1.25 倍")
+                _skip(skip_log, "突破成交量不足前 20 分钟均量的 1.25 倍")
                 continue
             if targets.entry_limit < targets.entry:
                 if journal:
                     journal.candidate(now, plan, symbol, signal, rvol, targets, fresh, skip="CAP")
-                _skip(state, "可用额度低于首笔门槛")
+                _skip(skip_log, "可用额度低于首笔门槛")
                 continue
+            context = entry_context(symbol, signal.direction, signal.ts, opening)
             observed = [] if journal else None
             quote = await feed.select_budget(
                 symbol,
@@ -537,7 +547,18 @@ async def advance(
                 observed=observed,
             )
             if journal:
-                journal.candidate(now, plan, symbol, signal, rvol, targets, fresh, observed, quote)
+                journal.candidate(
+                    now,
+                    plan,
+                    symbol,
+                    signal,
+                    rvol,
+                    targets,
+                    fresh,
+                    observed,
+                    quote,
+                    opening=context,
+                )
         else:
             quote = await feed.select(symbol, signal.direction, signal.reference, now)
         if (
@@ -548,12 +569,12 @@ async def advance(
             or not 0 < quote.bid <= quote.ask < math.inf
             or not minute <= quote.timestamp < minute + timedelta(seconds=26)
         ):
-            _skip(state, "无符合预算与行情要求的合约" if budgeted else "报价缺失或失效")
+            _skip(skip_log, "无符合预算与行情要求的合约" if budgeted else "报价缺失或失效")
             continue
         rejected = option_hurdle(signal, quote, quotes_only=quotes_only)
         if rejected and strict_book:
             # A failed option screen must never be reported as a futures trade.
-            _skip(state, rejected)
+            _skip(skip_log, rejected)
             continue
         if rejected and symbol in ETF_FUTURES:
             trades.append(
@@ -572,7 +593,7 @@ async def advance(
             symbol in ETF_FUTURES
             and not equity_cost_ok(signal.reference, abs(signal.reference - signal.stop))
         ):
-            _skip(state, "价差过宽" if rejected else "成本过高")
+            _skip(skip_log, "价差过宽" if rejected else "成本过高")
             continue
         trade = dict(
             symbol=symbol,
@@ -588,10 +609,14 @@ async def advance(
             try:
                 trade["plan"] = start_plan(quote.ask, targets=targets, policy=PRIMARY)
                 trade["entry_rule"] = "volume_cost_v1"
+                if context:
+                    trade["opening"] = context
+                if shadow:
+                    trade["opening_shadow"] = True
                 trade["rvol"] = rvol
                 trade["selection_note"] = f"突破量 {rvol:.2f} 倍 · {selection_note(quote)}"
             except ValueError:
-                _skip(state, "无符合预算与行情要求的合约")
+                _skip(skip_log, "无符合预算与行情要求的合约")
                 continue
             try:
                 _start_comparisons(trade, targets, series)

@@ -121,6 +121,7 @@ class AxisBot(commands.Bot):
                 discord_ids,
                 FlowQuotes(settings.moomoo_host, settings.moomoo_port),
                 trend_enabled=settings.flow_trend_enabled,
+                opening_enabled=True,
                 reference_equity_usd=settings.flow_reference_equity_usd,
             )
         self._legacy_alerts = all(

@@ -266,3 +266,32 @@ async def test_no_stale_fallback_on_failure_and_snapshot_rate_cap():
         assert SPY in await feed.quotes([SPY], NOW)
     assert await feed.quotes([SPY], NOW) == {}
     assert ctx.get_market_snapshot.call_count == 20
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fallback", [False, True])
+async def test_opening_read_cache_prior_tail_and_shorter_gateway_fallback(fallback):
+    feed, ctx = _feed()
+    feed.opening_enabled = True
+    sizes = []
+
+    def read(code, count, *args):
+        sizes.append((code, count))
+        if count == 800 and fallback:
+            return -1, "unavailable"
+        yesterday = [
+            _bar(code, 30) | {"time_key": f"2026-12-09 {t}:00"}
+            for t in ("15:56", "15:57", "15:58", "15:59", "16:00")
+        ]
+        return 0, pd.DataFrame(yesterday + [_bar(code, t) for t in range(31, 36)])
+
+    ctx.get_cur_kline.side_effect = read
+    rows = await feed.bars(NOW)
+    assert len(rows["SPY"]) == 3
+    assert set(feed.prior_bars) == {"SPY", "QQQ", "GLD"}
+    assert len(feed.prior_bars["SPY"]) == 5
+    assert len((await feed.bars(NOW + timedelta(minutes=1)))["QQQ"]) == 4
+    assert sizes.count(("US.SPY", 800)) == 1
+    assert sizes.count(("US.SPY", 390)) == 1 + fallback
+    assert sizes.count(("US.NVDA", 390)) == 2
+    assert ctx.subscribe.call_count == 1

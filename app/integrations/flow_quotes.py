@@ -19,6 +19,8 @@ from typing import Any
 from app.integrations.massive_market_data import MarketDataProviderError, massive_option_ticker
 from app.integrations.moomoo_market_data import _quote_time, moomoo_option_code
 from app.services.flow_journal import FlowJournal
+from app.services.flow_opening import previous_session
+from app.services.flow_opening_rules import ETFS
 from app.services.flow_strategy import Bar, Signal
 from app.services.trading_calendar import ET, TradingCalendarService
 
@@ -332,9 +334,11 @@ def _local(value: datetime) -> datetime:
     return value.astimezone(ET) if value.tzinfo else value.replace(tzinfo=ET)
 
 
-def _completed_bars(code: str, frame: Any, end: datetime) -> list[Bar]:
+def _completed_bars(code: str, frame: Any, end: datetime, *, last_five: bool = False) -> list[Bar]:
     """OpenD labels US one-minute bars with the end time, including the forming bar."""
-    opened = datetime.combine(end.date(), time(9, 30), ET)
+    opened = (
+        end - timedelta(minutes=5) if last_five else datetime.combine(end.date(), time(9, 30), ET)
+    )
     expected = int((end - opened).total_seconds() // 60)
     bars: list[Bar] = []
     try:
@@ -434,6 +438,9 @@ class FlowQuotes:
         self._subscribed = False
         self._snapshots: deque[float] = deque()
         self._dates: dict[str, tuple[date, tuple[date, ...], float]] = {}
+        self.opening_enabled = False
+        self.prior_bars: dict[str, list[Bar]] = {}
+        self._prior_day: date | None = None
         self._bar_minute: datetime | None = None
         self._bars: dict[str, list[Bar]] = {}
         self._retry_at = 0.0
@@ -472,6 +479,9 @@ class FlowQuotes:
             end = now.replace(second=0, microsecond=0)
             if not self._calendar.is_market_open(end) or end.time() <= time(9, 30):
                 return {}
+            if self._prior_day != end.date():
+                self._prior_day = end.date()
+                self.prior_bars.clear()
             if end != self._bar_minute:
                 self._bars.clear()
                 self._bar_minute, self._retry_at = end, 0.0
@@ -502,12 +512,31 @@ class FlowQuotes:
             if symbol in self._bars:
                 continue
             code = f"US.{symbol}"
-            status, frame = context.get_cur_kline(code, 390, sdk.KLType.K_1M, sdk.AuType.NONE)
+            # One larger existing RTH read per ETF per session. No extra subscription
+            # or history request. A gateway with shorter history can still serve today.
+            extend = self.opening_enabled and symbol in ETFS and symbol not in self.prior_bars
+            status, frame = context.get_cur_kline(
+                code, 800 if extend else 390, sdk.KLType.K_1M, sdk.AuType.NONE
+            )
+            if extend and status != sdk.RET_OK:
+                self.prior_bars[symbol] = []
+                status, frame = context.get_cur_kline(code, 390, sdk.KLType.K_1M, sdk.AuType.NONE)
             if status != sdk.RET_OK:
                 errors += 1
                 continue
             if bars := _completed_bars(code, frame, end):
                 self._bars[symbol] = bars
+                if extend:
+                    try:
+                        prev = previous_session(end.date())
+                        last = self._calendar.session_close(prev).astimezone(ET)
+                        prior = _completed_bars(code, frame, last)
+                        if not prior:
+                            prior = _completed_bars(code, frame, last, last_five=True)
+                        self.prior_bars[symbol] = prior
+                    except Exception as exc:
+                        self.prior_bars[symbol] = []
+                        logger.warning("event=flow_prior_missing error_type=%s", type(exc).__name__)
         if errors == len(SYMBOLS):
             self._disconnect()
 

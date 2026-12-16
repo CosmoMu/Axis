@@ -215,7 +215,11 @@ def observe_watch(
     if now.second < 20 and sum(s[-1].ts == minute for s in rows.values()) < len(symbols):
         return result
     result["scanned"] = minute.isoformat()
-    occupied = {trade["symbol"] for trade in state.get("trades", []) if "reason" not in trade}
+    occupied = {
+        trade["symbol"]
+        for trade in state.get("trades", [])
+        if "reason" not in trade and not trade.get("opening_shadow")
+    }
     candidates = [
         event
         for symbol, series in rows.items()

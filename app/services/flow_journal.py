@@ -111,7 +111,8 @@ def _read_watches(directory: Path, now: datetime):
 class FlowJournal:
     """Serialize immutable snapshots off the poll loop. Drop work if disk stalls."""
 
-    def __init__(self, directory: Path = JOURNAL_DIR):
+    def __init__(self, directory: Path = JOURNAL_DIR, *, opening_enabled: bool = False):
+        self.opening_enabled = opening_enabled
         self.directory = directory
         self._writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="flow-journal")
         self._capacity = BoundedSemaphore(128)
@@ -161,7 +162,13 @@ class FlowJournal:
             if not last or series[-1].ts > last:
                 new[symbol] = tuple(b for b in series if not last or b.ts > last)
         if new:
-            self._enqueue(now, "bars", series=new, watch_limit=SHADOW_PREMIUM_LIMIT)
+            self._enqueue(
+                now,
+                "bars",
+                series=new,
+                watch_limit=SHADOW_PREMIUM_LIMIT,
+                opening_version=1 if self.opening_enabled else 0,
+            )
             self._last_bar.update({symbol: bars[-1].ts for symbol, bars in new.items()})
 
     @_isolated
@@ -177,6 +184,7 @@ class FlowJournal:
         books: list[OptionQuote] | None = None,
         selected: OptionQuote | None = None,
         skip: str | None = None,
+        opening: dict | None = None,
     ) -> None:
         observed = tuple(books or ())
         self._enqueue(
@@ -195,6 +203,7 @@ class FlowJournal:
             context={s: tuple(fresh.get(s, ())) for s in ("SPY", "QQQ")},
             books=observed,
             selected=selected.code if selected else None,
+            opening=opening,
             skip=skip,
         )
         # Follow every observed affordable alternative, even if production passed.

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
+import logging
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -15,6 +16,7 @@ from app.integrations.flow_quotes import (
     _budget_book_ok,
     commission,
 )
+from app.services import flow_opening_report
 from app.services.flow import _book_ok, _due, _observe
 from app.services.flow_composite import DEFAULT_WEIGHTS, score_composite
 from app.services.flow_plan import PremiumTargets, start_plan
@@ -62,6 +64,7 @@ class Ticket:
     # Quotes are keyed by the underlying decision minute, never the previous minute.
     quotes: dict[datetime, OptionQuote]
     book: OptionQuote | None = None
+    opening: dict | None = None
 
     def score(self, profile):
         weights = PROFILES[profile]
@@ -319,6 +322,8 @@ def read_day(path):
     audit = Counter()
     seen = set()
     first, last = None, None
+    opening_start = None
+    opening_ticks = defaultdict(set)
     for line in path.read_text(encoding="utf-8").splitlines():
         raw = json.loads(line)
         at = timestamp(raw["at"])
@@ -327,6 +332,8 @@ def read_day(path):
         if raw["kind"] in ("bars", "candidate") and raw.get("watch_limit", 0) < POSITION_CAP:
             audit["legacy_polls"] += 1
         if raw["kind"] == "bars":
+            if opening_start is None and raw.get("opening_version") == 1:
+                opening_start = at
             first = min(first, at) if first else at
             last = max(last, at) if last else at
             for sym, series in raw["series"].items():
@@ -337,6 +344,8 @@ def read_day(path):
                     # A later backfill must not repair a previously missed poll.
                     if at == first or bar.ts == at.replace(second=0, microsecond=0):
                         bars[sym].setdefault(bar.ts, bar)
+                        if raw.get("opening_version") == 1 and sym in flow_opening_report.ETFS:
+                            opening_ticks[sym].add(bar.ts)
             continue
         if raw["kind"] in ("held", "sample", "candidate"):
             for data in raw["books"]:
@@ -361,6 +370,7 @@ def read_day(path):
         if at.replace(second=0, microsecond=0) != sig.ts or raw["technical"] < MIN_SCORE:
             continue
         audit["signals"] += 1
+        opening = flow_opening_report.decode_opening(raw.get("opening"), sym, sig.ts)
         series = decode_bars(raw["bars"])
         context = {name: decode_bars(values) for name, values in raw["context"].items()}
         for obj in raw["books"]:
@@ -401,6 +411,7 @@ def read_day(path):
                     bars[sym],
                     books[q.code],
                     q,
+                    opening,
                 )
             )
     audit["bars"] = sum(len(values) for values in bars.values())
@@ -421,6 +432,8 @@ def read_day(path):
         or first >= start + MIN
         or last < _close(day) - timedelta(minutes=5)
     )
+    if opening_start:
+        return pool, {**audit, **flow_opening_report.opening_coverage(opening_start, opening_ticks)}
     return pool, dict(audit)
 
 
@@ -635,4 +648,11 @@ def daily(journal, output, now):
     temp = dest.with_suffix(".tmp")
     temp.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     temp.replace(dest)
+    try:
+        flow_opening_report.write_opening_report(history, audit, output)
+    except Exception as exc:
+        report["opening_retry"] = True
+        logging.getLogger(__name__).warning(
+            "event=flow_opening_report_failed error_type=%s", type(exc).__name__
+        )
     return report

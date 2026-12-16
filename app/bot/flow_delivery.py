@@ -186,6 +186,9 @@ def _option_notice(trade: dict, strategy: str, closed: bool, shared: bool) -> di
                 summary += f"\n顺势加仓后合计目标 ${plan['total_target']:,.2f}"
             else:
                 summary += "\n仅首笔 · 不加仓"
+    if not closed and (context := trade.get("opening")):
+        at = datetime.fromisoformat(context["asof"])
+        detail += f"\n开盘结构 · {at:%H:%M} · {context['headline']}"
     if not closed and trade.get("selection_note"):
         detail += f"\n选约 · {trade['selection_note']}"
     if plan and closed:
@@ -366,6 +369,8 @@ def _quote_daily_card(
     outcomes = Counter()
     missed = missing = up = down = flat = 0
     for index, trade in enumerate(state.get("trades", [])):
+        if trade.get("opening_shadow"):
+            continue
         receipt = receipts.get(f"entry{index}")
         delivered = not trade.get("missed_entry") and type(receipt) is int and receipt > 0
         if trade.get("proxy"):
@@ -469,6 +474,17 @@ async def find_delivery(
         if (
             old.author.id == sender.id
             and old.embeds
+            and card.image.url == "attachment://opening.png"
+            and old.embeds[0].title == card.title
+            and (day := (card.description or "").partition("`")[2][:10])
+            and f"`{day} " in (old.embeds[0].description or "")
+            and "历史回放" not in (old.embeds[0].description or "")
+            and "历史回放" not in (card.description or "")
+        ):
+            return old
+        if (
+            old.author.id == sender.id
+            and old.embeds
             and old.embeds[0].title == card.title
             and old.embeds[0].description == card.description
             and old.embeds[0].to_dict().get("fields") == card.to_dict().get("fields")
@@ -486,17 +502,29 @@ async def deliver(
     silent: bool = False,
 ) -> discord.Message:
     """Edit dashboards in place. Reconcile a lost receipt before creating a new message."""
+    is_board = card.image.url == "attachment://opening.png"
+    filename = "opening.png" if is_board else "axis.png"
+    if image:
+        card.set_image(url=f"attachment://{filename}")
     if existing:
         _guild_sender(channel)
-        return await channel.get_partial_message(existing).edit(embed=card)
+        msg = channel.get_partial_message(existing)
+        if image:
+            return await msg.edit(
+                embed=card,
+                attachments=[discord.File(BytesIO(image), filename)],
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        return await msg.edit(embed=card)
     if matched := await find_delivery(channel, card):
+        if is_board and image:
+            return await deliver(channel, card, image=image, existing=matched.id)
         return matched
     options = {"silent": True} if silent else {}
     if image:
-        card.set_image(url="attachment://axis.png")
         return await channel.send(
             embed=card,
-            file=discord.File(BytesIO(image), "axis.png"),
+            file=discord.File(BytesIO(image), filename),
             allowed_mentions=discord.AllowedMentions.none(),
             **options,
         )

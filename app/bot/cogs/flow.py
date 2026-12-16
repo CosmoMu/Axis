@@ -29,10 +29,13 @@ from app.bot.flow_delivery import (
     trend_daily_card,
     trend_trade_card,
 )
+from app.bot.flow_opening import opening_card, opening_change, opening_chart
 from app.db.models import FlowSession
 from app.db.session import Database
 from app.integrations.flow_quotes import SYMBOLS, FlowQuotes, PollQuotes
 from app.services.flow import advance, finish, needs_quotes, restore_signal
+from app.services.flow_opening import opening_snapshot
+from app.services.flow_opening_rules import ETFS, LIVE_MODE, START, cut_time, update_board
 from app.services.flow_plan import CONTROLS, PRIMARY, premium_targets
 from app.services.flow_portfolio import daily as review_portfolio
 from app.services.flow_watch import observe_watch, unpack, watch_marker
@@ -59,7 +62,7 @@ def _shared_entries(state: dict, trend: dict | None) -> dict[int, int]:
         return {}
     pairs = {}
     for i, a in enumerate(state["trades"]):
-        if a.get("missed_entry"):
+        if a.get("missed_entry") or a.get("opening_shadow"):
             continue
         for j, b in enumerate(trend["trades"]):
             if b.get("missed_entry") or not shared_signal(a, b):
@@ -87,6 +90,7 @@ class FlowCog(commands.Cog):
         feed: FlowQuotes,
         *,
         trend_enabled: bool = False,
+        opening_enabled: bool = False,
         reference_equity_usd: Decimal | None = None,
     ):
         self.bot = bot
@@ -97,6 +101,13 @@ class FlowCog(commands.Cog):
         self._reviewed: date | None = None
         self._retry_review: datetime | None = None
         self.trend_enabled = trend_enabled
+        self.opening_enabled = opening_enabled
+        self._cut: datetime | None = None
+        self._opening: dict[str, dict] = {}
+        if opening_enabled:
+            feed.opening_enabled = True
+            if isinstance(feed, FlowQuotes) and feed.journal:
+                feed.journal.opening_enabled = True
         self.targets = premium_targets(reference_equity_usd)
         self.retry_close = None
         self.calendar = TradingCalendarService()
@@ -107,6 +118,13 @@ class FlowCog(commands.Cog):
 
     async def cog_load(self):
         self.monitor.start()
+        if self.opening_enabled:
+            logger.info(
+                "event=flow_opening_enabled live=%s policy=%s symbols=%d",
+                TREND.key if self.trend_enabled else ACTIVE.key,
+                LIVE_MODE,
+                len(ETFS),
+            )
         logger.info("event=flow_controls_ready primary=%s controls=%d", PRIMARY, len(CONTROLS))
         logger.info("event=flow_alerts_started mode=quotes_only strategy=%s", ACTIVE.key)
 
@@ -179,9 +197,71 @@ class FlowCog(commands.Cog):
                 logger.warning("event=flow_market_data_unavailable")
             state["incomplete"] = state.get("incomplete", 0) + 1
 
+    def _opening_context(self, bars: dict, now: datetime) -> dict | None:
+        if not self.opening_enabled or not START <= now.time() < time(11, 31):
+            return None
+        cut = cut_time(now)
+        if cut != self._cut:
+            self._cut, self._opening = cut, {}
+        for symbol in ETFS:
+            if symbol in self._opening or not bars.get(symbol):
+                continue
+            try:
+                previous = getattr(self.feed, "prior_bars", {})
+                prior = previous.get(symbol, []) if isinstance(previous, dict) else []
+                if snap := opening_snapshot(bars[symbol], prior, cut):
+                    self._opening[symbol] = snap
+            except Exception as exc:
+                logger.warning("event=flow_opening_failed error_type=%s", type(exc).__name__)
+        return self._opening
+
+    async def _opening_board(self, state, guild, now):
+        """Keep a single mutable card and issue only fresh, confirmed changes."""
+        if not self._opening or cut_time(now) != self._cut or now.time() >= time(11, 31):
+            return
+        receipts = state["receipts"]
+        existing = receipts.get("opening")
+        if existing == "deleted":
+            return
+        book = deepcopy(state.get("opening_board", {}))
+        version, changes = update_board(book, now, self._opening)
+        if version and receipts.get("opening_slot") != version:
+            card = opening_card(self._opening)
+            image = await asyncio.to_thread(opening_chart, self._opening)
+            channel = private_room(guild, self.ids, "flow_market")
+            try:
+                msg = await deliver(channel, card, existing=existing, image=image)
+            except discord.NotFound:
+                if existing:
+                    receipts["opening"] = "deleted"
+                    return
+                raise
+            receipts["opening"] = msg.id
+            receipts["opening_slot"] = version
+        for symbol, old, current in changes:
+            marker = f"opening_{symbol}_{current['asof']}"
+            if marker in receipts:
+                book["alerts"][symbol].append(current["asof"])
+                continue
+            channel = private_room(guild, self.ids, "flow_market")
+            alert = opening_change(symbol, current, old)
+            alert.url = (
+                f"https://discord.com/channels/{guild.id}/{channel.id}/{receipts['opening']}"
+            )
+            msg = await deliver(channel, alert)
+            book["alerts"][symbol].append(current["asof"])
+            receipts[marker] = msg.id
+        state["opening_board"] = book
+
     async def _advance_plans(self, state, bars, now, close):
         enabled = self.trend_enabled and not state.get("finished")
         feed = PollQuotes(self.feed)
+        snapshots = self._opening_context(bars, now)
+        shadow_first = (
+            self.opening_enabled
+            and enabled
+            and ("trend" not in state or self._channel_trend(state) is not None)
+        )
         await advance(
             state,
             bars,
@@ -192,6 +272,8 @@ class FlowCog(commands.Cog):
             quotes_only=True,
             budgeted=True,
             targets=self.targets,
+            opening=snapshots,
+            shadow_first=shadow_first,
         )
         self._count(state, bars, now, close)
         if not enabled:
@@ -216,6 +298,7 @@ class FlowCog(commands.Cog):
                 quotes_only=True,
                 budgeted=True,
                 targets=self.targets,
+                opening=snapshots,
             )
         except Exception as exc:
             logger.warning("event=flow_trend_failed error_type=%s", type(exc).__name__)
@@ -239,7 +322,7 @@ class FlowCog(commands.Cog):
         try:
             output = journal.directory.parent / "flow" / "single" / "daily"
             report = await asyncio.to_thread(review_portfolio, journal.directory, output, now)
-            if report and report["session"] == str(now.date()):
+            if report and report["session"] == str(now.date()) and not report.get("opening_retry"):
                 self._reviewed = now.date()
                 logger.info("event=flow_shadow_review_ready following=%s", report["following"])
         except Exception as exc:
@@ -381,7 +464,7 @@ class FlowCog(commands.Cog):
                 sent = book.setdefault("receipts", {})
                 render = trend_trade_card if book is trend else trade_card
                 for i, trade in enumerate(book["trades"]):
-                    if trade.get("missed_entry"):
+                    if trade.get("missed_entry") or trade.get("opening_shadow"):
                         continue
                     shared = False
                     if book is trend and i in paired_trend:
@@ -508,6 +591,15 @@ class FlowCog(commands.Cog):
                     if receipts.get(key) != "deleted" and receipts.get(key + "_slot") != slot:
                         card = fn(bars, now)
                         await send(key, key, card, slot=slot)
+
+                if self.opening_enabled:
+                    try:
+                        await self._opening_board(state, guild, now)
+                    except Exception as exc:
+                        # Retry from fresh data. The board never blocks entry/exit receipts.
+                        logger.warning(
+                            "event=flow_opening_delivery_failed error_type=%s", type(exc).__name__
+                        )
 
             # Preserve the W1 dispatch order and keep observations out of every trade ledger.
             if dashboard or state.get("finished"):
