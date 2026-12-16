@@ -27,6 +27,7 @@ from app.bot.cogs.stock_analyst import StockAnalystCog
 from app.bot.cogs.swing_tracking import SwingTrackingCog
 from app.bot.cogs.system_alerts import SystemAlertsCog
 from app.bot.intents import axis_intents
+from app.bot.position_watch import PositionWatch
 from app.config import ConfigurationError, Settings
 from app.domain.public_identity import PublicIdentityPolicy
 from app.integrations.flow_quotes import FlowQuotes
@@ -374,6 +375,12 @@ class AxisBot(commands.Bot):
                 channel_id=_required_snowflake(channels, "one_k_challenge"),
                 reconcile_seconds=settings.moomoo_activity_reconcile_seconds,
                 summary_hhmm=settings.moomoo_activity_summary_time_et,
+                watch=PositionWatch(
+                    settings.project_root / "var" / "private" / "position_watch.json",
+                    discord_ids,
+                    settings.moomoo_host,
+                    settings.moomoo_port,
+                ) if settings.moomoo_activity_environment.value == "REAL" else None,
             )
             if moomoo_activity_service is not None
             else None

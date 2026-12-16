@@ -26,12 +26,21 @@ ROOMS = {
 
 
 def private_room(guild: discord.Guild, ids: dict, key: str) -> discord.TextChannel:
-    if guild.id != ids["guild_id"] or key not in ROOMS or key not in ids["channels"]:
+    if key not in ROOMS:
+        raise ValueError("Unexpected FLOW target")
+    return private_channel(guild, ids, key, ROOMS[key])
+
+
+def private_channel(
+    guild: discord.Guild, ids: dict, key: str, name: str, *, require_files: bool = True
+) -> discord.TextChannel:
+    """Check the mapped room and its effective visibility immediately before delivery."""
+    if guild.id != ids["guild_id"] or key not in ids["channels"]:
         raise ValueError("Unexpected FLOW target")
     channel = guild.get_channel(ids["channels"][key])
     if (
         not isinstance(channel, discord.TextChannel)
-        or channel.name != ROOMS[key]
+        or channel.name != name
         or channel.category_id != ids["categories"]["members"]
     ):
         raise ValueError("Unexpected FLOW channel " + key)
@@ -59,7 +68,7 @@ def private_room(guild: discord.Guild, ids: dict, key: str) -> discord.TextChann
         and p.send_messages
         and p.read_message_history
         and p.embed_links
-        and p.attach_files
+        and (not require_files or p.attach_files)
     ):
         raise PermissionError("Missing FLOW delivery permission " + key)
     return channel

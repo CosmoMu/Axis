@@ -11,6 +11,7 @@ from discord.ext import commands, tasks
 
 from app.bot.cogs.system_alerts import report_system_failure, report_system_recovery
 from app.bot.moomoo_activity_cards import activity_event_embed, daily_summary_embeds
+from app.bot.position_watch import PositionWatch
 from app.services.daily_summary import scheduled_session_date
 from app.services.moomoo_activity import MoomooActivityService
 from app.services.trading_calendar import TradingCalendarService
@@ -28,12 +29,14 @@ class MoomooActivityCog(commands.Cog):
         channel_id: int,
         reconcile_seconds: int,
         summary_hhmm: str,
+        watch: PositionWatch | None = None,
     ) -> None:
         self.bot = bot
         self.service = service
         self.guild_id = guild_id
         self.channel_id = channel_id
         self.summary_hhmm = summary_hhmm
+        self.watch = watch
         self.reconcile_seconds = reconcile_seconds
         self.calendar = TradingCalendarService()
         self._failure_active = False
@@ -46,6 +49,8 @@ class MoomooActivityCog(commands.Cog):
     def cog_unload(self) -> None:
         self.reconcile_loop.cancel()
         self.summary_loop.cancel()
+        if self.watch:
+            self.watch.cancel()
 
     @tasks.loop(seconds=15)
     async def reconcile_loop(self) -> None:
@@ -54,10 +59,12 @@ class MoomooActivityCog(commands.Cog):
             return
         self._last_reconcile_attempt = now
         try:
-            await asyncio.wait_for(
+            snapshot = await asyncio.wait_for(
                 self.service.reconcile(),
                 timeout=max(20, self.reconcile_seconds * 2),
             )
+            if self.watch:
+                self.watch.schedule(self.bot, snapshot, self.calendar)
             await asyncio.wait_for(self._dispatch_pending(), timeout=45)
             if self._failure_active:
                 with suppress(Exception):

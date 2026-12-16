@@ -41,6 +41,29 @@ orders, fills, current positions, and a post-close daily summary into Discord so
   does not possess a reliable tracked cost basis, unavailable return fields remain `—`.
 - Reconciliation defaults to 30 seconds and reports failure/recovery through System Alerts.
 
+## Optional private position alerts
+
+The real-account mirror can watch one open US equity call. Arming is local to the running
+instance. Keep the private file `var/private/position_watch.json` outside Git with mode 0600.
+Without that file, the mirror makes no additional quote requests. Bind the plan to `guild_id`,
+`channel_id` (the configured `one_k_challenge` room), masked `account_ref`, and the exact OpenD
+`code`. Set `upper` and `lower` to lists of stock price strings. Optional `recovery` enables
+support recapture alerts and `bid_floor` sets a premium warning price. First observations
+establish the baseline. The watcher persists its own latest values and daily receipts in the
+same file. To disarm manually, replace the file atomically with `{"stopped":true}`.
+
+- Use the mirror's successful REAL snapshot for quantity, average cost, and unrealized P&L.
+  A changed average cost resets the premium baseline. No extra trade connection is opened.
+- During US regular hours, compare completed five-minute closes reconstructed from five
+  contiguous regular-session minutes. Evaluate the option bid against cost and the optional
+  warning level on each poll. When the trade snapshot is old, check the timestamped book.
+  Skip stale or invalid quotes. Brief moves between polls may be missed.
+- Coalesce simultaneous events and report each condition once per Eastern trading day.
+  Validate private visibility before delivery. Alerts go only to the real-account record.
+  These observations do not enter strategy results or initiate broker operations.
+- A missing, closed, short, or combined position in a valid matching account snapshot, or
+  expiry, ends the watch. Re-entry requires a new plan. An account mismatch blocks delivery.
+
 ## Daily summary
 
 - Runs at `16:15 ET` on U.S. trading days and publishes once per session date.

@@ -7,7 +7,7 @@ import pytest
 
 from app.bot.cogs import flow
 from app.bot.cogs.research import research_authorization_error
-from app.bot.flow_delivery import ROOMS, private_room
+from app.bot.flow_delivery import ROOMS, private_channel, private_room
 from app.db.models import FlowSession, GuildConfig
 from app.db.session import Database
 from app.integrations.flow_quotes import SYMBOLS, OptionQuote
@@ -61,6 +61,13 @@ def test_no_delivery_when_role_or_member_gains_visibility():
     flags[guild.me].attach_files = False
     with pytest.raises(PermissionError):
         private_room(guild, ids, "flow_market")
+    assert private_channel(
+        guild, ids, "flow_market", channel.name, require_files=False
+    ) == channel
+    flags[guild.me].embed_links = False
+    with pytest.raises(PermissionError):
+        private_channel(guild, ids, "flow_market", channel.name, require_files=False)
+    flags[guild.me].embed_links = True
     flags[guild.me].attach_files = True
     flags[roles[4]].view_channel = True
     with pytest.raises(PermissionError):
