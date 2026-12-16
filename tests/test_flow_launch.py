@@ -59,7 +59,10 @@ def test_tracker_uses_current_underlying_only_and_links_entry():
     card = tracking_card(NOW.date(), state, bars, NOW, IDS)
     [field] = card.fields
     assert "剩余 15 分钟" in field.name and "标的 $100.20" in field.value
-    assert f"/1/{IDS['channels']['flow_stock_options']}/321" in field.value
+    assert f"/1/{IDS['channels']['flow_futures']}/321" in field.value
+    trade["entry_channel_id"] = 8888
+    original = tracking_card(NOW.date(), state, bars, NOW, IDS)
+    assert "/1/8888/321" in original.fields[0].value
     assert "PRIVATE" not in str(card.to_dict())
     assert "行情 1/8" in card.description
     stale = tracking_card(NOW.date(), state, bars, NOW + MINUTE, IDS)
@@ -163,7 +166,7 @@ async def test_expired_entry_never_sends_an_orphan_exit(monkeypatch):
         send.assert_not_awaited()
         await cog.settle(NOW.date())
         send.assert_awaited_once()
-        assert send.await_args.args[0] == "flow_results"
+        assert send.await_args.args[0] == "flow_futures"
         assert "未投递入场 1 笔" in send.await_args.args[1].fields[-1].value
         await cog.settle(NOW.date())
         send.assert_awaited_once()

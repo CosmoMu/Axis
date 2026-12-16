@@ -33,9 +33,7 @@ def _quote(symbol, side, bid=1.95):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("side,label", [("CALL", "看多"), ("PUT", "看空")])
-@pytest.mark.parametrize(
-    "symbol,room", [("AMD", "flow_stock_options"), ("SPY", "flow_index_options")]
-)
+@pytest.mark.parametrize("symbol,room", [("AMD", "flow_futures"), ("SPY", "flow_futures")])
 async def test_w1_option_and_etf_alert_through_missing_exit_quote(side, label, symbol, room):
     bars = _breakout(side)
     data = {symbol: bars, "GLD": bars}
@@ -53,7 +51,7 @@ async def test_w1_option_and_etf_alert_through_missing_exit_quote(side, label, s
     assert option["entry"] == quote.ask and option["code"] == quote.code
     assert option_room(option["symbol"]) == room
     assert proxy["proxy"] and "价差" in proxy["route_reason"]
-    assert option_room(proxy["symbol"]) == "flow_index_options"
+    assert option_room(proxy["symbol"]) == "flow_futures"
     assert f"GLD → MGC / GC {label}" in trade_card(proxy).title
     for trade in (option, proxy):
         signal = trade["signal"]

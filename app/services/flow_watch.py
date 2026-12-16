@@ -1,4 +1,4 @@
-"""Underlying-only price observations, separate from W1 entries and performance."""
+"""Underlying-only price observations, separate from both signal ledgers and performance."""
 
 from __future__ import annotations
 
@@ -36,16 +36,33 @@ class WatchEvent:
     aligned_15: bool | None
 
 
+def watch_end(ts: datetime) -> datetime | None:
+    close = _close(ts.astimezone(ET).date())
+    return min(close - 6 * MINUTE, close.replace(hour=15, minute=20)) if close else None
+
+
+def watch_levels(rows: Sequence[Bar], i: int) -> tuple[str, float, float] | None:
+    """Completed reference bars for index i, also usable before the next minute arrives."""
+    if i < 5 or i > len(rows):
+        return None
+    if i < 15:
+        kind, base = "OR5", rows[:5]
+    elif i < 30:
+        kind, base = "OR15", rows[:15]
+    else:
+        kind, base = "R20", rows[i - 20 : i]
+    return kind, max(b.high for b in base), min(b.low for b in base)
+
+
 def watch_candidates(
     symbol: str, rows: Sequence[Bar], *, latest: bool = False
 ) -> Iterator[WatchEvent]:
     """A validated 09:31-starting ET session. Do not reuse W1's late warmup for early bars."""
     if len(rows) < 6:
         return
-    close = _close(rows[0].ts.date())
-    if not close:
+    end = watch_end(rows[0].ts)
+    if not end:
         return
-    end = min(close - 6 * MINUTE, close.replace(hour=15, minute=20))
     seen = set()
     volume = turnover = 0.0
     ranges = []
@@ -58,18 +75,12 @@ def watch_candidates(
         volume += bar.volume
         turnover += (bar.high + bar.low + bar.close) / 3 * bar.volume
         vwaps.append(turnover / volume if volume else None)
-        if i < 5:
+        if i >= 30 and latest and i != len(rows) - 1:
             continue
-        if i < 30:
-            n = 5 if i < 15 else 15
-            kind = "OR5" if n == 5 else "OR15"
-            base = rows[:n]
-        else:
-            if latest and i != len(rows) - 1:
-                continue
-            kind = "R20"
-            base = rows[i - 20 : i]
-        high, low = max(b.high for b in base), min(b.low for b in base)
+        levels = watch_levels(rows, i)
+        if not levels:
+            continue
+        kind, high, low = levels
         d = 1 if bar.close > high else -1 if bar.close < low else 0
         if not d:
             continue
@@ -172,6 +183,24 @@ def watch_marker(event: WatchEvent) -> str:
     return f"watch_{event.symbol}_{event.ts:%H%M}"
 
 
+def watch_outcome(item: dict, event: WatchEvent) -> str:
+    """Read only follow-up minute closes 4 and 5. The result cannot trigger orders."""
+    if item.get("gap") or item.get("last") is None:
+        return "数据不足"
+    if item["slot"] < LIFETIME:
+        return "待确认"
+    if item.get("penultimate") is None:
+        return "数据不足"
+    direction = 1 if event.side == "CALL" else -1
+    last = direction * (item["last"] - event.level)
+    prior = direction * (item["penultimate"] - event.level)
+    if last < 0:
+        return "失效"
+    if last > 0 and prior > 0:
+        return "已确认"
+    return "回落"
+
+
 def observe_watch(
     state: dict, bars: dict[str, list[Bar]], now: datetime, symbols: Sequence[str]
 ) -> dict:
@@ -191,7 +220,7 @@ def observe_watch(
 
     # Only replay the original five closes, even if the bot returned hours later.
     for item, event in zip(items, history, strict=True):
-        if item["slot"] >= LIFETIME:
+        if event.symbol not in symbols or item["slot"] >= LIFETIME:
             continue
         elapsed = int((minute - event.ts) // MINUTE)
         if elapsed <= item["slot"] and not finished:
@@ -204,6 +233,7 @@ def observe_watch(
             item.update(
                 slot=n,
                 last=follow[-1].close,
+                penultimate=follow[-2].close if n == LIFETIME else None,
                 retest=any(direction * (bar.close - event.level) <= 0 for bar in follow),
             )
         elif finished or elapsed > LIFETIME or (elapsed == LIFETIME and now.second >= 20):
@@ -215,10 +245,20 @@ def observe_watch(
     if now.second < 20 and sum(s[-1].ts == minute for s in rows.values()) < len(symbols):
         return result
     result["scanned"] = minute.isoformat()
+    # A pending delivery also reserves the symbol until that entry is marked missed.
+    # Keep editing an existing observation, but do not open a second one over a trade.
+    trend = state.get("trend") or {}
+    ledgers = [state]
+    if "owner_id" not in trend and trend.get("delivery", "channels") == "channels":
+        ledgers.append(trend)
     occupied = {
         trade["symbol"]
-        for trade in state.get("trades", [])
-        if "reason" not in trade and not trade.get("opening_shadow")
+        for book in ledgers
+        for trade in book.get("trades", [])
+        if "reason" not in trade
+        and "exit_at" not in trade
+        and not trade.get("opening_shadow")
+        and not trade.get("missed_entry")
     }
     candidates = [
         event

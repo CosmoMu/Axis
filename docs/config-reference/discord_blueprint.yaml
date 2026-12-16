@@ -1,4 +1,4 @@
-version: 8
+version: 9
 # AXIS Current Spec v2.1. Stable keys intentionally preserve existing saved Discord IDs.
 brand:
   server_name: "AXIS"
@@ -104,9 +104,9 @@ categories:
     default_visibility: member
     channels:
       - key: flow_market
-        name: "🧭・大盘看板"
+        name: "🧭・大盘与黄金"
         type: text
-        topic: "每 5 分钟更新 SPY、QQQ、GLD 的开盘区间、日内均价与市场方向。美东 09:30–10:00 建立开盘区间。"
+        topic: "SPY、QQQ、GLD 开盘结构与多周期走势。确认延续、反转或震荡时单独提醒，点击标题返回看板。"
         everyone_view: false
         everyone_send: false
         newcomer_view: false
@@ -117,39 +117,11 @@ categories:
         manager_send: true
         manager_attach: true
         bot_send: true
-      - key: flow_radar
-        name: "📡・突破雷达"
-        type: text
-        topic: "每分钟观察 8 个标的。开盘 30 分钟后关注每个方向首次收盘突破。W1 门槛 65 分，匹配分不代表胜率。"
-        everyone_view: false
-        everyone_send: false
-        newcomer_view: false
-        newcomer_send: false
-        member_view: false
-        member_send: false
-        manager_view: true
-        manager_send: true
-        manager_attach: true
-        bot_send: true
-      # Stable Discord ID, repurposed as the live signal tracker. No futures feed.
+        bot_attach: true
       - key: flow_futures
-        name: "📋・信号追踪"
+        name: "📋・发单追踪"
         type: text
-        topic: "盘中汇总正在跟踪的信号、标的现价、目标、失效位与剩余时间。原地更新，收盘后查看交易战绩。"
-        everyone_view: false
-        everyone_send: false
-        newcomer_view: false
-        newcomer_send: false
-        member_view: false
-        member_send: false
-        manager_view: true
-        manager_send: true
-        manager_attach: true
-        bot_send: true
-      - key: flow_index_options
-        name: "⚡・指数与黄金"
-        type: text
-        topic: "SPY、QQQ、GLD 期权实时盘口提醒。首笔目标为参考权益的 10%（最低 300 美元）。最多顺势加仓一次，含首笔累计目标为 20%（最低 500 美元）。两次均向上取整到整张。未设权益时仅按最低金额提示条件。不读取账户、不下单。"
+        topic: "所有正式期权信号在这里跟踪。入场、加仓、止盈、失效、离场和收盘复盘。采用实时行情，只发提醒，不向券商下单。"
         everyone_view: false
         everyone_send: false
         newcomer_view: false
@@ -161,10 +133,10 @@ categories:
         manager_attach: true
         bot_send: true
         bot_attach: true
-      - key: flow_stock_options
-        name: "🎯・个股期权"
+      - key: flow_radar
+        name: "📡・个股提示"
         type: text
-        topic: "NVDA、AMD、TSLA、AAPL、MSFT 期权实时盘口提醒。首笔目标为参考权益的 10%（最低 300 美元）。最多顺势加仓一次，含首笔累计目标为 20%（最低 500 美元）。两次均向上取整到整张。未设权益时仅按最低金额提示条件。不读取账户、不下单。"
+        topic: "NVDA、AMD、TSLA、AAPL、MSFT 的突破观察。待确认后跟踪 5 分钟，结果更新在原卡。正式信号请看发单追踪。支持 /research。"
         everyone_view: false
         everyone_send: false
         newcomer_view: false
@@ -174,37 +146,9 @@ categories:
         manager_view: true
         manager_send: true
         manager_attach: true
+        manager_interact: true
         bot_send: true
         bot_attach: true
-      - key: flow_research
-        name: "🧠・多周期研究"
-        type: text
-        topic: "每半小时观察 5、15、60 分钟走势。可使用 /research ticker:NVDA 查询个股结构与风险。"
-        everyone_view: false
-        everyone_send: false
-        newcomer_view: false
-        newcomer_send: false
-        member_view: false
-        member_send: false
-        manager_view: true
-        manager_send: true
-        manager_attach: true
-        bot_send: true
-        bot_attach: true
-      - key: flow_results
-        name: "🏆・交易战绩"
-        type: text
-        topic: "开盘区间首破与区间突破动量分别收盘复盘。按已投递且报价完整的信号，统计首次卖一到最终买一的变化和上涨比例。分批止盈不改变基准，不统计账户盈亏。"
-        everyone_view: false
-        everyone_send: false
-        newcomer_view: false
-        newcomer_send: false
-        member_view: false
-        member_send: false
-        manager_view: true
-        manager_send: true
-        manager_attach: true
-        bot_send: true
 
       - key: one_k_challenge
         name: "💰・真实账户记录"

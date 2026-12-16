@@ -9,7 +9,7 @@ import discord
 import pytest
 
 from app.bot.cogs import flow
-from app.bot.flow_cards import watch_card
+from app.bot.flow_cards import EQUITIES, watch_card
 from app.bot.flow_delivery import deliver
 from app.db.models import FlowSession, GuildConfig
 from app.db.session import Database
@@ -21,6 +21,7 @@ from app.services.flow_watch import (
     unpack,
     watch_candidates,
     watch_marker,
+    watch_outcome,
 )
 from app.services.trading_calendar import ET
 
@@ -157,7 +158,9 @@ async def test_private_watch_one_message_no_execution_on_restart(monkeypatch, ca
             data = (await session.get(FlowSession, (1, TRIGGER.date()))).payload
         assert not data["trades"]
         assert len(data["watch"]["events"]) == 1
-        marker = watch_marker(unpack(data["watch"]["events"][0]))
+        event = unpack(data["watch"]["events"][0])
+        assert event.symbol in EQUITIES
+        marker = watch_marker(event)
         if case == "ok":
             assert [mid for mid, _ in watch] == [None, 88, 88, 88, 88, 88]
             assert "5 分钟后" in watch[-1][1].description and "观察结束" in watch[-1][1].description
@@ -169,8 +172,8 @@ async def test_private_watch_one_message_no_execution_on_restart(monkeypatch, ca
             assert len(watch) == 2 and data["receipts"][marker] == "deleted"
         else:
             assert len(watch) == int(case == "missed") and marker not in data["receipts"]
-        assert posts[-1][0] == "flow_results" and "已计 0 笔" in posts[-1][1].description
-        assert all(not room.endswith("_options") for room, _ in posts)
+        assert posts[-1][0] == "flow_futures" and "已计 0 笔" in posts[-1][1].description
+        assert {room for room, _ in posts} <= {"flow_futures", "flow_radar", "flow_market"}
         feed.select.assert_not_awaited()
         feed.quotes.assert_not_awaited()
     finally:
@@ -198,9 +201,10 @@ def test_watch_leads_with_what_happened_then_shows_trigger_details(side, price, 
         level=100,
         price=100.6 if side == "CALL" else 99.4,
     )
-    item = dict(slot=5, last=price, retest=retest, gap=price is None)
+    item = dict(slot=5, last=price, penultimate=price, retest=retest, gap=price is None)
     card = watch_card(item, event, None)
-    assert card.title == ("AMD 突破 $100.00" if side == "CALL" else "AMD 跌破 $100.00")
+    direction = "向上突破" if side == "CALL" else "向下跌破"
+    assert card.title == f"AMD · {direction} $100.00 · {watch_outcome(item, event)}"
     assert expected in card.description.splitlines()[0]
     if price is None:
         assert "$" not in card.description
@@ -218,3 +222,67 @@ def test_watch_does_not_round_a_small_break_to_a_tie():
     card = watch_card({**item, "last": event.price}, event, None)
     assert "$100.25" in card.title and "$100.251" in card.description
     assert "等待下一分钟收盘" in card.description
+
+
+@pytest.mark.parametrize(
+    ("side", "fourth", "fifth", "outcome"),
+    [
+        ("CALL", 100.4, 100.3, "已确认"),
+        ("CALL", 100.25, 100.4, "回落"),
+        ("CALL", 100.4, 100.25, "回落"),
+        ("CALL", 100.4, 100.19, "失效"),
+        ("PUT", 100.2, 100.1, "已确认"),
+        ("PUT", 100.25, 100.15, "回落"),
+        ("PUT", 100.1, 100.25, "回落"),
+        ("PUT", 100.1, 100.26, "失效"),
+    ],
+)
+def test_final_watch_requires_two_consecutive_one_minute_closes(side, fourth, fifth, outcome):
+    item = fresh()["events"][0]
+    event = replace(unpack(item), symbol="AMD", side=side)
+    pending = dict(item, slot=4, last=fourth)
+    assert watch_outcome(pending, event) == "待确认"
+    card = watch_card(pending, event, None)
+    assert "待确认" in card.title and "非入场" in card.description
+    assert "09:40 和 09:41" in card.fields[1].name and "1 分钟" in card.fields[1].name
+    assert "确认" in card.fields[1].value and "失效" in card.fields[1].value
+    final = dict(item, slot=5, last=fifth, penultimate=fourth)
+    assert watch_outcome(final, event) == outcome
+    result = watch_card(final, event, None)
+    assert result.title.endswith(outcome) and "非入场信号" in result.description
+    assert f"${fourth:.2f} → ${fifth:.2f}" in result.fields[1].value
+    assert watch_outcome(dict(final, gap=True), event) == "数据不足"
+    assert watch_outcome(dict(item, slot=5), event) == "数据不足"
+
+
+@pytest.mark.parametrize("family", ["first", "trend"])
+def test_active_channel_trade_blocks_new_watch_but_not_a_final_update(family):
+    trade = {"symbol": "NVDA"}
+    book = {"trades": [trade], "receipts": {"entry0": 12}}
+    state = book if family == "first" else {"trend": {**book, "delivery": "channels"}}
+    ticks = {"NVDA": sample()}
+    assert not observe_watch(state, ticks, TRIGGER, ["NVDA"])["events"]
+    for exception in ({"missed_entry": True}, {"opening_shadow": True}, {"reason": "TIME"}):
+        trade.update(exception)
+        assert observe_watch(state, ticks, TRIGGER, ["NVDA"])["events"]
+        trade.pop(next(iter(exception)))
+
+    # The active signal appeared after a watch was sent. Its five-minute update is still owed.
+    state["watch"] = observe_watch({}, ticks, TRIGGER, ["NVDA"])
+    data = minutes(6)
+    data[-3] = replace(data[-3], close=100.15)
+    result = observe_watch(state, {"NVDA": data}, TRIGGER + 6 * MIN, ["NVDA"])
+    event = unpack(result["events"][0])
+    assert len(result["events"]) == 1
+    item = result["events"][0]
+    assert (item["penultimate"], item["last"]) == (100.15, 100.55)
+    assert watch_outcome(item, event) == "回落"
+
+
+def test_production_universe_never_competes_with_etfs():
+    assert EQUITIES == ("NVDA", "AMD", "TSLA", "AAPL", "MSFT")
+    data = {s: sample() for s in SYMBOLS}
+    for s in ("SPY", "QQQ", "GLD"):
+        data[s][-1] = replace(data[s][-1], volume=9000)
+    result = observe_watch({}, data, TRIGGER, EQUITIES)
+    assert [unpack(item).symbol for item in result["events"]] == ["AAPL"]

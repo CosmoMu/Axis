@@ -17,6 +17,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 os.environ.setdefault("SSL_CERT_FILE", certifi.where())
 
+from app.bot.flow_delivery import ROOMS, private_room  # noqa: E402
 from app.config import Settings  # noqa: E402
 from app.db.bootstrap import load_discord_ids  # noqa: E402
 from app.db.models import GuildConfig  # noqa: E402
@@ -238,22 +239,19 @@ async def verify() -> list[str]:
             "member_lounge_manager_interact",
             failures,
         )
-        for key in [
-            "flow_market",
-            "flow_radar",
-            "flow_futures",
-            "flow_index_options",
-            "flow_stock_options",
-            "flow_research",
-            "flow_results",
-        ]:
-            private = channel(key)
+        for key in ROOMS:
+            private = private_room(guild, discord_ids, key)
             for role in (guild.default_role, member, newcomer):
                 _check(not private.permissions_for(role).view_channel, f"{key}_private", failures)
             for actor in (manager, bot_member):
                 _check(private.permissions_for(actor).send_messages, f"{key}_send", failures)
-            if key in {"flow_index_options", "flow_stock_options", "flow_research"}:
-                _check(private.permissions_for(bot_member).attach_files, f"{key}_attach", failures)
+            _check(private.permissions_for(bot_member).attach_files, f"{key}_attach", failures)
+            if key == "flow_radar":
+                _check(
+                    private.permissions_for(manager).use_application_commands,
+                    "flow_research_commands",
+                    failures,
+                )
         for key, owner_only in (
             ("system_alerts", system_alerts),
             ("card_testing", card_testing),

@@ -488,6 +488,8 @@ class FlowCog(commands.Cog):
                             failures.add(TREND.key)
                             continue
                         sent[f"entry{i}"] = entry_id
+                        if original.get("entry_channel_id"):
+                            trade["entry_channel_id"] = original["entry_channel_id"]
                         for n in range(len(trade.get("plan", {}).get("events", []))):
                             marker = f"plan{primary}_{n}"
                             if marker in receipts:
@@ -521,6 +523,8 @@ class FlowCog(commands.Cog):
                             matched = await find_delivery(channel, render(trade, shared=shared))
                             if matched:
                                 sent[marker] = matched.id
+                                if channel_id := self.ids.get("channels", {}).get(key):
+                                    trade["entry_channel_id"] = channel_id
                         if marker not in sent:
                             trade["missed_entry"] = True
                             continue
@@ -558,16 +562,23 @@ class FlowCog(commands.Cog):
                                 logger.warning(
                                     "event=flow_chart_failed error_type=%s", type(exc).__name__
                                 )
-                        await send(key, marker, render(trade, shared=shared), image, book=book)
+                        card = render(trade, shared=shared)
+                        channel_id = self.ids.get("channels", {}).get(key)
+                        tracker_id = receipts.get(TRACKER)
+                        if channel_id and isinstance(tracker_id, int):
+                            card.url = (
+                                f"https://discord.com/channels/{guild.id}/{channel_id}/{tracker_id}"
+                            )
+                        await send(key, marker, card, image, book=book)
+                        if channel_id and isinstance(sent.get(marker), int):
+                            trade["entry_channel_id"] = channel_id
 
             await publish_trades(state)
             if trend:
                 try:
                     await publish_trades(trend)
                     if trend.get("finished") and TREND.key not in failures:
-                        await send(
-                            "flow_results", "daily", trend_daily_card(day, trend), book=trend
-                        )
+                        await send(TRACKER, "daily", trend_daily_card(day, trend), book=trend)
                 except Exception as exc:
                     failures.add(TREND.key)
                     logger.warning(
@@ -582,7 +593,7 @@ class FlowCog(commands.Cog):
                         slot="closed",
                     )
                 if ACTIVE.key not in failures:
-                    await send("flow_results", "daily", daily_card(day, state))
+                    await send(TRACKER, "daily", daily_card(day, state))
             elif dashboard:
                 slot = now.hour * 60 + now.minute
                 if receipts.get(TRACKER) != "deleted" and receipts.get(TRACKER + "_slot") != slot:
@@ -592,7 +603,6 @@ class FlowCog(commands.Cog):
                 for fn, interval in (
                     (flow_cards.market, 5),
                     (flow_cards.radar, 1),
-                    (flow_cards.research, 30),
                 ):
                     key = "flow_" + fn.__name__
                     slot = (now.hour * 60 + now.minute) // interval
@@ -614,7 +624,7 @@ class FlowCog(commands.Cog):
             if dashboard or state.get("finished"):
                 try:
                     state["watch"] = await asyncio.to_thread(
-                        observe_watch, state, bars, now, SYMBOLS
+                        observe_watch, state, bars, now, flow_cards.EQUITIES
                     )
                     radar_id = receipts.get("flow_radar")
                     room_id = self.ids.get("channels", {}).get("flow_radar")
@@ -625,6 +635,8 @@ class FlowCog(commands.Cog):
                         if item.get("missed"):
                             continue
                         event = unpack(item)
+                        if event.symbol not in flow_cards.EQUITIES:
+                            continue
                         marker = watch_marker(event)
                         elapsed = monotonic() - started if started is not None else 0
                         if marker not in receipts and (

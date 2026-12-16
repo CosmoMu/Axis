@@ -32,7 +32,7 @@ def _proxy(symbol="GLD", direction="CALL"):
     ],
 )
 def test_entry_shows_only_etf_prices_and_futures_direction(symbol, futures, direction, label):
-    assert option_room(symbol) == "flow_index_options"
+    assert option_room(symbol) == "flow_futures"
     trade = _proxy(symbol, direction)
     card = trade_card(trade)
     assert "模拟入场" in card.title and futures in card.title and label in card.title

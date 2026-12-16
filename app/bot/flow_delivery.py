@@ -19,13 +19,9 @@ from app.services.flow_strategy import _close
 # Both channel strategies share the existing tracker ID and underlying minute bars.
 TRACKER = "flow_futures"
 ROOMS = {
-    "flow_market": "🧭・大盘看板",
-    "flow_radar": "📡・突破雷达",
-    "flow_futures": "📋・信号追踪",
-    "flow_index_options": "⚡・指数与黄金",
-    "flow_stock_options": "🎯・个股期权",
-    "flow_research": "🧠・多周期研究",
-    "flow_results": "🏆・交易战绩",
+    "flow_market": "🧭・大盘与黄金",
+    TRACKER: "📋・发单追踪",
+    "flow_radar": "📡・个股提示",
 }
 
 
@@ -63,14 +59,15 @@ def private_room(guild: discord.Guild, ids: dict, key: str) -> discord.TextChann
         and p.send_messages
         and p.read_message_history
         and p.embed_links
-        and (not key.endswith("_options") or p.attach_files)
+        and p.attach_files
     ):
         raise PermissionError("Missing FLOW delivery permission " + key)
     return channel
 
 
 def option_room(symbol: str) -> str:
-    return "flow_index_options" if symbol in ETF_FUTURES else "flow_stock_options"
+    """All option lifecycle events use the same private room, regardless of asset."""
+    return TRACKER
 
 
 def _proxy_card(trade: dict, *, demo: bool, closed: bool) -> discord.Embed:
@@ -312,7 +309,7 @@ def tracking_card(day: date, state: dict, bars: dict, now: datetime, ids: dict) 
         summary.append(f"**{strategy}**　跟踪中 **{active}**　已结束 **{ended}**")
     moment = f"{day:%Y-%m-%d} 收盘" if finished else f"{minute:%Y-%m-%d %H:%M} ET"
     card = discord.Embed(
-        title="AXIS · 信号追踪",
+        title="AXIS · 发单追踪",
         description=f"行情提醒 · `{moment}`",
         colour=0x70D5B6,
     )
@@ -323,7 +320,7 @@ def tracking_card(day: date, state: dict, bars: dict, now: datetime, ids: dict) 
             card.description += "\n分钟线缺失 · " + "、".join(missing)
     card.description += "\n" + "\n".join(summary)
     if finished:
-        card.description += "\n今日跟踪结束，详见交易战绩。"
+        card.description += "\n今日跟踪结束，收盘复盘见本频道。"
     for strategy, receipt, trade in live:
         if sum(other == receipt for _, other, _ in live) > 1:
             if strategy == "区间突破动量":
@@ -344,7 +341,7 @@ def tracking_card(day: date, state: dict, bars: dict, now: datetime, ids: dict) 
         status = "等待离场报价" if trade.get("reason") else f"剩余 {remaining} 分钟"
         line = f"标的 {price}　目标 ${signal.target:,.2f}　失效 ${signal.stop:,.2f}"
         ref = f"{signal.ts:%H:%M} 触发"
-        room = ids.get("channels", {}).get(option_room(symbol))
+        room = trade.get("entry_channel_id") or ids.get("channels", {}).get(TRACKER)
         if room:
             ref = f"[{ref}](https://discord.com/channels/{ids['guild_id']}/{room}/{receipt})"
         if not trade.get("proxy"):
@@ -365,7 +362,7 @@ def _quote_daily_card(
 ) -> discord.Embed:
     """Use only delivered, fully priced signals from this strategy's own ledger."""
     receipts = state.get("receipts", {})
-    by_room: dict[str, list[str]] = {"flow_index_options": [], "flow_stock_options": []}
+    by_asset: dict[str, list[str]] = {"🧭 大盘与黄金": [], "🎯 个股期权": []}
     outcomes = Counter()
     missed = missing = up = down = flat = 0
     for index, trade in enumerate(state.get("trades", [])):
@@ -403,7 +400,8 @@ def _quote_daily_card(
             flat += 1
         times = f"{opened:%H:%M}–{ended:%H:%M}" if opened else f"{ended:%H:%M} 离场"
         percent = f"{change:+.2%}" if change else "0.00%"
-        by_room[option_room(trade["symbol"])].append(
+        group = "🧭 大盘与黄金" if trade["symbol"] in ETF_FUTURES else "🎯 个股期权"
+        by_asset[group].append(
             f"**{trade['contract']}** · {times}\n"
             f"${trade['entry']:.2f} → ${trade['exit']:.2f} · {percent}"
         )
@@ -419,11 +417,11 @@ def _quote_daily_card(
         ),
         colour=0x70D5B6,
     )
-    for room, rows in by_room.items():
+    for group, rows in by_asset.items():
         for start in range(0, len(rows), 6):
             page = f" · 第 {start // 6 + 1} 页" if len(rows) > 6 else ""
             card.add_field(
-                name=ROOMS[room] + page, value="\n\n".join(rows[start : start + 6]), inline=False
+                name=group + page, value="\n\n".join(rows[start : start + 6]), inline=False
             )
     details = (
         f"未投递入场 {missed} 笔 · 未定价 {missing} 笔 · 报价筛除 {state.get('skipped', 0)} 次\n"

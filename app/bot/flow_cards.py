@@ -8,10 +8,18 @@ import discord
 
 from app.integrations.flow_quotes import ETF_FUTURES, SYMBOLS
 from app.services.flow_strategy import Bar, _close, _sessions
-from app.services.flow_watch import LIFETIME, NAMES, WatchEvent
+from app.services.flow_watch import (
+    LIFETIME,
+    NAMES,
+    WatchEvent,
+    watch_end,
+    watch_levels,
+    watch_outcome,
+)
 from app.services.flow_weighted import ACTIVE, candidates
 from app.services.trading_calendar import ET
 
+EQUITIES = tuple(symbol for symbol in SYMBOLS if symbol not in ETF_FUTURES)
 _MISSING = "分钟数据不可用 · 等待当日连续行情"
 _NAMES = {"SPY": "标普 500", "QQQ": "纳斯达克 100", "GLD": "黄金"}
 
@@ -21,7 +29,7 @@ def _et(ts: datetime) -> datetime:
 
 
 def _card(name: str, now: datetime, demo: bool) -> discord.Embed:
-    mode = "内部测试 · 历史回放" if demo else "OpenD 真实行情 · 盘中信号"
+    mode = "内部测试 · 历史回放" if demo else "OpenD 真实行情 · 盘中监测"
     card = discord.Embed(
         title=f"AXIS · {name}",
         description=f"**{mode}**　`{_et(now):%Y-%m-%d %H:%M} ET`",
@@ -55,9 +63,19 @@ def _position(price: float, low: float, high: float) -> str:
     return "区间上方" if price > high else "区间下方" if price < low else "区间内"
 
 
+def _moves(rows: list[Bar]) -> str:
+    price = rows[-1].close
+    moves = []
+    for n in (5, 15, 60):
+        value = f"{price / rows[-n].open - 1:+.2%}" if len(rows) >= n else "—"
+        moves.append(f"{n} 分 {value}")
+    return "　".join(moves)
+
+
 def market(bars: dict[str, list[Bar]], now: datetime, demo: bool = False) -> discord.Embed:
-    card = _card("大盘看板", now, demo)
+    card = _card("大盘与黄金", now, demo)
     card.description += "\n开盘区间取 09:30–10:00 的高低点，VWAP 从开盘起累计。"
+    card.description += "\n5 / 15 / 60 分钟涨跌从各时段开盘价起算，— 表示时长不足。"
     for symbol in ETF_FUTURES:
         rows = _rows(bars, symbol, now)
         if not rows:
@@ -75,7 +93,7 @@ def market(bars: dict[str, list[Bar]], now: datetime, demo: bool = False) -> dis
             opening = f"低 ${low:,.2f}　高 ${high:,.2f} · {_position(price, low, high)}"
         card.add_field(
             name=f"{symbol} · {_NAMES[symbol]}　${price:,.2f} · 较开盘 {change:+.2%}",
-            value=f"{average}\n{opening}",
+            value=f"{average}\n{opening}\n{_moves(rows)}",
             inline=False,
         )
     return card
@@ -166,27 +184,43 @@ def _opening_summary(sessions: dict[str, list[Bar]], now: datetime) -> str:
     return "\n".join(lines)
 
 
+def _next_levels(rows: list[Bar]) -> str:
+    """Display the exact observation range for the next minute, not the W1 bounds."""
+    now = rows[-1].ts
+    end = watch_end(now)
+    if not end or now >= end:
+        return "今日个股观察已结束"
+    levels = watch_levels(rows, len(rows))
+    if not levels:
+        return f"开盘 5 分钟形成中 · {len(rows)}/5"
+    kind, high, low = levels
+    return f"观察边界 · {NAMES[kind]}　↑ {_price(high)}　↓ {_price(low)}"
+
+
 def radar(bars: dict[str, list[Bar]], now: datetime, demo: bool = False) -> discord.Embed:
-    card = _card("突破雷达", now, demo)
+    card = _card("个股提示", now, demo)
     window, active = _window(now)
-    sessions = {s: _rows(bars, s, now) for s in SYMBOLS}
+    sessions = {s: _rows(bars, s, now) for s in EQUITIES}
     summary = _opening_summary(sessions, now)
     if demo:
         card.description += f"\n{summary}"
     else:
-        card.description = f"{summary}\n`{_et(now):%H:%M} ET` · 盘中信号"
+        card.description = f"{summary}\n`{_et(now):%H:%M} ET` · 价格观察 · 非入场信号"
     for symbol, rows in sessions.items():
-        name, value = _radar_row(symbol, rows, active) if rows else (symbol, _MISSING)
-        card.add_field(name=name, value=value, inline=False)
-    detail = f"{ACTIVE.label}\n{window}\n只看首次收在开盘区间外的 1 分钟线，上下各一次。"
-    if not demo:
-        detail += (
-            "\n**短线观察** · 09:36 起看开盘 5 / 15 分钟和此前 20 分钟的高低点。"
-            "午间继续，每张观察 5 分钟，不计战绩。"
-        )
+        if not rows:
+            card.add_field(name=symbol, value=_MISSING, inline=False)
+            continue
+        name, value = _radar_row(symbol, rows, active)
+        card.add_field(name=name, value=f"{_next_levels(rows)}\n首破 · {value}", inline=False)
+    detail = (
+        "**个股观察** · 09:36 起跟踪开盘 5 / 15 分钟、滚动 20 分钟边界。"
+        "午间继续，触发后 5 分钟更新原卡。\n"
+        f"**首破记录** · {ACTIVE.label}\n{window}\n"
+        "仅记录首次收在开盘半小时区间外的分钟线，上下各一次。"
+    )
     card.add_field(name="判断规则", value=detail, inline=False)
     source = "" if demo else f"OpenD 真实行情 · {_et(now):%Y-%m-%d} · "
-    card.set_footer(text=source + "匹配分不代表胜率 · 入场另查期权报价与预算")
+    card.set_footer(text=source + "匹配分不代表胜率 · 正式入场另发信号卡")
     return card
 
 
@@ -199,18 +233,14 @@ def research(bars: dict[str, list[Bar]], now: datetime, demo: bool = False) -> d
             card.add_field(name=symbol, value=_MISSING, inline=False)
             continue
         price = rows[-1].close
-        moves = []
-        for n in (5, 15, 60):
-            value = f"{price / rows[-n].open - 1:+.2%}" if len(rows) >= n else "—"
-            moves.append(f"{n} 分 {value}")
         card.add_field(
             name=f"{symbol} · {_NAMES[symbol]}　${price:,.2f}",
-            value="　".join(moves),
+            value=_moves(rows),
             inline=False,
         )
     card.add_field(
         name="查个股或 ETF",
-        value="在本频道或会员交流输入 `/research ticker:SPY`，将 SPY 换成目标代码。",
+        value="在会员交流输入 `/research ticker:SPY`，将 SPY 换成目标代码。",
         inline=False,
     )
     card.set_footer(text="仅用当日已收盘的分钟行情 · — 表示时长不足")
@@ -245,7 +275,7 @@ def _watch_status(item: dict, event: WatchEvent) -> str:
 def watch_card(item: dict, event: WatchEvent, radar_link: str | None) -> discord.Embed:
     """Put the price and outcome before the evidence behind the original alert."""
     up = event.side == "CALL"
-    direction = "突破" if up else "跌破"
+    direction = "向上突破" if up else "向下跌破"
     slot = item["slot"]
     last = None if item.get("gap") else item["last"]
     level = event.level
@@ -259,14 +289,14 @@ def watch_card(item: dict, event: WatchEvent, radar_link: str | None) -> discord
     trigger = _et(event.ts)
     stamp = trigger + timedelta(minutes=slot)
     status = _watch_status(item, event)
+    outcome = watch_outcome(item, event)
     prefix = f"{slot} 分钟后" if slot else "刚收于"
     lead = f"{prefix} **{price(last)}** · {status}" if last is not None else status
     period = "观察结束" if slot == LIFETIME else f"观察中 {slot}/{LIFETIME}"
-    beyond = last is not None and (last > level if up else last < level)
     card = discord.Embed(
-        title=f"{event.symbol} {direction} {_price(level)}",
+        title=f"{event.symbol} · {direction} {_price(level)} · {outcome}",
         description=f"{lead}\n{stamp:%H:%M} ET · {period} · 非入场信号",
-        colour=0x79CABF if beyond else 0x8994A2,
+        colour={"已确认": 0x79CABF, "回落": 0xD7AD62, "失效": 0xDE8884}.get(outcome, 0x8994A2),
     )
 
     def direction_text(value: bool | None) -> str:
@@ -286,7 +316,22 @@ def watch_card(item: dict, event: WatchEvent, radar_link: str | None) -> discord
         ),
         inline=False,
     )
+    finish = trigger + timedelta(minutes=LIFETIME)
+    fourth = finish - timedelta(minutes=1)
+    side = "高于" if up else "低于"
+    fail = "低于" if up else "高于"
+    check = f"两根均{side} {_price(level)} 确认。第 5 根{fail}该价则失效，其余为回落。"
+    if slot == LIFETIME:
+        if outcome == "数据不足":
+            check = "行情缺失，无法核实最后两根 1 分钟收盘价。"
+        else:
+            check = f"**{price(item['penultimate'])} → {price(last)}**\n{check}"
+    card.add_field(
+        name=f"5 分钟判定 · 看 {fourth:%H:%M} 和 {finish:%H:%M} 的 1 分钟收盘价",
+        value=check,
+        inline=False,
+    )
     if radar_link:
-        card.add_field(name="盘面", value=f"[查看今日突破雷达]({radar_link})", inline=False)
+        card.add_field(name="盘面", value=f"[查看今日个股提示]({radar_link})", inline=False)
     card.set_footer(text=f"AXIS · {trigger:%Y-%m-%d} · 按分钟收盘观察 · 不计战绩")
     return card

@@ -27,13 +27,24 @@ STAMP = NOW.replace(second=0)
 CLOSE = STAMP.replace(hour=16, minute=0)
 BOOK = OptionQuote("US.AMD261218C102500", 1.95, 2, NOW, "AMD", date(2026, 12, 18), 102.5, "CALL")
 IDS = {"guild_id": 1}
-STOCK = "flow_stock_options"
-INDEX = "flow_index_options"
-RESULTS = "flow_results"
+
+
+def is_summary(message):
+    return message[0] == flow.TRACKER and message[1].title.endswith(" · 收盘")
+
+
+def is_action(message):
+    return (
+        message[0] == flow.TRACKER
+        and message[1].title != "AXIS · 发单追踪"
+        and not is_summary(message)
+    )
 
 
 def is_trend(message):
-    return message[0] in (STOCK, INDEX, RESULTS) and "区间突破动量" in str(message[1].to_dict())
+    return (is_action(message) or is_summary(message)) and "区间突破动量" in str(
+        message[1].to_dict()
+    )
 
 
 def series(both=False, symbol="AMD"):
@@ -73,7 +84,7 @@ async def test_new_volume_boundary_stop_and_prior_policy_are_independent(desk):
     bars["AMD"][-1] = replace(bars["AMD"][-1], volume=1250)
     desk.feed.bars.return_value = bars
     await desk.start().tick(NOW)
-    [card] = [m[1] for m in desk.messages if m[0] == STOCK]
+    [card] = [m[1] for m in desk.messages if is_action(m)]
     assert "初始 SL $1.40（−30%）" in card.description
     assert "突破量 1.25 倍" in card.fields[0].value
     for seconds, bid in ((8, 1.55), (16, 1.4)):
@@ -89,7 +100,7 @@ async def test_new_volume_boundary_stop_and_prior_policy_are_independent(desk):
             assert "reason" not in trade
         else:
             assert trade["reason"] == "PREMIUM_SL" and trade["exit"] == 1.4
-    assert len([m for m in desk.messages if m[0] == STOCK]) == 2
+    assert len([m for m in desk.messages if is_action(m)]) == 2
 
 
 @pytest.mark.asyncio
@@ -129,11 +140,11 @@ async def test_control_exits_survive_restart_without_extra_posts_or_duplicate_bo
     final = await poll(92, 2.50, 2.52)
     assert final["comparisons"]["no_add"]["exit"] == 2.50
     assert final["exit"] == closed["exit"] and not needs_quotes(final)
-    [first, last] = [m[1] for m in desk.messages if m[0] == STOCK]
+    [first, last] = [m[1] for m in desk.messages if is_action(m)]
     assert "入场" in first.title and "离场" in last.title
     assert "移动 SL" in last.description
     await cog.tick(CLOSE)
-    summaries = [m[1] for m in desk.messages if m[0] == RESULTS]
+    summaries = [m[1] for m in desk.messages if is_summary(m)]
     assert len(summaries) == 2
     for card in summaries:
         assert "已计 1 笔" in card.description and "-4.81%" in card.fields[0].value
@@ -386,7 +397,7 @@ async def desk(monkeypatch):
     async def send(channel, card, *, image, existing, **kwargs):
         assert channel is rooms[channel.name]
         if is_trend((channel.name, card)):
-            assert channel.name in (STOCK, INDEX, RESULTS)
+            assert channel.name == flow.TRACKER
             if s.fail and s.fail in card.title:
                 raise RuntimeError("channel error")
         mid = existing or len(messages) + 101
@@ -405,16 +416,15 @@ async def desk(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("both", [False, True])
-@pytest.mark.parametrize(
-    "symbol,room", [("AMD", STOCK), ("SPY", INDEX), ("GLD", INDEX), ("QQQ", INDEX)]
-)
-async def test_trend_distinct_ledger_retry_close_and_restart(desk, both, symbol, room):
+@pytest.mark.parametrize("symbol", ["AMD", "SPY", "GLD", "QQQ"])
+async def test_trend_distinct_ledger_retry_close_and_restart(desk, both, symbol):
+    room = flow.TRACKER
     d = desk
     await d.start().wait()
     d.feed.bars.return_value = series(both, symbol)
     book = (
         BOOK
-        if room == STOCK
+        if symbol == "AMD"
         else replace(BOOK, symbol=symbol, strike=101, code=f"US.{symbol}261218C101000")
     )
     d.feed.quotes.return_value = {book.code: book}
@@ -427,7 +437,7 @@ async def test_trend_distinct_ledger_retry_close_and_restart(desk, both, symbol,
     assert len(payload["trend"]["trades"]) == 1
     assert payload["observed"] == payload["trend"]["observed"] == 1
     assert d.feed.quotes.await_count == 2
-    assert sum(c == room for c, *_ in d.messages) == 1
+    assert sum(is_action(m) for m in d.messages) == 1
     assert payload["trend"]["delivery"] == "channels"
     assert "owner_id" not in payload["trend"]
     [entry] = [m for m in d.messages if is_trend(m)]
@@ -458,8 +468,8 @@ async def test_trend_distinct_ledger_retry_close_and_restart(desk, both, symbol,
     payload = await d.read()
     assert payload["finished"] and payload["trend"]["finished"]
     [trend_summary] = [m for m in d.messages if is_trend(m) and "收盘" in m[1].title]
-    [w1_summary] = [m for m in d.messages if m[0] == RESULTS and not is_trend(m)]
-    assert trend_summary[0] == RESULTS
+    [w1_summary] = [m for m in d.messages if is_summary(m) and not is_trend(m)]
+    assert trend_summary[0] == flow.TRACKER
     assert trend_summary[2] == payload["trend"]["receipts"]["daily"]
     assert "+25.00%" in trend_summary[1].fields[0].value
     assert f"已计 {int(both)} 笔" in w1_summary[1].description
@@ -480,7 +490,7 @@ async def test_shared_plan_entry_add_tp1_and_stop_are_each_published_once(desk, 
         await cog.tick(now)
         # Both strategies must use the same observed book and one shared delivery.
         desk.feed.quotes.assert_awaited_once()
-        posts = [m for m in desk.messages if m[0] == STOCK]
+        posts = [m for m in desk.messages if is_action(m)]
         assert len(posts) == len(expected_ids) + 1
         _, card, mid, _ = posts[-1]
         assert title in card.title and "同一信号" in card.fields[0].name
@@ -489,7 +499,7 @@ async def test_shared_plan_entry_add_tp1_and_stop_are_each_published_once(desk, 
         # Both an ordinary retry and a fresh process must honor the same stored receipts.
         await cog.tick(now)
         await desk.start(reference_equity_usd=equity).tick(now)
-        assert [m[2] for m in desk.messages if m[0] == STOCK] == list(expected_ids.values())
+        assert [m[2] for m in desk.messages if is_action(m)] == list(expected_ids.values())
         payload = await desk.read()
         for ledger in (payload, payload["trend"]):
             assert len(ledger["trades"]) == 1
@@ -537,7 +547,7 @@ async def test_shared_plan_entry_add_tp1_and_stop_are_each_published_once(desk, 
     # The final bid is below the new plan basis, but above the original $1 ask.
     await cog.tick(CLOSE)
     await desk.start(reference_equity_usd=equity).tick(CLOSE + MINUTE)
-    summaries = [m for m in desk.messages if m[0] == RESULTS]
+    summaries = [m for m in desk.messages if is_summary(m)]
     assert len(summaries) == 2 and sum(map(is_trend, summaries)) == 1
     for _, card, _, _ in summaries:
         assert "已计 1 笔" in card.description and "+3.00%" in card.fields[0].value
@@ -564,7 +574,7 @@ async def test_add_uses_actual_initial_premium_and_respects_equity(desk, equity,
         assert plan["qty"] == 3 and plan["added_qty"] == added_qty
         assert plan["spent"] == 420 + 155 * added_qty
         assert plan["spent"] <= Decimal(equity)
-    assert sum(m[0] == STOCK for m in desk.messages) == 1 + added_qty
+    assert sum(is_action(m) for m in desk.messages) == 1 + added_qty
 
 
 @pytest.mark.asyncio
@@ -578,7 +588,7 @@ async def test_equity_below_entry_target_blocks_both_strategies(desk):
     for ledger in (payload, payload["trend"]):
         assert ledger["trades"] == []
         assert "entry0" not in ledger.get("receipts", {})
-    assert not [m for m in desk.messages if m[0] in (STOCK, INDEX)]
+    assert not [m for m in desk.messages if is_action(m)]
 
 
 @pytest.mark.asyncio
@@ -595,7 +605,7 @@ async def test_channel_summary_failure_retries_next_day_without_resending_w1(des
     early = (NOW + timedelta(days=1)).replace(hour=7)
     await d.start().tick(early)
     await d.start().tick(early)
-    assert len([m for m in d.messages if m[0] == RESULTS and not is_trend(m)]) == 1
+    assert len([m for m in d.messages if is_summary(m) and not is_trend(m)]) == 1
     [report] = [m[1] for m in d.messages if is_trend(m)]
     assert "2026-12-15" in report.description and "已计 0 笔" in report.description
     assert "报价筛除 1 次" in report.fields[-1].value
@@ -614,10 +624,10 @@ async def test_missed_entry_never_backposts_and_recovers_only_a_real_receipt(des
         if recover:
             trade = (await d.read())["trend"]["trades"][0]
             yield SimpleNamespace(
-                id=77, author=d.rooms[STOCK].guild.me, embeds=[flow.trend_trade_card(trade)]
+                id=77, author=d.rooms[flow.TRACKER].guild.me, embeds=[flow.trend_trade_card(trade)]
             )
 
-    d.rooms[STOCK].history = history
+    d.rooms[flow.TRACKER].history = history
     await d.start().tick(NOW + MINUTE)
     await d.start().tick(CLOSE)
     payload = (await d.read())["trend"]
@@ -650,13 +660,13 @@ async def test_private_ledger_cannot_be_republished_or_edited_in_a_channel(desk)
     await desk.start().tick(CLOSE + MINUTE)
     assert (await desk.read())["trend"] == legacy
     assert not any(map(is_trend, desk.messages))
-    assert len([m for m in desk.messages if m[0] == RESULTS]) == 1
+    assert len([m for m in desk.messages if is_summary(m)]) == 1
 
 
 @pytest.mark.asyncio
 async def test_unsafe_channel_is_blocked_without_rerouting(desk, monkeypatch):
     def restricted(guild, ids, key):
-        if key == STOCK:
+        if key == flow.TRACKER:
             raise PermissionError("exposed")
         return desk.rooms[key]
 
@@ -718,7 +728,7 @@ async def test_strict_equity_handles_integer_contracts_and_preserves_private_lim
     desk.feed.quotes.return_value = {BOOK.code: replace(BOOK, bid=2.69, ask=2.70)}
     await desk.start(reference_equity_usd=Decimal(equity)).tick(NOW)
     payload = await desk.read()
-    cards = [m[1] for m in desk.messages if m[0] == STOCK]
+    cards = [m[1] for m in desk.messages if is_action(m)]
     if not qty:
         assert not cards and not payload["trades"] and not payload["trend"]["trades"]
         return

@@ -23,6 +23,7 @@ sys.path.insert(0, str(ROOT))
 from app.bot.flow_chart import render_flow_chart  # noqa: E402
 from app.bot.flow_delivery import (  # noqa: E402
     ROOMS,
+    TRACKER,
     deliver,
     option_room,
     private_room,
@@ -211,6 +212,8 @@ async def publish(guild, ids: dict, demo: Rehearsal, path: Path):
     if guild.id != GUILD or ids["guild_id"] != GUILD:
         raise ValueError("Wrong rehearsal guild")
     key = option_room(demo.symbol)
+    if key != TRACKER:
+        raise ValueError("Unexpected option rehearsal destination")
     target = dict(symbol=demo.symbol, ts=demo.stamp.isoformat(), room=ids["channels"][key])
     with path.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

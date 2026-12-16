@@ -298,7 +298,7 @@ class AxisBot(commands.Bot):
                 manager_role_id=_required_snowflake(roles, "manager"),
                 mode=settings.research_mode,
                 private_research_channel_id=(
-                    _required_snowflake(channels, "flow_research") if self._flow_cog else None
+                    _required_snowflake(channels, "flow_radar") if self._flow_cog else None
                 ),
             )
             if research_service is not None and settings.discord_owner_user_id is not None
