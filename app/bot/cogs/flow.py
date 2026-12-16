@@ -30,10 +30,12 @@ from app.bot.flow_delivery import (
     trend_trade_card,
 )
 from app.bot.flow_etf_cards import publish_etf
+from app.bot.flow_lotto_card import publish_lotto
 from app.bot.flow_opening import opening_card, opening_change, opening_chart
 from app.db.models import FlowSession
 from app.db.session import Database
 from app.integrations.flow_quotes import MAX_SNAPSHOT_AGE, SYMBOLS, FlowQuotes, PollQuotes
+from app.services import flow_lotto
 from app.services.flow import ETF_RULE, advance, finish, needs_quotes, restore_signal, scan_entries
 from app.services.flow_etf import advance_etf, reconcile_entries, sample_delivered
 from app.services.flow_etf_review import etf_review
@@ -172,6 +174,7 @@ class FlowCog(commands.Cog):
             )
             if self.etf_enabled:
                 logger.info("event=flow_etf_ready symbols=QQQ,SPY mode=channel_alerts controls=2")
+                logger.info("event=flow_spy_lotto_ready before_close=15 mode=quotes_only")
             if self.trend_enabled:
                 logger.info(
                     "event=flow_trend_ready strategy=%s delivery=channels mode=quotes_only",
@@ -415,10 +418,20 @@ class FlowCog(commands.Cog):
                 session.add(row)
             state = deepcopy(row.payload)
             poll = await self._advance_plans(state, bars, now, close)
+            lotto_enabled = self.etf_enabled and self._channel_trend(state) is not None
+            if lotto_enabled and now >= close - timedelta(minutes=15):
+                try:
+                    await flow_lotto.advance_lotto(
+                        state, bars, poll or PollQuotes(self.feed), now, close
+                    )
+                except Exception as exc:
+                    logger.warning("event=flow_spy_lotto_failed error_type=%s", type(exc).__name__)
             row.payload = state
             await session.commit()
         retry = len(bars) < len(SYMBOLS) and now.second < 20
-        pending = any(
+        if lotto_enabled and now.second < 20 and minute == close - timedelta(minutes=15):
+            retry = retry or flow_lotto.KEY not in state
+        pending = (lotto_enabled and flow_lotto.needs_poll(state)) or any(
             needs_quotes(t)
             for book in (state, self._channel_trend(state) or {})
             for t in book.get("trades", [])
@@ -441,6 +454,7 @@ class FlowCog(commands.Cog):
                 return
             state = deepcopy(row.payload)
             finish(state)
+            flow_lotto.finish_lotto(state)
             if trend := self._channel_trend(state):
                 finish(trend)
             row.payload = state
@@ -466,6 +480,8 @@ class FlowCog(commands.Cog):
                 strategy = TREND.key if book is trend else ACTIVE.key
                 if marker.startswith("etf_"):
                     strategy = "etf"
+                if marker == flow_lotto.KEY:
+                    strategy = "lotto"
                 existing = sent.get(marker)
                 if existing == "deleted" or (
                     existing and (slot is None or sent.get(marker + "_slot") == slot)
@@ -630,6 +646,14 @@ class FlowCog(commands.Cog):
                 def clock():
                     elapsed = monotonic() - started if started is not None else 0
                     return now + timedelta(seconds=elapsed)
+
+                try:
+                    await publish_lotto(state, send, clock())
+                except Exception as exc:
+                    failures.add("lotto")
+                    logger.warning(
+                        "event=flow_lotto_delivery_failed error_type=%s", type(exc).__name__
+                    )
 
                 try:
                     deadline = now.replace(second=26, microsecond=0)

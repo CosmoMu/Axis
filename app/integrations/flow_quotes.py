@@ -37,6 +37,7 @@ _BAD_CONTRACT = re.compile(
     re.IGNORECASE,
 )
 _CONTRACT_SIZE = 100
+_LOTTO_STRIKES = 3
 _ENTRY_WINDOW = timedelta(seconds=26)
 logger = logging.getLogger(__name__)
 
@@ -125,6 +126,28 @@ def entry_codes(
     original = budget_codes(symbol, side, spot, day, expiry=expiry)
     extra = near_codes(symbol, side, spot, day, expiry=expiry)
     return tuple(dict.fromkeys(original + extra))
+
+
+def lotto_codes(spot: float, side: str, day: date) -> tuple[str, ...]:
+    """SPY same-day search keys only. No key establishes listing or liquidity."""
+    if not isinstance(side, str) or type(day) is not date:
+        return ()
+    side = side.strip().upper()
+    try:
+        price = Decimal(str(spot))
+    except InvalidOperation:
+        return ()
+    if side not in {"CALL", "PUT"} or not price.is_finite() or not 0 < price < 100_000:
+        return ()
+    up = side == "CALL"
+    strike = price.to_integral_value(rounding=ROUND_CEILING if up else ROUND_FLOOR)
+    codes = []
+    for _ in range(_LOTTO_STRIKES):
+        if not 0 < strike < 100_000:
+            break
+        codes.append(moomoo_option_code(massive_option_ticker("SPY", day, strike, side)))
+        strike += 1 if up else -1
+    return tuple(codes)
 
 
 def entry_rank(
@@ -374,6 +397,16 @@ def _parse_contract(code: str, today: date) -> tuple[str, date, float, str] | No
     return match[1], expiry, int(match[4]) / 1000, "CALL" if match[3] == "C" else "PUT"
 
 
+def _lotto_contract(code: str, today: date) -> tuple[str, date, float, str] | None:
+    """Deliberately disjoint from the regular 1–7 DTE contract parser."""
+    match = _OPTION.fullmatch(code) if isinstance(code, str) and code.isascii() else None
+    if not match or match[1] != "SPY" or match[2] != today.strftime("%y%m%d"):
+        return None
+    if not match[4].endswith("000"):
+        return None
+    return "SPY", today, int(match[4]) / 1000, "CALL" if match[3] == "C" else "PUT"
+
+
 def _optional_number(value: Any) -> float | None:
     try:
         number = float(value)
@@ -583,6 +616,9 @@ class FlowQuotes:
     async def quotes(self, codes: list[str], now: datetime) -> dict[str, OptionQuote]:
         return await asyncio.to_thread(self._read_quotes, list(codes), _local(now))
 
+    async def lotto_quotes(self, codes: list[str], now: datetime) -> dict[str, OptionQuote]:
+        return await asyncio.to_thread(self._read_quotes, list(codes), _local(now), lotto=True)
+
     async def sample_shadow(self, now: datetime) -> None:
         """One best-effort post-alert batch. Never retry or reconnect for research."""
         try:
@@ -605,7 +641,7 @@ class FlowQuotes:
             logger.warning("event=flow_shadow_sample_failed error_type=%s", type(exc).__name__)
 
     def _read_quotes(
-        self, codes: list[str], now: datetime, *, shadow: bool = False
+        self, codes: list[str], now: datetime, *, shadow: bool = False, lotto: bool = False
     ) -> dict[str, OptionQuote]:
         if not self._lock.acquire(blocking=not shadow):
             return {}
@@ -618,8 +654,9 @@ class FlowQuotes:
                 return {}
             if not self._calendar.is_market_open(now):
                 return {}
-            wanted = {code: info for code in codes if (info := _parse_contract(code, now.date()))}
-            if not wanted or len(wanted) > 400:
+            parse = _lotto_contract if lotto else _parse_contract
+            wanted = {code: info for code in codes if (info := parse(code, now.date()))}
+            if not wanted or len(wanted) > (2 * _LOTTO_STRIKES if lotto else 400):
                 return {}
             result: dict[str, OptionQuote] = {}
             seen: set[str] = set()
@@ -654,6 +691,15 @@ class FlowQuotes:
                 code: replace(book, received_at=available)
                 for code, book in result.items()
                 if timedelta(0) <= available - book.timestamp <= MAX_SNAPSHOT_AGE
+                and (
+                    not lotto
+                    or (
+                        book.bid_size
+                        and book.ask_size
+                        and book.timestamp >= now.replace(second=0, microsecond=0)
+                        and available < now.replace(second=0, microsecond=0) + timedelta(minutes=1)
+                    )
+                )
             }
         finally:
             self._lock.release()
@@ -710,6 +756,26 @@ class PollQuotes:
         journal = getattr(source, "journal", None)
         self.journal = journal if isinstance(journal, FlowJournal) else None
         self._books: dict[tuple[datetime, str], OptionQuote | None] = {}
+        self._lotto_books: dict[tuple[datetime, str], OptionQuote | None] = {}
+
+    async def lotto_quotes(self, codes: list[str], now: datetime) -> dict[str, OptionQuote]:
+        """Share one snapshot within this poll, without priming the normal option cache."""
+        local = _local(now)
+        wanted = {code: info for code in codes if (info := _lotto_contract(code, local.date()))}
+        if not wanted or len(wanted) > 2 * _LOTTO_STRIKES:
+            return {}
+        missing = [code for code in wanted if (local, code) not in self._lotto_books]
+        if missing:
+            replies = await self.source.lotto_quotes(missing, local)
+            for code in missing:
+                self._lotto_books[local, code] = replies.get(code)
+        return {
+            code: book
+            for code, identity in wanted.items()
+            if (book := self._lotto_books[local, code]) is not None
+            and book.code == code
+            and (book.symbol, book.expiry, book.strike, book.side) == identity
+        }
 
     async def select(
         self, symbol: str, side: str, spot: float, now: datetime

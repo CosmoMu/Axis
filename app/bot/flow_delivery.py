@@ -528,12 +528,26 @@ def _guild_sender(channel: discord.TextChannel) -> discord.Member:
     return channel.guild.me
 
 
+def _same_lotto(old: discord.Embed, new: discord.Embed) -> bool:
+    # A retry can cross the freshness deadline and change the original card to "观望".
+    prefix = "SPY LOTTO · 0DTE · "
+    stamp = (new.description or "").split("\n")[-1]
+    return (
+        (new.title or "").startswith(prefix)
+        and (old.title or "").startswith(prefix)
+        and stamp.startswith("尾盘观察 · `")
+        and (old.description or "").split("\n")[-1] == stamp
+    )
+
+
 async def find_delivery(
     channel: discord.TextChannel, card: discord.Embed
 ) -> discord.Message | None:
     """Recover an acknowledged send after a lost database commit, without posting again."""
     sender = _guild_sender(channel)
     async for old in channel.history(limit=40):
+        if old.author.id == sender.id and old.embeds and _same_lotto(old.embeds[0], card):
+            return old
         if (
             old.author.id == sender.id
             and old.embeds
@@ -580,6 +594,8 @@ async def deliver(
             )
         return await msg.edit(embed=card)
     if matched := await find_delivery(channel, card):
+        if _same_lotto(matched.embeds[0], card) and matched.embeds[0].title != card.title:
+            return await deliver(channel, card, existing=matched.id)
         if is_board and image:
             return await deliver(channel, card, image=image, existing=matched.id)
         return matched

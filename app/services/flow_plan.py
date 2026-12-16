@@ -98,6 +98,20 @@ def start_plan(ask: float, *, targets: PremiumTargets, policy: str | None = None
         and gap > 0
         and allowance >= max(gap, minimum_units * cost * Decimal("1.08"))
     )
+    return _new_plan(price, qty, spent, targets, policy, can_add, allowance)
+
+
+def lotto_plan(ask: float) -> dict:
+    """Single-contract quote reference only. No averaging or account sizing."""
+    price = Decimal(str(ask))
+    if not price.is_finite() or not Decimal("0.25") <= price <= 1:
+        raise ValueError("Invalid SPY LOTTO premium")
+    cost = price * _MULTIPLIER
+    return _new_plan(price, 1, cost, PremiumTargets(cost, cost, None), PRIMARY, False, Decimal(0))
+
+
+def _new_plan(price, qty, spent, targets, policy, can_add, allowance):
+    rules = POLICIES[policy or "base20"]
     initial_sl = float(price * (100 - rules.initial_loss) / 100)
     return {
         **({"policy": policy, "initial_sl": initial_sl} if policy else {}),
