@@ -73,7 +73,7 @@ def _moves(rows: list[Bar]) -> str:
 
 
 def market(bars: dict[str, list[Bar]], now: datetime, demo: bool = False) -> discord.Embed:
-    card = _card("大盘与黄金", now, demo)
+    card = _card("市场脉搏", now, demo)
     card.description += "\n开盘区间取 09:30–10:00 的高低点，VWAP 从开盘起累计。"
     card.description += "\n5 / 15 / 60 分钟涨跌从各时段开盘价起算，— 表示时长不足。"
     for symbol in ETF_FUTURES:
@@ -198,7 +198,7 @@ def _next_levels(rows: list[Bar]) -> str:
 
 
 def radar(bars: dict[str, list[Bar]], now: datetime, demo: bool = False) -> discord.Embed:
-    card = _card("个股提示", now, demo)
+    card = _card("个股雷达", now, demo)
     window, active = _window(now)
     sessions = {s: _rows(bars, s, now) for s in EQUITIES}
     summary = _opening_summary(sessions, now)
@@ -332,6 +332,6 @@ def watch_card(item: dict, event: WatchEvent, radar_link: str | None) -> discord
         inline=False,
     )
     if radar_link:
-        card.add_field(name="盘面", value=f"[查看今日个股提示]({radar_link})", inline=False)
+        card.add_field(name="盘面", value=f"[查看今日个股雷达]({radar_link})", inline=False)
     card.set_footer(text=f"AXIS · {trigger:%Y-%m-%d} · 按分钟收盘观察 · 不计战绩")
     return card

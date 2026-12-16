@@ -104,7 +104,7 @@ categories:
     default_visibility: member
     channels:
       - key: flow_market
-        name: "🧭・大盘与黄金"
+        name: "🧭・市场脉搏"
         type: text
         topic: "SPY、QQQ、GLD 开盘结构与多周期走势。确认延续、反转或震荡时单独提醒，点击标题返回看板。"
         everyone_view: false
@@ -119,7 +119,7 @@ categories:
         bot_send: true
         bot_attach: true
       - key: flow_futures
-        name: "📋・发单追踪"
+        name: "⚡・交易信号"
         type: text
         topic: "所有正式期权信号在这里跟踪。入场、加仓、止盈、失效、离场和收盘复盘。采用实时行情，只发提醒，不向券商下单。"
         everyone_view: false
@@ -134,9 +134,9 @@ categories:
         bot_send: true
         bot_attach: true
       - key: flow_radar
-        name: "📡・个股提示"
+        name: "📡・个股雷达"
         type: text
-        topic: "NVDA、AMD、TSLA、AAPL、MSFT 的突破观察。待确认后跟踪 5 分钟，结果更新在原卡。正式信号请看发单追踪。支持 /research。"
+        topic: "NVDA、AMD、TSLA、AAPL、MSFT 的突破观察。待确认后跟踪 5 分钟，结果更新在原卡。正式入场请看「交易信号」。支持 /research。"
         everyone_view: false
         everyone_send: false
         newcomer_view: false

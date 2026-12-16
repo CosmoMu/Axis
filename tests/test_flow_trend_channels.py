@@ -36,7 +36,7 @@ def is_summary(message):
 def is_action(message):
     return (
         message[0] == flow.TRACKER
-        and message[1].title != "AXIS · 发单追踪"
+        and message[1].title != "AXIS · 交易信号"
         and not is_summary(message)
     )
 

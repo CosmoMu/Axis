@@ -48,7 +48,7 @@ def test_names_and_topics_match_blueprints():
     ]
     assert {ch.key: ch.name for ch in channels} == ROOMS
     assert all(ch.topic and "SPXW" not in ch.topic for ch in channels)
-    assert "追踪" in ROOMS[TRACKER]
+    assert ROOMS[TRACKER] == "⚡・交易信号"
 
 
 def test_tracker_uses_current_underlying_only_and_links_entry():

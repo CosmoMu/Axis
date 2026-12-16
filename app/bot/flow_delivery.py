@@ -19,9 +19,9 @@ from app.services.flow_strategy import _close
 # Both channel strategies share the existing tracker ID and underlying minute bars.
 TRACKER = "flow_futures"
 ROOMS = {
-    "flow_market": "🧭・大盘与黄金",
-    TRACKER: "📋・发单追踪",
-    "flow_radar": "📡・个股提示",
+    "flow_market": "🧭・市场脉搏",
+    TRACKER: "⚡・交易信号",
+    "flow_radar": "📡・个股雷达",
 }
 
 
@@ -309,7 +309,7 @@ def tracking_card(day: date, state: dict, bars: dict, now: datetime, ids: dict) 
         summary.append(f"**{strategy}**　跟踪中 **{active}**　已结束 **{ended}**")
     moment = f"{day:%Y-%m-%d} 收盘" if finished else f"{minute:%Y-%m-%d %H:%M} ET"
     card = discord.Embed(
-        title="AXIS · 发单追踪",
+        title="AXIS · 交易信号",
         description=f"行情提醒 · `{moment}`",
         colour=0x70D5B6,
     )
@@ -362,7 +362,7 @@ def _quote_daily_card(
 ) -> discord.Embed:
     """Use only delivered, fully priced signals from this strategy's own ledger."""
     receipts = state.get("receipts", {})
-    by_asset: dict[str, list[str]] = {"🧭 大盘与黄金": [], "🎯 个股期权": []}
+    by_asset: dict[str, list[str]] = {"🧭 指数与黄金 ETF": [], "🎯 个股期权": []}
     outcomes = Counter()
     missed = missing = up = down = flat = 0
     for index, trade in enumerate(state.get("trades", [])):
@@ -400,7 +400,7 @@ def _quote_daily_card(
             flat += 1
         times = f"{opened:%H:%M}–{ended:%H:%M}" if opened else f"{ended:%H:%M} 离场"
         percent = f"{change:+.2%}" if change else "0.00%"
-        group = "🧭 大盘与黄金" if trade["symbol"] in ETF_FUTURES else "🎯 个股期权"
+        group = "🧭 指数与黄金 ETF" if trade["symbol"] in ETF_FUTURES else "🎯 个股期权"
         by_asset[group].append(
             f"**{trade['contract']}** · {times}\n"
             f"${trade['entry']:.2f} → ${trade['exit']:.2f} · {percent}"

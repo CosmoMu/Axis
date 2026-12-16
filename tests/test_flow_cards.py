@@ -54,7 +54,7 @@ def test_market_tracks_first_thirty_minutes_and_session_vwap():
     rows[29] = replace(rows[29], high=100.6)
     rows[30] = replace(rows[30], high=105)
     card = market({"SPY": rows, "GLD": _session(end, 99.3)}, end)
-    assert "大盘与黄金" in card.title
+    assert "市场脉搏" in card.title
     spy, qqq, gld = card.fields
     assert "$100.70" in spy.name and "较开盘 +0.70%" in spy.name
     assert "VWAP $100.03 · 较均价 +0.66%" in spy.value
@@ -67,7 +67,7 @@ def test_market_tracks_first_thirty_minutes_and_session_vwap():
 def test_early_session_does_not_present_provisional_levels_as_a_breakout():
     data = {"SPY": UP, "NVDA": UP, "AMD": DOWN}
     card = radar(data, NOW)
-    assert "个股提示" in card.title and "还在形成" in card.description
+    assert "个股雷达" in card.title and "还在形成" in card.description
     assert "等待首破时段" in card.fields[-1].value
     assert len(card.fields[:-1]) == len(EQUITIES) == 5
     assert "暂高 $104.00" in card.fields[0].value and "21/30" in card.fields[0].value
