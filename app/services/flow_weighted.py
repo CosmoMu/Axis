@@ -281,17 +281,23 @@ def continuation_score(
     return Candidate(i, signal, _features(rows, i, signal)).score(plan.profile)
 
 
-def detect_weighted(
+def detect_scored(
     bars: Sequence[Bar], plan: Plan = ACTIVE, *, require_equity_cost: bool = True
-) -> Signal | None:
+) -> tuple[Signal | None, int]:
     if not bars:
-        return None
+        return None, 0
     ts = bars[-1].ts
     ts = ts.astimezone(ET) if ts.tzinfo else ts.replace(tzinfo=ET)
     rows = _sessions(bars, complete=False).get(ts.date())
     if not rows or rows[-1].ts != ts:
-        return None
+        return None, 0
     item = next(
         candidates(rows, plan.family, latest=True, require_equity_cost=require_equity_cost), None
     )
-    return item.qualified(plan) if item else None
+    return (item.qualified(plan), item.score(plan.profile)) if item else (None, 0)
+
+
+def detect_weighted(
+    bars: Sequence[Bar], plan: Plan = ACTIVE, *, require_equity_cost: bool = True
+) -> Signal | None:
+    return detect_scored(bars, plan, require_equity_cost=require_equity_cost)[0]

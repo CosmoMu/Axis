@@ -24,6 +24,7 @@ from app.integrations.flow_quotes import (
     selection_note,
     target_costs,
 )
+from app.services import flow_retest
 from app.services.flow_opening_rules import END, ETFS, entry_context
 from app.services.flow_plan import (
     CONTROLS,
@@ -53,7 +54,7 @@ from app.services.flow_weighted import (
     Plan,
     breakout_volume,
     continuation_score,
-    detect_weighted,
+    detect_scored,
 )
 
 logger = logging.getLogger(__name__)
@@ -172,6 +173,9 @@ def comparison_legs(trade: dict) -> dict[str, dict]:
 
 
 def finish(state: dict) -> None:
+    for item in state.get("retests", ()):
+        if item["status"] in flow_retest.WAITING:
+            item["status"] = "expired"
     for trade in state["trades"]:
         for leg in comparison_legs(trade).values():
             if _open(leg):
@@ -527,8 +531,10 @@ async def scan_entries(
     defer_etfs=False,
     etf_shadow=False,
 ) -> None:
-    """Run legacy candidates once. Deferred ETF controls run only after channel alerts."""
+    """Run candidates once. Deferred ETF controls run only after channel alerts."""
     minute = now.replace(second=0, microsecond=0)
+    live = weighted and budgeted and not etf_shadow
+    pending = flow_retest.pending(state, now, fresh) if live else {}
     if state.get("finished") or minute >= close - 5 * MINUTE or now.second > 25:
         return
     trend = plan == TREND
@@ -545,6 +551,8 @@ async def scan_entries(
             continue
         seen[symbol] = minute.isoformat()
         shadow = shadow_first and not trend and symbol in ETFS and minute.time() <= END
+        graded = live and not shadow and symbol not in LIVE_ETFS
+        watch = pending.get(symbol) if graded else None
         history = [
             t
             for t in trades
@@ -553,15 +561,19 @@ async def scan_entries(
             and bool(t.get("opening_shadow")) == shadow
         ]
         if not eligible(history, minute):
+            if watch:
+                watch["status"] = "unpriced"
             continue
         # A hypothetical share commission cannot rule out a directional alert.
         # Preserve the original eligibility check before opening any option.
         apply_cost = trend or symbol not in ETF_FUTURES
-        signal = (
-            detect_weighted(series, plan, require_equity_cost=apply_cost)
-            if weighted
-            else detect(series, RULE, require_equity_cost=apply_cost)
-        )
+        if watch:
+            signal = flow_retest.check(watch, series, minute)
+            score = watch["score"]
+        elif weighted:
+            signal, score = detect_scored(series, plan, require_equity_cost=apply_cost)
+        else:
+            signal = detect(series, RULE, require_equity_cost=apply_cost)
         if signal is None:
             continue
         if weighted and sum(t["signal"]["direction"] == signal.direction for t in history) >= 2:
@@ -571,7 +583,7 @@ async def scan_entries(
         else:
             skip_log = state.setdefault("opening_shadow_skips", {}) if shadow else state
         if budgeted:
-            rvol = breakout_volume(series, len(series) - 1)
+            rvol = watch["rvol"] if watch else breakout_volume(series, len(series) - 1)
             if rvol < MIN_BREAKOUT_VOLUME:
                 if journal:
                     journal.candidate(
@@ -583,6 +595,16 @@ async def scan_entries(
                 if journal:
                     journal.candidate(now, plan, symbol, signal, rvol, targets, fresh, skip="CAP")
                 _skip(skip_log, "可用额度低于首笔门槛")
+                continue
+            if graded and not watch and score < flow_retest.DIRECT:
+                flow_retest.start(state, symbol, series, signal, score, rvol, close)
+                continue
+            if (
+                watch
+                and apply_cost
+                and not equity_cost_ok(signal.reference, abs(signal.reference - signal.stop))
+            ):
+                _skip(skip_log, "回踩确认后可用空间不足")
                 continue
             context = entry_context(symbol, signal.direction, signal.ts, opening)
             observed = [] if journal else None
@@ -610,6 +632,7 @@ async def scan_entries(
                     observed,
                     quote,
                     opening=context,
+                    breakout=watch,
                 )
         else:
             quote = await feed.select(symbol, signal.direction, signal.reference, now)
@@ -657,6 +680,15 @@ async def scan_entries(
                 trade["opening_shadow"] = True
             if etf_shadow:
                 trade["etf_shadow"] = True
+            if watch:
+                trade.update(
+                    entry_rule=flow_retest.RULE,
+                    breakout_level=watch["level"],
+                    breakout_at=watch["ts"],
+                    breakout_score=score,
+                    retest_at=watch["retest_at"],
+                )
+                watch.update(status="sending", entry_index=len(trades))
         else:
             trade = _entry(signal, quote)
             if quotes_only:

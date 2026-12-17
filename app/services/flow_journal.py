@@ -124,7 +124,7 @@ class FlowJournal:
 
     @_isolated
     def _write(self, now: datetime, kind: str, row: dict) -> None:
-        if kind == "candidate":
+        if kind == "candidate" and "technical" not in row:
             series, signal = row["bars"], row["signal"]
             i = len(series) - 1
             row["technical"] = Candidate(i, signal, _features(series, i, signal)).score(
@@ -185,13 +185,23 @@ class FlowJournal:
         selected: OptionQuote | None = None,
         skip: str | None = None,
         opening: dict | None = None,
+        breakout: dict | None = None,
     ) -> None:
         observed = tuple(books or ())
         self._enqueue(
             now,
             "candidate",
             plan=plan.key,
-            profile=plan.profile,
+            **(
+                dict(
+                    technical=breakout["score"],
+                    breakout_at=breakout["ts"],
+                    breakout_level=breakout["level"],
+                    retest_at=breakout["retest_at"],
+                )
+                if breakout
+                else dict(profile=plan.profile)
+            ),
             watch_limit=SHADOW_PREMIUM_LIMIT,
             symbol=symbol,
             signal=signal,

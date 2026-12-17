@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -61,9 +62,7 @@ def test_no_delivery_when_role_or_member_gains_visibility():
     flags[guild.me].attach_files = False
     with pytest.raises(PermissionError):
         private_room(guild, ids, "flow_market")
-    assert private_channel(
-        guild, ids, "flow_market", channel.name, require_files=False
-    ) == channel
+    assert private_channel(guild, ids, "flow_market", channel.name, require_files=False) == channel
     flags[guild.me].embed_links = False
     with pytest.raises(PermissionError):
         private_channel(guild, ids, "flow_market", channel.name, require_files=False)
@@ -93,6 +92,8 @@ async def test_sqlite_restart_same_signal_single_dashboard_and_close(monkeypatch
     before = [Bar(end - i * minute, 100, 100.3, 99.7, 100, 1000) for i in range(69, 0, -1)]
     bars = {s: before + [Bar(end, 100, 100.3, 99.7, 100, 1000)] for s in SYMBOLS}
     symbol = "GLD" if proxy else "SPY"
+    # Reach the 85-point direct-entry threshold before validating the option spread.
+    bars[symbol][-61] = replace(bars[symbol][-61], open=99.99)
     bars[symbol][-1] = Bar(end, 100, 100.8, 99.9, 100.6, 1500)
     feed = AsyncMock()
     feed.bars.return_value = bars

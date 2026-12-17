@@ -260,6 +260,14 @@ def observe_watch(
         and not trade.get("opening_shadow")
         and not trade.get("missed_entry")
     }
+    # A graded breakout already has a dedicated observation and confirmation path.
+    occupied.update(
+        item["symbol"]
+        for book in ledgers
+        for item in book.get("retests", ())
+        if item["status"] in ("waiting", "armed", "sending")
+        or item["checked"] == minute.isoformat()
+    )
     candidates = [
         event
         for symbol, series in rows.items()

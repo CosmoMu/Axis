@@ -32,11 +32,12 @@ from app.bot.flow_delivery import (
 from app.bot.flow_etf_cards import publish_etf
 from app.bot.flow_lotto_card import publish_lotto
 from app.bot.flow_opening import opening_card, opening_change, opening_chart
+from app.bot.flow_retest_cards import publish_retests
 from app.bot.flow_spxw_lookup import SpxwLookup
 from app.db.models import FlowSession
 from app.db.session import Database
 from app.integrations.flow_quotes import MAX_SNAPSHOT_AGE, SYMBOLS, FlowQuotes, PollQuotes
-from app.services import flow_lotto
+from app.services import flow_lotto, flow_retest
 from app.services.flow import ETF_RULE, advance, finish, needs_quotes, restore_signal, scan_entries
 from app.services.flow_etf import advance_etf, reconcile_entries, sample_delivered
 from app.services.flow_etf_review import etf_review
@@ -141,6 +142,7 @@ class FlowCog(commands.Cog):
                 len(ETFS),
             )
         logger.info("event=flow_controls_ready primary=%s controls=%d", PRIMARY, len(CONTROLS))
+        logger.info("event=flow_retests_ready mode=quotes_only scope=equities_gld")
         logger.info("event=flow_alerts_started mode=quotes_only strategy=%s", ACTIVE.key)
 
     async def cog_unload(self):
@@ -616,7 +618,10 @@ class FlowCog(commands.Cog):
                     signal = restore_signal(trade)
                     marker = f"entry{i}"
                     deadline = signal.ts + timedelta(minutes=1)
-                    if trade.get("entry_rule") == ETF_RULE:
+                    retest = trade.get("entry_rule") == flow_retest.RULE
+                    if retest:
+                        deadline = signal.ts + timedelta(seconds=26)
+                    if retest or trade.get("entry_rule") == ETF_RULE:
                         deadline = min(
                             deadline, datetime.fromisoformat(trade["entry_at"]) + MAX_SNAPSHOT_AGE
                         )
@@ -626,7 +631,7 @@ class FlowCog(commands.Cog):
                     ):
                         # Look for a lost channel receipt after a crash. Never send a stale entry
                         # or follow an unseen signal with an orphan exit or a claimed win.
-                        if book is trend or shared:
+                        if book is trend or shared or retest:
                             channel = private_room(guild, self.ids, key)
                             matched = await find_delivery(channel, render(trade, shared=shared))
                             if matched:
@@ -677,7 +682,7 @@ class FlowCog(commands.Cog):
                             card.url = (
                                 f"https://discord.com/channels/{guild.id}/{channel_id}/{tracker_id}"
                             )
-                        if trade.get("entry_rule") == ETF_RULE:
+                        if retest or trade.get("entry_rule") == ETF_RULE:
                             elapsed = monotonic() - started if started is not None else 0
                             if now + timedelta(seconds=elapsed) >= deadline:
                                 trade["missed_entry"] = True
@@ -697,13 +702,14 @@ class FlowCog(commands.Cog):
                     logger.warning(
                         "event=flow_trend_delivery_failed error_type=%s", type(exc).__name__
                     )
+
+            def clock():
+                elapsed = monotonic() - started if started is not None else 0
+                return now + timedelta(seconds=elapsed)
+
             # Acknowledge an ETF confirmation only after the actual entry receipt.
             # The former strategies run afterwards, reusing books from the same poll.
             if self.etf_enabled and trend:
-
-                def clock():
-                    elapsed = monotonic() - started if started is not None else 0
-                    return now + timedelta(seconds=elapsed)
 
                 async def recover_lotto(card):
                     return await find_delivery(private_room(guild, self.ids, TRACKER), card)
@@ -755,6 +761,12 @@ class FlowCog(commands.Cog):
                         watch["review"] = etf_review(state)
                 except Exception as exc:
                     logger.warning("event=flow_etf_failed error_type=%s", type(exc).__name__)
+
+            try:
+                await publish_retests(state, trend, send, clock)
+            except Exception as exc:
+                failures.add("retests")
+                logger.warning("event=flow_retests_failed error_type=%s", type(exc).__name__)
 
             if state.get("finished"):
                 if receipts.get(TRACKER) and receipts.get(TRACKER) != "deleted":

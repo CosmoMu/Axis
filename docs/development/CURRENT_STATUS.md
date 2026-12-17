@@ -1,6 +1,6 @@
 # AXIS Current Development Status
 
-**更新日期** 2026-12-16
+**更新日期** 2026-12-17
 
 **Current stage:** MOOMOO MARKET DATA PRODUCTION / CORE PRODUCTION STABILIZATION
 
@@ -10,6 +10,11 @@
 
 [策略、实时报价和历史回测说明](../current/15_PRIVATE_INTRADAY_SIMULATION.md)
 
+- 12 月 17 日已部署个股与 GLD 分档入场。85 分起直接筛选合约，75–84 分等缩量回踩确认，
+  65–74 分另等二次突破。用原卡更新观察，确认后在「交易信号」发新卡。重启检查
+  `event=flow_retests_ready`。原有持仓和 SPY、QQQ 的独立策略不变。
+  当天 AAPL 10:24 的历史分钟线回放为 65 分，原边界 327.775，10:27 取消观察，
+  两套前台策略均未选约。原信号和离场回执保留。首个自然触发的观察及确认投递待核验。
 - 私密「交易信号」已增加 SPXW 合约对照。SPY 多周期新入场、LOTTO 自动匹配，支持文字查询
   `spxw 699c`、`spxw 12/17 699c`。已通过 OpenD 实测同到期、同方向的 Delta 和买卖报价。
   行权价仅作参考，不改变 SPY 计划或战绩。真实 Discord 首条查询与自动对照仍待自然触发核验。

@@ -52,6 +52,8 @@ def series(both=False, symbol="AMD"):
     if not both:
         before[0] = replace(before[0], high=102, low=98)
     bars = {s: [*before, Bar(STAMP, 100, 100.3, 99.7, 100, 1000)] for s in SYMBOLS}
+    # Align the preceding hour for an 85-point direct entry on the trigger bar.
+    bars[symbol][-61] = replace(bars[symbol][-61], open=99.99)
     bars[symbol][-1] = Bar(STAMP, 100, 100.8, 99.9, 100.7, 1700)
     return bars
 
@@ -412,6 +414,84 @@ async def desk(monkeypatch):
     finally:
         await db.dispose()
         bot.create_dm.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("score", [65, 80])
+async def test_graded_breakout_one_observation_then_new_entry_after_restart(desk, score):
+    bars = series(both=True)
+    bars["AMD"][-61] = replace(bars["AMD"][-61], open=100)
+    if score == 65:
+        bars["AMD"][-1] = replace(bars["AMD"][-1], high=101)
+    desk.feed.bars.return_value = bars
+
+    def append(offset, *values):
+        for symbol, rows in bars.items():
+            ts = STAMP + offset * MINUTE
+            rows.append(Bar(ts, *values) if symbol == "AMD" else replace(rows[-1], ts=ts))
+
+    await desk.start().tick(NOW)
+    await desk.start().tick(NOW)
+    [alert] = [m for m in desk.messages if "待回踩" in m[1].title]
+    assert alert[0] == "flow_radar"
+    assert not any(is_action(m) for m in desk.messages)
+    state = await desk.read()
+    for book in (state, state["trend"]):
+        assert not book["trades"] and book["retests"][0]["score"] == score
+    desk.feed.quotes.assert_not_awaited()
+
+    append(1, 100.55, 100.69, 100.25, 100.6, 730)
+    offset = 1
+    if score == 65:
+        await desk.start().tick(NOW + MINUTE)
+        desk.feed.quotes.assert_not_awaited()
+        armed = [m for m in desk.messages if "待二次突破" in m[1].title]
+        assert len(armed) == 1 and armed[0][2] == alert[2]
+        append(2, 100.6, 100.95, 100.5, 100.72, 900)
+        offset = 2
+    at = NOW + offset * MINUTE
+    desk.feed.quotes.return_value = {BOOK.code: replace(BOOK, timestamp=at)}
+    await desk.start().tick(at)
+    desk.feed.quotes.assert_awaited_once()
+    state = await desk.read()
+    for book in (state, state["trend"]):
+        [trade] = book["trades"]
+        assert trade["entry_rule"] == "retest_v1"
+        assert trade["entry_at"] == at.isoformat()
+        assert trade["signal"]["ts"] == (STAMP + offset * MINUTE).isoformat()
+        assert trade["signal"]["reference"] == bars["AMD"][-1].close
+        assert trade["breakout_level"] == 100.3 and trade["breakout_score"] == score
+        assert trade["rvol"] == 1.7 and trade["plan"]["policy"] == "risk30"
+        assert book["retests"][0]["status"] == "confirmed"
+    assert state["receipts"]["entry0"] == state["trend"]["receipts"]["entry0"]
+    await desk.start().tick(at + timedelta(seconds=8))
+    [action] = [m for m in desk.messages if is_action(m)]
+    assert "入场" in action[1].title and "缩量回踩" in str(action[1].to_dict())
+    assert [m[1].title for m in desk.messages if m[2] == alert[2]][-1].endswith("已确认")
+
+
+@pytest.mark.asyncio
+async def test_late_retest_render_never_posts_a_stale_entry(desk, monkeypatch):
+    bars = series()
+    bars["AMD"][-61] = replace(bars["AMD"][-61], open=100)
+    desk.feed.bars.return_value = bars
+    await desk.start().tick(NOW)
+    for symbol, rows in bars.items():
+        rows.append(
+            Bar(STAMP + MINUTE, 100.55, 100.69, 100.25, 100.6, 730)
+            if symbol == "AMD"
+            else replace(rows[-1], ts=STAMP + MINUTE)
+        )
+    at = NOW + MINUTE
+    desk.feed.quotes.return_value = {BOOK.code: replace(BOOK, timestamp=at)}
+    clock = [0]
+    monkeypatch.setattr(flow, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(flow, "render_flow_chart", lambda *args: clock.__setitem__(0, 16))
+    await desk.start().tick(at)
+    ledger = (await desk.read())["trend"]
+    assert ledger["trades"][0]["missed_entry"]
+    assert ledger["retests"][0]["status"] == "expired"
+    assert not any(is_action(m) for m in desk.messages)
 
 
 @pytest.mark.asyncio
