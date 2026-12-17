@@ -219,7 +219,10 @@ async def test_non_friday_book_tracked_through_restart_and_exact_contract_exit(p
     for row in (_snapshot(code, NOW, expiry), _snapshot(code, clock, FRI)):
         ctx.get_market_snapshot.return_value = 0, pd.DataFrame([row])
         await advance(state, {}, PollQuotes(feed), clock, CLOSE, **opts)
-        assert trade["reason"] == "TIME" and "exit" not in trade
+        assert trade["comparisons"]["risk30"]["reason"] == "TIME"
+        assert "exit" not in trade
+        if clock.second >= 16:
+            assert trade["reason"] == "HOLD_DATA"
         clock += timedelta(seconds=8)
     ctx.get_market_snapshot.return_value = (
         0,
@@ -227,5 +230,6 @@ async def test_non_friday_book_tracked_through_restart_and_exact_contract_exit(p
     )
     await advance(state, {}, PollQuotes(feed), clock, CLOSE, **opts)
     ctx.get_market_snapshot.assert_called_with([code])
+    assert trade["reason"] == "HOLD_DATA"
     assert trade["exit"] == 1.2 and trade["exit_at"] == clock.isoformat()
     assert "net" not in trade

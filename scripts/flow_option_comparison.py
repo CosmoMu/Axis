@@ -21,7 +21,7 @@ from app.config import Settings  # noqa: E402
 from app.db.models import FlowSession  # noqa: E402
 from app.db.session import Database  # noqa: E402
 from app.integrations.flow_quotes import commission  # noqa: E402
-from app.services.flow import comparison_legs  # noqa: E402
+from app.services.flow import DYNAMIC_HOLD, comparison_legs  # noqa: E402
 from app.services.trading_calendar import ET  # noqa: E402
 
 GUILD_ID = 1543309921066684567
@@ -149,7 +149,9 @@ def _entries(state: dict, counts: Counter):
                 counts["shared"] += 1
                 continue
             seen.add(receipt)
-            yield policy, trade, bool(book.get("finished") or state.get("finished"))
+            # Dynamic and fixed-duration signals share the risk30 premium policy.
+            group = DYNAMIC_HOLD if trade.get("hold_rule") == DYNAMIC_HOLD else policy
+            yield group, trade, bool(book.get("finished") or state.get("finished"))
 
 
 def _summary(label: str, scores: list[Score]) -> str:
@@ -223,10 +225,11 @@ def summarize(rows: Sequence[tuple[date, dict]]) -> str:
     for idx, (key, entries) in enumerate(groups.items(), 1):
         days = {e[0] for e in entries}
         comparisons = {name for _, _, t, _ in entries for name in comparison_legs(t)}
+        label = "动态续持 · 15 分钟复核" if key == DYNAMIC_HOLD else LABELS.get(key, f"其他 {idx}")
         lines.extend(
             [
                 "",
-                f"正式方案 · {LABELS.get(key, f'其他 {idx}')} · 覆盖 {min(days)} 至 {max(days)}"
+                f"正式方案 · {label} · 覆盖 {min(days)} 至 {max(days)}"
                 f" · {len(days)} 个入场日 · {len(entries)} 笔",
             ]
         )
@@ -241,7 +244,15 @@ def summarize(rows: Sequence[tuple[date, dict]]) -> str:
                 comparisons.update(NEW_CONTROLS)
         elif key in NEW_CONTROLS:
             comparisons.update(LABELS.keys() - {key})
-        for i, name in enumerate(sorted(comparisons), 1):
+        if key == DYNAMIC_HOLD:
+            # Show the matched former live plan first, even if its quote was lost.
+            order = ["risk30", *sorted((comparisons | LABELS.keys()) - {"risk30"})]
+        else:
+            order = sorted(comparisons)
+        for i, name in enumerate(order, 1):
+            label = LABELS.get(name, f"其他 {i}")
+            if key == DYNAMIC_HOLD and name == "risk30":
+                label += " · 原方案最长 15 分钟"
             main, alt = [], []
             statuses = Counter()
             for day, first, trade, finished in entries:
@@ -262,7 +273,7 @@ def summarize(rows: Sequence[tuple[date, dict]]) -> str:
             lines.extend(
                 [
                     "",
-                    f"对照 · {LABELS.get(name, f'其他 {i}')} · 配对 {len(main)}"
+                    f"对照 · {label} · 配对 {len(main)}"
                     f" · 跟踪中 {statuses['open']} · 缺数据 {statuses['missing']}",
                     _summary("正式", main),
                     _summary("对照", alt),

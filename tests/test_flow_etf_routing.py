@@ -117,7 +117,7 @@ async def test_full_switch_restart_adjustment_exit_and_close(monkeypatch, symbol
         assert trade["entry"] == 1.50 and trade["signal"]["reference"] == bars(72, d)[-1].close
         assert trade["breakout_level"] == item["level"]
         assert trade["plan"]["policy"] == "risk30" and trade["plan"]["sl"] == 1.05
-        assert set(trade["comparisons"]) == set(CONTROLS)
+        assert set(trade["comparisons"]) == set(CONTROLS) | {"risk30"}
         assert state["trend"]["receipts"]["entry1"] and "entry0" not in state["trend"]["receipts"]
         assert "entry0" not in state["receipts"]
         assert [(ch, old) for ch, c, old in posts if c.title.startswith("入场")] == [

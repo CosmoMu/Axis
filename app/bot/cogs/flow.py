@@ -38,7 +38,15 @@ from app.db.models import FlowSession
 from app.db.session import Database
 from app.integrations.flow_quotes import MAX_SNAPSHOT_AGE, FlowQuotes, PollQuotes
 from app.services import flow_lotto, flow_retest
-from app.services.flow import ETF_RULE, advance, finish, needs_quotes, restore_signal, scan_entries
+from app.services.flow import (
+    DYNAMIC_HOLD,
+    ETF_RULE,
+    advance,
+    finish,
+    needs_quotes,
+    restore_signal,
+    scan_entries,
+)
 from app.services.flow_etf import advance_etf, reconcile_entries, sample_delivered
 from app.services.flow_etf_review import etf_review
 from app.services.flow_opening import opening_snapshot
@@ -66,6 +74,10 @@ def shared_signal(a: dict, b: dict) -> bool:
     if not a.get("code") or a.get("proxy") or b.get("proxy"):
         return False
     if any(a.get(k) != b.get(k) for k in ("symbol", "code", "entry", "entry_at")):
+        return False
+    if a.get("hold_rule") != b.get("hold_rule") or (
+        a.get("hold_rule") and a.get("breakout_level") != b.get("breakout_level")
+    ):
         return False
     return all(
         a["signal"][k] == b["signal"][k]
@@ -153,7 +165,12 @@ class FlowCog(commands.Cog):
                 LIVE_MODE,
                 len(ACTIVE_ETFS),
             )
-        logger.info("event=flow_controls_ready primary=%s controls=%d", PRIMARY, len(CONTROLS))
+        logger.info(
+            "event=flow_controls_ready primary=%s controls=%d hold_rule=%s",
+            PRIMARY,
+            len(CONTROLS) + 1,
+            DYNAMIC_HOLD,
+        )
         logger.info("event=flow_retests_ready mode=quotes_only scope=equities")
         logger.info("event=flow_alerts_started mode=quotes_only strategy=%s", ACTIVE.key)
 

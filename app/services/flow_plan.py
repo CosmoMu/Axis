@@ -211,7 +211,9 @@ def _close(plan: dict, reason: str) -> str:
     return reason
 
 
-def step_plan(plan: dict, quote: OptionQuote, *, confirmed: bool) -> str | None:
+def step_plan(
+    plan: dict, quote: OptionQuote, *, confirmed: bool, keep_runner: bool = False
+) -> str | None:
     """Apply one matched book in time order. The caller sends any final alert."""
     if not plan["remaining"] or not 0 < quote.bid <= quote.ask < math.inf:
         return None
@@ -267,9 +269,11 @@ def step_plan(plan: dict, quote: OptionQuote, *, confirmed: bool) -> str | None:
     reduce_by = plan["remaining"] // 2 if plan["stage"] == 0 else 0
     if bid * units >= spent * Decimal("1.40"):
         plan["stage"] = 2
-        if plan["remaining"] - reduce_by == 1:
+        if plan["remaining"] - reduce_by > 1:
+            reduce_by += 1
+        elif not keep_runner:
             return _close(plan, "TP_FINAL")
-        reduce_by += 1
+        # In the dynamic plan TP2 can be a stop update only. Never sell the runner.
         sl = max(sl, spent * Decimal("1.20") / units, bid * Decimal("0.85"))
     elif plan["stage"] == 0:
         plan["stage"] = 1
@@ -277,5 +281,7 @@ def step_plan(plan: dict, quote: OptionQuote, *, confirmed: bool) -> str | None:
     else:
         return None
     plan.update(remaining=plan["remaining"] - reduce_by, sl=float(sl))
+    if keep_runner:
+        plan.update(trail_active=True, trail_sl=float(sl))
     _record(plan, f"TP{plan['stage']}", reduce_by, bid)
     return None

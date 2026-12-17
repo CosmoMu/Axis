@@ -11,12 +11,12 @@ from math import isfinite
 
 import discord
 
-from app.bot.flow_cards import _et
+from app.bot.flow_cards import _et, _price
 from app.integrations.flow_quotes import ETF_FUTURES
 from app.integrations.flow_spxw import MAX_DELTA_DIFFERENCE
-from app.services.flow import ETF_RULE, EXIT_LABELS, restore_signal
+from app.services.flow import DYNAMIC_HOLD, ETF_RULE, EXIT_LABELS, restore_signal
 from app.services.flow_plan import POLICIES
-from app.services.flow_strategy import _close
+from app.services.flow_strategy import Signal, _close
 from app.services.flow_universe import live_symbols
 
 # Channel strategies share the existing tracker ID and underlying minute bars.
@@ -145,6 +145,21 @@ def _premium(ask: float, qty: int) -> Decimal:
     return Decimal(str(ask)) * qty * 100
 
 
+def _last_exit(day: date) -> datetime | None:
+    close = _close(day)
+    return close - timedelta(minutes=2) if close else None
+
+
+def _limit_text(end: datetime | None) -> str:
+    return f"最晚 {end:%H:%M} ET 离场" if end else "最晚收盘前 2 分钟离场"
+
+
+def _continuation(trade: dict, signal: Signal) -> str:
+    test = "高于" if signal.direction == "CALL" else "低于"
+    boundary = _price(trade.get("breakout_level", signal.reference))
+    return f"期权买一高于均价，且标的 1 分钟收盘价{test} {boundary}"
+
+
 def spxw_line(item: dict, *, compact: bool = False) -> str:
     """Render the frozen Delta comparison without touching the original SPY plan."""
     if "spxw" not in item or item.get("proxy") or _shadow(item):
@@ -189,6 +204,7 @@ def spxw_line(item: dict, *, compact: bool = False) -> str:
 
 def _option_notice(trade: dict, strategy: str, closed: bool, shared: bool) -> discord.Embed:
     signal = restore_signal(trade)
+    dynamic = trade.get("hold_rule") == DYNAMIC_HOLD
     start = _et(datetime.fromisoformat(trade["entry_at"]))
     change = quote_change(trade) if closed else None
     price = trade["entry"]
@@ -257,16 +273,29 @@ def _option_notice(trade: dict, strategy: str, closed: bool, shared: bool) -> di
         for prefix in ("W1 · 开盘区间首破 · ", "W1 · 区间突破 · "):
             detail = detail.removeprefix(prefix)
     times = f"{start:%H:%M:%S} 卖一"
+    review = None
     if change is not None:
         times += f" → {end:%H:%M:%S} 买一"
-    else:
+    elif not dynamic:
         times += f" · 最长跟踪 {signal.max_minutes} 分钟"
+    elif not closed:
+        check = _et(signal.ts) + timedelta(minutes=signal.max_minutes)
+        cutoff = _last_exit(start.date())
+        if not cutoff or check < cutoff:
+            review = f"第 {signal.max_minutes} 分钟起每分钟复核"
+            times += f" · {check:%H:%M} 复核"
+        times += f" · {_limit_text(cutoff)}"
     if plan and not closed:
         if protected:
             summary += "（触及即提醒离场）"
         summary += f"\n期权 TP1 ${price * 1.2:.2f} · TP2 ${price * 1.4:.2f}"
         if protected:
-            summary += "\n浮盈达 10% 启动移动 SL · 最高买一 × 85%，只升不降"
+            trigger = "浮盈达 10% 或通过复核" if review else "浮盈达 10%"
+            summary += f"\n{trigger}启动移动 SL · 最高买一 × 85%，只升不降"
+        if review:
+            summary += f"\n{review}。{_continuation(trade, signal)} 才继续跟踪。"
+        if dynamic:
+            summary += "\nTP1 后取消限时，标的目标仅供参考。余仓跟踪移动 SL 和趋势。"
         if "total_target" in plan:
             if protected and plan.get("allow_add"):
                 summary += f"\n顺势加仓一次 · 合计目标 ${plan['total_target']:,.2f}"
@@ -282,6 +311,11 @@ def _option_notice(trade: dict, strategy: str, closed: bool, shared: bool) -> di
         detail += f"\n选约 · {trade['selection_note']}"
     if plan and closed:
         summary += f"\n参考均价 ${plan['basis']:.2f} · 最后 SL ${plan['sl']:.2f}"
+        if dynamic and trade["reason"] == "HOLD_WEAK":
+            if note := trade.get("hold_note"):
+                summary += f"\n复核未通过 · {note}"
+            else:
+                summary += f"\n继续跟踪需满足 · {_continuation(trade, signal)}"
     card.add_field(name=strategy, value=f"{summary}\n{detail}", inline=False)
     scope = "计划仅适用 SPY" if trade.get("spxw") else "仅行情提醒"
     card.set_footer(text=f"AXIS · {start:%m/%d} ET · {times} · {scope}")
@@ -325,6 +359,8 @@ def plan_card(trade: dict, event: dict, *, trend: bool, shared: bool) -> discord
     else:
         title = f"{action} · {trade['contract']}"
         change = f"计划减 {qty} 张" if qty else "仅上调 SL"
+        if not qty and trade.get("hold_rule") == DYNAMIC_HOLD:
+            change = "保留余仓 · 更新 SL"
         line = f"参考买一 **${event['price']:.2f}** · {change}"
         line += f"\n**SL → ${event['sl']:.2f}** · 计划余 {event['remaining']} 张"
     if reference := spxw_line(trade, compact=True):
@@ -343,6 +379,10 @@ def plan_card(trade: dict, event: dict, *, trend: bool, shared: bool) -> discord
         detail += " · SL 不低于参考均价"
     else:
         detail += " · SL 上移至参考均价"
+    if trade.get("hold_rule") == DYNAMIC_HOLD and action in ("TP1", "TP2"):
+        text = "余仓取消限时" if action == "TP1" else "保留尾仓"
+        detail += f"\n{text} · {_limit_text(_last_exit(stamp.date()))}"
+        detail += "\n触及 SL 或连续两根 1 分钟线收回突破位内，提醒离场。"
     if _multi(trade):
         detail += f"\n{stamp:%Y-%m-%d %H:%M:%S} ET"
     card.add_field(name=label, value=detail, inline=False)
@@ -380,6 +420,24 @@ def _replay_card(trade: dict, *, closed: bool) -> discord.Embed:
     assumption = "决策后下一分钟首笔成交 · 单边滑点 1%"
     card.set_footer(text=f"AXIS · {assumption} · 单边费用 $1 · 非实盘")
     return card
+
+
+def _tracking_status(trade: dict, signal: Signal, minute: datetime, end: datetime | None) -> str:
+    if trade.get("reason"):
+        return "等待离场报价"
+    review = signal.ts + timedelta(minutes=signal.max_minutes)
+    if trade.get("hold_rule") == DYNAMIC_HOLD:
+        stage = trade["plan"]["stage"]
+        if stage >= 1:
+            return "TP2 · 尾仓跟踪" if stage >= 2 else "TP1 · 余仓跟踪"
+        if trade.get("extended_at"):
+            return "已延长 · 每分钟复核"
+        if not end or review < end:
+            remaining = int((review - minute).total_seconds() // 60)
+            return f"{remaining} 分钟后复核" if remaining > 0 else "等待复核"
+    until = min(review, end) if end else review
+    remaining = max(0, int((until - minute).total_seconds() // 60))
+    return f"剩余 {remaining} 分钟"
 
 
 def tracking_card(day: date, state: dict, bars: dict, now: datetime, ids: dict) -> discord.Embed:
@@ -432,6 +490,7 @@ def tracking_card(day: date, state: dict, bars: dict, now: datetime, ids: dict) 
     if finished:
         card.description += "\n今日跟踪结束，收盘复盘见本频道。"
     compact: dict[str, list[str]] = {}
+    cutoff = _last_exit(day) if live else None
     for strategy, receipt, trade in live:
         if strategy != _MULTI and sum(other == receipt for _, other, _ in live) > 1:
             if strategy == _MOMENTUM:
@@ -444,13 +503,10 @@ def tracking_card(day: date, state: dict, bars: dict, now: datetime, ids: dict) 
         latest = bars.get(symbol)
         last = latest[-1].close if latest and _et(latest[-1].ts) == minute else None
         price = f"${last:,.2f}" if last is not None else "—"
-        end = _close(day)
-        until = signal.ts + timedelta(minutes=signal.max_minutes)
-        if end:
-            until = min(until, end - timedelta(minutes=2))
-        remaining = max(0, int((until - minute).total_seconds() // 60))
-        status = "等待离场报价" if trade.get("reason") else f"剩余 {remaining} 分钟"
-        line = f"标的 {price}　目标 ${signal.target:,.2f}　失效 ${signal.stop:,.2f}"
+        status = _tracking_status(trade, signal, minute, cutoff)
+        dynamic = trade.get("hold_rule") == DYNAMIC_HOLD
+        goal = "参考位" if dynamic and trade["plan"]["stage"] >= 1 else "目标"
+        line = f"标的 {price}　{goal} ${signal.target:,.2f}　失效 ${signal.stop:,.2f}"
         ref = f"{signal.ts:%H:%M} " + ("确认" if _multi(trade) else "触发")
         room = trade.get("entry_channel_id") or ids.get("channels", {}).get(TRACKER)
         if room:
@@ -461,6 +517,12 @@ def tracking_card(day: date, state: dict, bars: dict, now: datetime, ids: dict) 
             trailing = plan.get("trail_active")
             label_sl = "移动 SL" if trailing else "SL"
             ref += f"\n计划余 {plan['remaining']} 张 · {label_sl} ${plan['sl']:.2f}"
+            if dynamic and not trade.get("reason"):
+                ref += f" · 参考均价 ${plan['basis']:.2f}"
+                if plan["stage"] >= 1:
+                    ref += f"\n{_limit_text(cutoff)}"
+                elif trade.get("extended_at"):
+                    ref += f"\n续持要求 · {_continuation(trade, signal)}"
         if reference := spxw_line(trade, compact=True):
             ref += f"\n{reference}"
         card.add_field(

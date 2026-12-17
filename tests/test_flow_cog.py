@@ -131,7 +131,7 @@ async def test_sqlite_restart_same_signal_single_dashboard_and_close(monkeypatch
         assert posts[0][1].title.startswith("入场 · ")
         assert posts[0][1].fields[0].name == "开盘首破"
         assert posts[1][0] == flow.TRACKER and "跟踪中 **1**" in posts[1][1].description
-        assert "剩余 15 分钟" in posts[1][1].fields[0].name
+        assert "15 分钟后复核" in posts[1][1].fields[0].name
         assert posts[0][0] == flow.TRACKER and posts[0][2].startswith(b"\x89PNG")
         await restart().tick(now)
         assert len(posts) == 4

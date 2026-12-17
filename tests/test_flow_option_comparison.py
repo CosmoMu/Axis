@@ -125,6 +125,40 @@ def test_new_control_has_no_missing_penalty_for_an_earlier_risk20_entry():
     assert "受限加仓＋提前移动＋两根确认 20% · 配对 0 · 跟踪中 0 · 缺数据 1" in result
 
 
+def test_dynamic_holds_compare_fixed_risk30_separately_and_keep_last_runner():
+    legacy = trade()
+    legacy["plan"]["policy"] = "risk30"
+    live = trade()
+    live.update(
+        hold_rule="dynamic_v1",
+        entry=2,
+        plan=plan("risk30", 2, 2),
+        exit_at=stamp(60),
+        exit=3,
+        comparisons={"risk30": dict(plan=plan("risk30", 2, 2), exit_at=stamp(15), exit=2.20)},
+    )
+    live["plan"].update(
+        remaining=1,
+        events=[
+            dict(action="TP1", qty=1, remaining=1, at=stamp(22), price=2.40),
+            dict(action="TP2", qty=0, remaining=1, at=stamp(37), price=2.80),
+        ],
+    )
+    pending = deepcopy(live)
+    del pending["exit_at"], pending["exit"]
+    missing = deepcopy(live)
+    del missing["comparisons"]["risk30"]
+    result = report.summarize([(DAY, book(legacy, live, pending, missing))])
+    old, dynamic = result.split("正式方案 · 动态续持 · 15 分钟复核")
+    assert "1 个入场日 · 1 笔" in old and old.count(" · 配对 ") == 10
+    assert "原方案最长 15 分钟" not in old
+    assert "1 个入场日 · 3 笔" in dynamic and dynamic.count(" · 配对 ") == 11
+    assert "原方案最长 15 分钟 · 配对 1 · 跟踪中 1 · 缺数据 1" in dynamic
+    # TP2 did not sell the runner. Charge commission for entry, TP1 and final exit only.
+    assert "估算佣金 3.30 · 扣佣后 +136.70" in dynamic
+    assert "对照减正式 -100.00 · 扣佣后差额 -99.30" in dynamic
+
+
 def test_dedup_shared_receipt_isolate_legacy_private_and_deleted():
     t = trade()
     state = book(t, trade(), trade(), trade(), dict(trade(), proxy=True), {"entry": 9})

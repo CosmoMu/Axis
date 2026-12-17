@@ -17,7 +17,7 @@ from app.bot.flow_delivery import (
     trend_daily_card,
     trend_trade_card,
 )
-from app.services.flow import signal_data
+from app.services.flow import DYNAMIC_HOLD, signal_data
 from app.services.flow_plan import premium_targets, start_plan
 from app.services.flow_strategy import Signal
 from app.services.trading_calendar import ET
@@ -57,6 +57,109 @@ def priced(**changes):
         net=48.00,
     )
     return {**trade, **changes}
+
+
+def dynamic_sample():
+    return dict(
+        sample(),
+        plan=start_plan(2, targets=premium_targets(), policy="risk30"),
+        hold_rule=DYNAMIC_HOLD,
+        breakout_level=100.505,
+    )
+
+
+@pytest.mark.parametrize("render", [trade_card, trend_trade_card])
+def test_dynamic_entry_and_exit_explain_review_and_preserve_original_receipt(render):
+    trade = dynamic_sample()
+    original = render(trade)
+    assert "10:55 复核" in original.footer.text and "最晚 15:58 ET" in original.footer.text
+    assert "最长跟踪" not in original.footer.text
+    assert "第 15 分钟起每分钟复核" in original.fields[0].value
+    assert "浮盈达 10% 或通过复核启动移动 SL" in original.fields[0].value
+    assert "期权买一高于均价" in original.fields[0].value
+    assert "收盘价高于 $100.505" in original.fields[0].value
+    assert "TP1 后取消限时" in original.fields[0].value
+    trade["plan"].update(basis=2.1, can_add=False, sl=2.02, stage=1, trail_active=True)
+    trade["extended_at"] = (STAMP + timedelta(minutes=15)).isoformat()
+    trade.update(reason="REVERSAL", exit=2.11, exit_at=(STAMP + timedelta(minutes=41)).isoformat())
+    assert render(trade).to_dict() == original.to_dict()
+    end = render(trade, closed=True)
+    assert "连续两根" in end.description and "11:21" in end.description
+    assert "最长跟踪" not in end.footer.text
+
+
+def test_dynamic_put_weak_or_missing_review_quote():
+    trade = dynamic_sample()
+    trade["signal"].update(direction="PUT")
+    trade.update(
+        contract="AMD 12/18 100P",
+        reason="HOLD_WEAK",
+        exit=2,
+        exit_at=(STAMP + timedelta(minutes=15)).isoformat(),
+    )
+    end = trade_card(trade, closed=True)
+    assert "收盘价低于 $100.505" in end.fields[0].value
+    assert "续持条件" in end.description
+    trade["hold_note"] = "买一未高于持仓均价，收盘未守住突破位"
+    reason = trade_card(trade, closed=True)
+    assert trade["hold_note"] in reason.fields[0].value
+    assert "继续跟踪需满足" not in reason.fields[0].value
+    trade.pop("exit")
+    trade.pop("exit_at")
+    trade.update(reason="HOLD_DATA", unpriced=True)
+    incomplete = trade_card(trade, closed=True)
+    assert "缺报价" in incomplete.title and "不计涨跌" in incomplete.description
+    assert "最长跟踪" not in incomplete.footer.text
+
+
+def test_dynamic_tracker_transitions_and_tp_announcements():
+    trade = dynamic_sample()
+    state = dict(trades=[trade], receipts={"entry0": 123})
+
+    def track(n):
+        return tracking_card(DAY, state, {}, STAMP + timedelta(minutes=n), {}).fields[0]
+
+    assert "15 分钟后复核" in track(0).name
+    assert "等待复核" in track(15).name
+    trade["extended_at"] = (STAMP + timedelta(minutes=15)).isoformat()
+    assert "已延长" in track(16).name and "参考均价 $2.00" in track(16).value
+    assert "收盘价高于 $100.505" in track(16).value
+    for stage, label in ((1, "余仓跟踪"), (2, "尾仓跟踪")):
+        trade["plan"].update(stage=stage, trail_active=True, sl=2.10, remaining=1)
+        field = track(25)
+        assert label in field.name and "参考位 $102.50" in field.value
+        assert "目标" not in field.value and "移动 SL $2.10" in field.value
+        assert "最晚 15:58 ET" in field.value
+        event = dict(
+            action=f"TP{stage}",
+            qty=2 - stage,
+            remaining=1,
+            price=2.5,
+            basis=2,
+            sl=2.1,
+            at=STAMP.isoformat(),
+        )
+        notice = plan_card(trade, event, trend=True, shared=False)
+        detail = notice.fields[0].value
+        assert "最晚 15:58 ET" in detail and "连续两根" in detail
+        assert ("余仓取消限时" if stage == 1 else "保留尾仓") in detail
+        if stage == 2:
+            assert "计划减" not in notice.description and "保留余仓" in notice.description
+    trade["reason"] = "TRAIL_SL"
+    assert "等待离场报价" in track(27).name
+
+
+def test_dynamic_early_close_takes_priority_over_review():
+    when = datetime(2026, 11, 27, 12, 50, tzinfo=ET)
+    trade = dynamic_sample()
+    trade["signal"].update(ts=when.isoformat())
+    trade["entry_at"] = when.isoformat()
+    entry = trade_card(trade)
+    assert "最晚 12:58 ET" in entry.footer.text and "复核" not in str(entry.to_dict())
+    trade["plan"].update(stage=1)
+    state = dict(trades=[trade], receipts={"entry0": 123})
+    field = tracking_card(when.date(), state, {}, when + timedelta(minutes=1), {}).fields[0]
+    assert "余仓跟踪" in field.name and "最晚 12:58 ET" in field.value
 
 
 @pytest.mark.parametrize("render", [trade_card, trend_trade_card])

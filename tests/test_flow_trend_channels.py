@@ -124,7 +124,7 @@ async def test_control_exits_survive_restart_without_extra_posts_or_duplicate_bo
 
     entry = await poll(0, 3.70, 3.74)
     assert entry["plan"]["policy"] == PRIMARY and not entry["plan"]["allow_add"]
-    assert set(entry["comparisons"]) == set(CONTROLS)
+    assert set(entry["comparisons"]) == set(CONTROLS) | {"risk30"}
     assert entry["breakout_level"] == 100.3
     confirm_breakout(bars)
     added = await poll(60, 4.10, 4.11)

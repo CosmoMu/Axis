@@ -48,6 +48,7 @@ from app.services.flow_strategy import (
     exit_check,
 )
 from app.services.flow_universe import live_symbols
+from app.services.flow_watch import PARTIAL_AT
 from app.services.flow_weighted import (
     ACTIVE,
     MIN_BREAKOUT_VOLUME,
@@ -62,6 +63,7 @@ logger = logging.getLogger(__name__)
 RULE = "trend"
 LIVE_ETFS = ("QQQ", "SPY")
 ETF_RULE = "etf_531_v1"
+DYNAMIC_HOLD = "dynamic_v1"
 MINUTE = timedelta(minutes=1)
 PROXY_MINUTES = 15
 ROUND_TRIP_FEE = 2.0
@@ -70,6 +72,8 @@ EXIT_LABELS = {
     "TP": "标的触及目标",
     "SL": "标的触及失效位",
     "TIME": "达到跟踪时限",
+    "HOLD_WEAK": "续持条件未满足",
+    "HOLD_DATA": "续持检查缺少有效行情",
     "PREMIUM_SL": "期权买一触及 SL",
     "TRAIL_SL": "期权买一触及移动 SL",
     "REVERSAL": "连续两根分钟线收回突破位内",
@@ -268,7 +272,96 @@ def _start_comparisons(trade: dict, targets: PremiumTargets, series: list[Bar]) 
         trade["breakout_level"] = (
             max(b.high for b in prior) if direction == "CALL" else min(b.low for b in prior)
         )
+    if trade.get("hold_rule") == DYNAMIC_HOLD:
+        # Same contract, size, risk and timestamps; only the hold/runner rule differs.
+        controls[PRIMARY] = {"plan": start_plan(trade["entry"], targets=targets, policy=PRIMARY)}
     trade["comparisons"] = controls
+
+
+def _dynamic_trigger(
+    trade: dict,
+    signal: Signal,
+    recent: list[Bar],
+    minute: datetime,
+    close: datetime,
+    poll_second: int,
+) -> tuple[str, datetime] | None:
+    """Replay closed bars only. A missed conditional checkpoint cannot be priced later."""
+    cutoff = close - 2 * MINUTE
+    plan = trade["plan"]
+    runner_at = next(
+        (datetime.fromisoformat(e["at"]) for e in plan["events"] if e["action"] in ("TP1", "TP2")),
+        None,
+    )
+    review = signal.ts + signal.max_minutes * MINUTE
+    if trade.get("hold_checked"):
+        review = datetime.fromisoformat(trade["hold_checked"]) + MINUTE
+    missed = not plan["stage"] and review < minute and review < cutoff
+    last = review if missed else min(minute, cutoff)
+    edge = trade.get("breakout_level", signal.reference)
+    direction = 1 if signal.direction == "CALL" else -1
+    previous = None
+    for bar in recent:
+        if bar.ts <= signal.ts:
+            continue
+        if bar.ts > last:
+            break
+        runner = runner_at is not None and bar.ts > runner_at
+        result = exit_check(signal, bar)
+        if result and (result[1] == "SL" or (result[1] == "TP" and not runner)):
+            return result[1], bar.ts
+        if runner and direction * (bar.close - edge) < 0:
+            if previous == bar.ts - MINUTE:
+                return "REVERSAL", bar.ts
+            previous = bar.ts
+    if missed:
+        return "HOLD_DATA", review
+    if minute >= cutoff:
+        return "CLOSE", cutoff
+    if (
+        not plan["stage"]
+        and minute == review
+        and poll_second >= PARTIAL_AT
+        and (not recent or recent[-1].ts != minute)
+    ):
+        return "HOLD_DATA", minute
+    return None
+
+
+def _review_hold(trade: dict, quote: OptionQuote, recent: list[Bar]) -> str | None:
+    """One decision per completed minute; intraminute SL and TP stay quote-driven."""
+    minute = quote.timestamp.replace(second=0, microsecond=0)
+    signal = restore_signal(trade)
+    plan = trade["plan"]
+    if (
+        plan["stage"]
+        or minute < signal.ts + signal.max_minutes * MINUTE
+        or trade.get("hold_checked") == minute.isoformat()
+    ):
+        return None
+    if not recent or recent[-1].ts != minute:
+        # Allow late minute bars on the next poll, without deferring a price stop.
+        return None
+    direction = 1 if signal.direction == "CALL" else -1
+    edge = trade.get("breakout_level", signal.reference)
+    units = Decimal(100 * (plan["qty"] + plan["added_qty"]))
+    failures = []
+    if Decimal(str(quote.bid)) * units <= Decimal(str(plan["spent"])):
+        failures.append("买一未高于持仓均价")
+    if direction * (recent[-1].close - edge) <= 0:
+        failures.append("收盘未守住突破位")
+    if failures:
+        trade["hold_note"] = "，".join(failures)
+        return "HOLD_WEAK"
+    # The first extension arms the same 15% trailing protection even below +10%.
+    trail = float(Decimal(str(plan["peak"])) * Decimal("0.85"))
+    stop = max(plan["sl"], trail)
+    plan.update(can_add=False, trail_active=True, sl=stop, trail_sl=stop)
+    if quote.bid <= stop:
+        return "TRAIL_SL"
+    trade.setdefault("extended_at", quote.timestamp.isoformat())
+    trade["hold_checked"] = minute.isoformat()
+    return None
 
 
 def _due(
@@ -279,9 +372,14 @@ def _due(
     close: datetime,
     strict: bool,
     edge: float | None,
+    *,
+    poll_second: int = 0,
 ) -> bool:
     """Latch each exit before requesting the book. Never price a missed minute later."""
-    if "reason" not in leg:
+    if "reason" not in leg and leg.get("hold_rule") == DYNAMIC_HOLD:
+        if result := _dynamic_trigger(leg, signal, recent, minute, close, poll_second):
+            leg.update(reason=result[0], trigger=result[1].isoformat())
+    elif "reason" not in leg:
         previous = None
         for bar in recent:
             if bar.ts <= signal.ts:
@@ -314,11 +412,16 @@ def _observe(
     quote: OptionQuote,
     confirmed: bool,
     quotes_only: bool,
+    *,
+    recent: list[Bar] | None = None,
 ) -> None:
     if "reason" not in leg:
         if quote.timestamp <= datetime.fromisoformat(trade["entry_at"]):
             return
-        reason = step_plan(leg["plan"], quote, confirmed=confirmed)
+        dynamic = leg.get("hold_rule") == DYNAMIC_HOLD
+        reason = step_plan(leg["plan"], quote, confirmed=confirmed, keep_runner=dynamic)
+        if dynamic and not reason:
+            reason = _review_hold(leg, quote, recent or [])
         if not reason:
             return
         leg.update(reason=reason, trigger=quote.timestamp.isoformat())
@@ -440,7 +543,9 @@ async def advance(
         active = []
         if (
             _open(trade)
-            and _due(trade, signal, recent, minute, close, strict_book, None)
+            and _due(
+                trade, signal, recent, minute, close, strict_book, None, poll_second=now.second
+            )
             and (
                 "reason" in trade
                 or (budgeted and trade.get("plan") and not trade.get("missed_entry"))
@@ -491,7 +596,7 @@ async def advance(
             )
             for leg in active:
                 if leg is trade:
-                    _observe(leg, trade, quote, confirmed, quotes_only)
+                    _observe(leg, trade, quote, confirmed, quotes_only, recent=recent)
                 else:
                     try:
                         if _review_drawdown(leg, trade, quote, signal, recent, plan, close):
@@ -676,7 +781,15 @@ async def scan_entries(
             continue
         if budgeted:
             try:
-                trade = budget_trade(signal, quote, targets, series, rvol, context)
+                trade = budget_trade(
+                    signal,
+                    quote,
+                    targets,
+                    series,
+                    rvol,
+                    context,
+                    dynamic=not (shadow or etf_shadow),
+                )
             except ValueError:
                 _skip(skip_log, "无符合预算与行情要求的合约")
                 continue
@@ -718,6 +831,8 @@ def budget_trade(
     series: list[Bar],
     rvol: float,
     context: dict | None,
+    *,
+    dynamic: bool = True,
 ) -> dict:
     """A screened option book starts the same risk plan for all production strategies."""
     trade = _entry(signal, quote)
@@ -730,6 +845,8 @@ def budget_trade(
     )
     if context:
         trade["opening"] = context
+    if dynamic:
+        trade["hold_rule"] = DYNAMIC_HOLD
     try:
         _start_comparisons(trade, targets, series)
     except Exception as exc:
