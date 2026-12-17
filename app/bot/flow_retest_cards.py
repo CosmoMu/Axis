@@ -109,7 +109,7 @@ async def publish_retests(
     groups = {}
     for book in (state, trend or {}):
         for item in book.get("retests", []):
-            if item["symbol"] in EQUITIES or item["symbol"] == "GLD":
+            if item["symbol"] in EQUITIES:
                 groups.setdefault(marker(item), []).append((book, item))
 
     receipts = state.get("receipts", {})
@@ -132,5 +132,4 @@ async def publish_retests(
         slot = f"armed_{_price(item['pivot'])}" if status == "armed" else status
         if receipts.get(key + "_slot") == slot:
             continue
-        room = "flow_market" if item["symbol"] == "GLD" else "flow_radar"
-        await send(room, key, retest_card(item), slot=slot, silent=editing)
+        await send("flow_radar", key, retest_card(item), slot=slot, silent=editing)

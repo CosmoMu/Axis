@@ -60,6 +60,7 @@ async def test_durable_single_board_including_updated_charts_and_transitions(mon
         cog = flow.FlowCog(None, None, {}, feed, opening_enabled=True)
         state = json.loads(json.dumps(state))
         cog._opening_context({"SPY": rising[:n], "QQQ": series(n), "GLD": series(n)}, now)
+        assert "GLD" not in cog._opening
         await cog._opening_board(state, guild, now)
     # The 10:05 first leg edits the same card. Only the confirmed 10:10 pair notifies.
     assert [c[0] for c in calls] == [None, 99, 99, 99, 99, None]

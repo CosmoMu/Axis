@@ -13,8 +13,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from app.integrations.flow_quotes import SYMBOLS, contract_code  # noqa: E402
+from app.integrations.flow_quotes import contract_code  # noqa: E402
 from app.services.flow_strategy import Bar, compare, replay  # noqa: E402
+from app.services.flow_universe import ACTIVE_SYMBOLS  # noqa: E402
 from app.services.trading_calendar import ET  # noqa: E402
 
 DATA = ROOT / "var/flow"
@@ -138,7 +139,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--options", action="store_true")
     args = parser.parse_args()
-    data = {s: load(s) for s in SYMBOLS}
+    data = {s: load(s) for s in ACTIVE_SYMBOLS}
     report = compare(data)
     if min(report["complete_by_symbol"].values()) != report["sessions"]:
         raise ValueError("Incomplete underlying coverage")

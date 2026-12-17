@@ -14,6 +14,7 @@ from threading import BoundedSemaphore
 from typing import TYPE_CHECKING
 
 from app.services.flow_strategy import Bar, Signal
+from app.services.flow_universe import ACTIVE_SYMBOLS
 from app.services.flow_weighted import Candidate, Plan, _features
 from app.services.trading_calendar import ET
 
@@ -89,6 +90,8 @@ def _read_watches(directory: Path, now: datetime):
                 elif row["kind"] != "held" or at < minute:
                     continue
                 for book in row["books"]:
+                    if not isinstance(book, dict) or book.get("symbol") not in ACTIVE_SYMBOLS:
+                        continue
                     code = book["code"]
                     stamp = datetime.fromisoformat(book["timestamp"])
                     received = book.get("received_at")
@@ -158,6 +161,8 @@ class FlowJournal:
         """Save each newly observed minute once, including late retry coverage."""
         new = {}
         for symbol, series in fresh.items():
+            if symbol not in ACTIVE_SYMBOLS:
+                continue
             last = self._last_bar.get(symbol)
             if not last or series[-1].ts > last:
                 new[symbol] = tuple(b for b in series if not last or b.ts > last)
@@ -187,7 +192,9 @@ class FlowJournal:
         opening: dict | None = None,
         breakout: dict | None = None,
     ) -> None:
-        observed = tuple(books or ())
+        if symbol not in ACTIVE_SYMBOLS:
+            return
+        observed = tuple(book for book in books or () if book.symbol == symbol)
         self._enqueue(
             now,
             "candidate",

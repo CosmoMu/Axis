@@ -110,6 +110,7 @@ def test_daily_keeps_etf_outcomes_separate_from_option_stats_and_rows():
     assert "上涨 1 笔 · 下跌 1 笔 · 持平 0 笔" in card.description
     assert card.to_dict()["fields"][:-1] == baseline.to_dict()["fields"]
     index, stocks, coverage, summary = card.fields
+    assert index.name == "🧭 ETF 期权"
     assert "GLD 12/18 100C" in index.value and "$2.00 → $2.50 · +25.00%" in index.value
     assert "AMD 12/18 100P" in stocks.value and "$2.00 → $1.50 · -25.00%" in stocks.value
     assert "未定价 1 笔" in coverage.value

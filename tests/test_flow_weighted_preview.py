@@ -201,7 +201,8 @@ async def test_batch_preview_is_offline_and_keeps_both_option_examples(
     assert set(batch_cards) == {"flow_market", "flow_radar", TRACKER}
     market, _ = batch_cards["flow_market"]["market"]
     assert "5 / 15 / 60" in market.description
-    assert any("GLD" in field.name and "60 分" in field.value for field in market.fields)
+    assert any("SPY" in field.name and "60 分" in field.value for field in market.fields)
+    assert "GLD" not in str(market.to_dict())
     tracker = batch_cards[TRACKER]
     assert set(tracker) == {"etf", "stock", "results"}
     assert tracker["etf"][1] == b"GLD" and "GLD" in tracker["etf"][0].title

@@ -9,7 +9,6 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import datetime, timedelta
 
-from app.integrations.flow_quotes import SYMBOLS
 from app.services.flow_strategy import (
     COOLDOWN_MINUTES,
     MAX_LOSSES,
@@ -21,6 +20,7 @@ from app.services.flow_strategy import (
     _sessions,
     exit_check,
 )
+from app.services.flow_universe import ACTIVE_SYMBOLS
 from app.services.flow_weighted import ACTIVE, FAMILIES, candidates
 from app.services.trading_calendar import ET
 
@@ -183,7 +183,7 @@ def observe(state: dict, bars: dict[str, list[Bar]], now: datetime, close: datet
     if shadow["finished"] or shadow["date"] != now.date().isoformat():
         return
     for symbol, series in bars.items():
-        if symbol not in SYMBOLS or not series or _local(series[-1].ts) != minute:
+        if symbol not in ACTIVE_SYMBOLS or not series or _local(series[-1].ts) != minute:
             continue
         seen = shadow["seen"].get(symbol)
         if seen and datetime.fromisoformat(seen) >= minute:

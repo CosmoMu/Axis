@@ -64,7 +64,7 @@ def test_tracker_uses_current_underlying_only_and_links_entry():
     original = tracking_card(NOW.date(), state, bars, NOW, IDS)
     assert "/1/8888/321" in original.fields[0].value
     assert "PRIVATE" not in str(card.to_dict())
-    assert "行情 1/8" in card.description
+    assert "行情 1/7" in card.description and "GLD" not in card.description
     stale = tracking_card(NOW.date(), state, bars, NOW + MINUTE, IDS)
     assert "标的 —" in stale.fields[0].value and "$100.20" not in stale.fields[0].value
     trade["reason"] = "TIME"

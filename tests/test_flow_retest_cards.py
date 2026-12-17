@@ -85,17 +85,22 @@ async def test_dual_ledger_one_message_restart_and_receipt_specific_confirmation
 
 
 @pytest.mark.asyncio
-async def test_different_levels_are_distinct_and_gold_uses_market_room():
+async def test_different_levels_are_distinct_and_gold_is_not_sent_or_edited():
     state = {"retests": [SETUP.copy(), dict(SETUP, level=327.7749), dict(SETUP, symbol="GLD")]}
     send = _sender(state)
     await publish_retests(state, None, send, AT)
-    assert [c.args[0] for c in send.await_args_list] == ["flow_radar", "flow_radar", "flow_market"]
-    assert len({c.args[1] for c in send.await_args_list}) == 3
+    assert [c.args[0] for c in send.await_args_list] == ["flow_radar", "flow_radar"]
+    assert len({c.args[1] for c in send.await_args_list}) == 2
+    gold = state["retests"][-1]
+    state["receipts"][marker(gold)] = 303
+    gold["status"] = "failed"
+    await publish_retests(state, None, send, AT + MINUTE)
+    assert send.await_count == 2
 
 
 @pytest.mark.asyncio
 async def test_no_late_new_post_after_delay_or_failed_initial_delivery_and_no_recreation():
-    state = {"retests": [SETUP.copy(), dict(SETUP, symbol="GLD")]}
+    state = {"retests": [SETUP.copy(), dict(SETUP, symbol="AMD")]}
     clock = iter([AT + timedelta(seconds=59), AT + MINUTE])
     send = AsyncMock()  # No receipt on failure.
     await publish_retests(state, None, send, lambda: next(clock))
@@ -103,7 +108,7 @@ async def test_no_late_new_post_after_delay_or_failed_initial_delivery_and_no_re
     send.assert_awaited_once()
     assert send.await_args.args[0] == "flow_radar"
 
-    # With receipts, a failed AAPL setup is edited once and a deleted GLD card stays gone.
+    # With receipts, a failed AAPL setup is edited once and a deleted AMD card stays gone.
     state["receipts"] = {marker(SETUP): 100, marker(state["retests"][1]): "deleted"}
     send = _sender(state)
     for item in state["retests"]:

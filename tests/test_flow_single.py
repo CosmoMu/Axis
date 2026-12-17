@@ -325,9 +325,12 @@ def test_forward_combines_simultaneous_marked_losses_without_inventing_history()
     assert table["dual"]["marked_drawdown"] is None
 
 
-def test_late_bars_never_repair_a_missing_poll(tmp_path):
-    file = tmp_path / f"{TS.date()}.jsonl"
-    at = TS.replace(hour=9, minute=51)
+@pytest.mark.parametrize("day,expected_symbols", [(10, 8), (17, 7)])
+def test_late_bars_never_repair_a_missing_poll(tmp_path, day, expected_symbols):
+    at = TS.replace(day=day, hour=9, minute=51)
+    symbols = p.coverage_symbols(at.date())
+    assert len(symbols) == expected_symbols
+    file = tmp_path / f"{at.date()}.jsonl"
     close = at.replace(hour=16)
     periods = int((close - at) / p.MIN)
     data = []
@@ -345,7 +348,7 @@ def test_late_bars_never_repair_a_missing_poll(tmp_path):
                     at=dt.isoformat(),
                     kind="bars",
                     watch_limit=300,
-                    series=dict.fromkeys(p.SYMBOLS, records),
+                    series=dict.fromkeys(symbols, records),
                 )
             )
         )

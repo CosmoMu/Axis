@@ -496,7 +496,7 @@ async def test_late_retest_render_never_posts_a_stale_entry(desk, monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("both", [False, True])
-@pytest.mark.parametrize("symbol", ["AMD", "SPY", "GLD", "QQQ"])
+@pytest.mark.parametrize("symbol", ["AMD", "SPY", "QQQ"])
 async def test_trend_distinct_ledger_retry_close_and_restart(desk, both, symbol):
     room = flow.TRACKER
     d = desk

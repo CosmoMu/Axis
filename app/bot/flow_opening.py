@@ -9,9 +9,9 @@ import discord
 from PIL import Image, ImageDraw
 
 from app.bot.flow_chart import _font
+from app.services.flow_universe import ACTIVE_ETFS
 from app.services.trading_calendar import ET
 
-_SYMBOLS = ("SPY", "QQQ", "GLD")
 _MISSING = "缺少当日完整行情"
 _BG, _GRID, _WHITE, _GREY = "#081211", "#233431", "#f3faf8", "#abc0bb"
 _MINT, _UP, _DOWN, _GOLD = "#86e6c8", "#56e6ac", "#ff8585", "#ffd180"
@@ -24,7 +24,7 @@ def _asof(snapshot: dict) -> datetime:
 
 def _current(snapshots: dict[str, dict]) -> tuple[datetime | None, dict[str, dict]]:
     # Do not present an older quote as current under the shared timestamp.
-    data = {s: snapshots[s] for s in _SYMBOLS if snapshots.get(s)}
+    data = {s: snapshots[s] for s in ACTIVE_ETFS if snapshots.get(s)}
     latest = max(map(_asof, data.values()), default=None)
     return latest, {s: snap for s, snap in data.items() if _asof(snap) == latest}
 
@@ -119,7 +119,7 @@ def opening_card(snapshots: dict[str, dict], *, replay: bool = False) -> discord
         description=("**历史回放** · " if replay else "") + f"{phase}　{stamp}",
         color=0x86E6C8,
     )
-    for symbol in _SYMBOLS:
+    for symbol in ACTIVE_ETFS:
         snap = data.get(symbol)
         if not snap:
             card.add_field(name=symbol, value=_MISSING, inline=False)
@@ -286,7 +286,10 @@ def _draw_panel(draw: ImageDraw.ImageDraw, y: int, symbol: str, snap: dict) -> N
 def opening_chart(snapshots: dict[str, dict], *, replay: bool = False) -> bytes:
     """Render up to the last 30 completed five-minute bars per instrument."""
     at, data = _current(snapshots)
-    image = Image.new("RGB", (920, 1434), _BG)
+    header, panel, footer = 91, 423, 74
+    bottom = header + panel * len(ACTIVE_ETFS)
+    baseline = bottom + footer // 2
+    image = Image.new("RGB", (920, bottom + footer), _BG)
     draw = ImageDraw.Draw(image)
     _number(draw, 30, 47, "AXIS", 44, _MINT)
     _label(draw, 166, 47, "5 分钟", "5 MIN", 32, _WHITE)
@@ -294,17 +297,17 @@ def opening_chart(snapshots: dict[str, dict], *, replay: bool = False) -> bytes:
         _label(draw, 485, 47, "历史回放", "REPLAY", 30, _GOLD, "rm")
     if at:
         _number(draw, 890, 47, f"{at:%Y-%m-%d   %H:%M} ET", 33, _WHITE, "rm")
-    for i, symbol in enumerate(_SYMBOLS):
-        top = 91 + i * 423
+    for i, symbol in enumerate(ACTIVE_ETFS):
+        top = header + i * panel
         draw.line((30, top, 890, top), _GRID, 3)
         _draw_panel(draw, top, symbol, data.get(symbol, {}))
-    draw.line((30, 1360, 890, 1360), _GRID, 3)
+    draw.line((30, bottom, 890, bottom), _GRID, 3)
     if at and at.hour < 10:
-        _label(draw, 30, 1397, "首根区间 09:30–09:35", "K1 09:30–09:35", 29, _MINT)
+        _label(draw, 30, baseline, "首根区间 09:30–09:35", "K1 09:30–09:35", 29, _MINT)
     else:
-        _label(draw, 30, 1397, "开盘区间 09:30–10:00", "Opening 09:30–10:00", 29, _MINT)
-    _label(draw, 453, 1397, "缺口与中点", "Gap / Mid", 29, _GOLD, "mm")
-    _label(draw, 890, 1397, "▲ ▼  图外价位", "Arrows: off scale", 29, _GREY, "rm")
+        _label(draw, 30, baseline, "开盘区间 09:30–10:00", "Opening 09:30–10:00", 29, _MINT)
+    _label(draw, 453, baseline, "缺口与中点", "Gap / Mid", 29, _GOLD, "mm")
+    _label(draw, 890, baseline, "▲ ▼  图外价位", "Arrows: off scale", 29, _GREY, "rm")
     output = BytesIO()
     image.save(output, format="PNG")
     return output.getvalue()

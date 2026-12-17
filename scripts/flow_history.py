@@ -23,6 +23,7 @@ from dotenv import dotenv_values
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from app.integrations.flow_quotes import SYMBOLS  # noqa: E402
+from app.services.flow_universe import ACTIVE_SYMBOLS  # noqa: E402
 
 ET = ZoneInfo("America/New_York")
 
@@ -105,7 +106,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--end", type=date.fromisoformat, required=True)
     parser.add_argument("--sessions", type=int, default=90)
-    parser.add_argument("--symbols", choices=SYMBOLS, nargs="+", default=SYMBOLS)
+    parser.add_argument("--symbols", choices=SYMBOLS, nargs="+", default=ACTIVE_SYMBOLS)
     args = parser.parse_args()
     expected = expected_times(args.end, args.sessions)
     symbols = tuple(dict.fromkeys(args.symbols))

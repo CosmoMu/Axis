@@ -231,6 +231,26 @@ async def test_restart_reuses_held_and_sampled_books_until_original_deadline(des
 
 
 @pytest.mark.asyncio
+async def test_restart_skips_retired_gold_without_rewriting_history(desk):
+    request = desk.ctx.get_market_snapshot
+    request.return_value = _ok(_book(THIN, 1.01, size=1))
+    await _poll(desk, {}, _bars(), TREND)
+    _, candidate = _records(desk)
+    candidate["symbol"] = "GLD"
+    candidate["books"][0].update(code="US.GLD261218C336000", symbol="GLD")
+    with desk.path.open("a") as file:
+        file.write(json.dumps(candidate) + "\n")
+    _restart(desk)
+    desk.now += MINUTE
+    request.return_value = _ok()
+    await desk.feed.sample_shadow(desk.now)
+    request.assert_called_with([THIN])
+    *_, old, sample = _records(desk)
+    assert old == candidate
+    assert sample["requested"] == [THIN]
+
+
+@pytest.mark.asyncio
 async def test_restart_ignores_damaged_or_future_rows_and_never_exposes_data(desk, caplog):
     request = desk.ctx.get_market_snapshot
     request.return_value = _ok(_book(THIN, 1.01, size=1))

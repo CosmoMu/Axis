@@ -21,11 +21,12 @@ from app.integrations.massive_market_data import MarketDataProviderError, massiv
 from app.integrations.moomoo_market_data import _quote_time, moomoo_option_code
 from app.services.flow_journal import FlowJournal
 from app.services.flow_opening import previous_session
-from app.services.flow_opening_rules import ETFS
 from app.services.flow_strategy import Bar, Signal
+from app.services.flow_universe import ACTIVE_ETFS, ACTIVE_SYMBOLS
 from app.services.trading_calendar import ET, TradingCalendarService
 
-SYMBOLS = ("SPY", "QQQ", "NVDA", "AMD", "TSLA", "AAPL", "MSFT", "GLD")
+# The historical parser also accepts retired tickers. Live reads use ACTIVE_SYMBOLS.
+SYMBOLS = (*ACTIVE_SYMBOLS, "GLD")
 # SPXW is a separate read-only comparison. It never joins the signal universe.
 ETF_FUTURES = {"SPY": "MES / ES", "QQQ": "MNQ / NQ", "GLD": "MGC / GC"}
 MAX_ENTRY_SPREAD = Decimal("0.08")
@@ -520,7 +521,7 @@ class FlowQuotes:
             if end != self._bar_minute:
                 self._bars.clear()
                 self._bar_minute, self._retry_at = end, 0.0
-            if len(self._bars) < len(SYMBOLS) and monotonic() >= self._retry_at:
+            if len(self._bars) < len(ACTIVE_SYMBOLS) and monotonic() >= self._retry_at:
                 self._retry_at = monotonic() + 5
                 try:
                     self._fetch_missing(end)
@@ -533,7 +534,7 @@ class FlowQuotes:
         sdk = self._sdk
         if not self._subscribed:
             status, _ = context.subscribe(
-                [f"US.{s}" for s in SYMBOLS],
+                [f"US.{s}" for s in ACTIVE_SYMBOLS],
                 [sdk.SubType.K_1M],
                 subscribe_push=False,
                 session=sdk.Session.RTH,
@@ -543,13 +544,15 @@ class FlowQuotes:
                 return
             self._subscribed = True
         errors = 0
-        for symbol in SYMBOLS:
+        for symbol in ACTIVE_SYMBOLS:
             if symbol in self._bars:
                 continue
             code = f"US.{symbol}"
             # One larger existing RTH read per ETF per session. No extra subscription
             # or history request. A gateway with shorter history can still serve today.
-            extend = self.opening_enabled and symbol in ETFS and symbol not in self.prior_bars
+            extend = (
+                self.opening_enabled and symbol in ACTIVE_ETFS and symbol not in self.prior_bars
+            )
             status, frame = context.get_cur_kline(
                 code, 800 if extend else 390, sdk.KLType.K_1M, sdk.AuType.NONE
             )
@@ -572,7 +575,7 @@ class FlowQuotes:
                     except Exception as exc:
                         self.prior_bars[symbol] = []
                         logger.warning("event=flow_prior_missing error_type=%s", type(exc).__name__)
-        if errors == len(SYMBOLS):
+        if errors == len(ACTIVE_SYMBOLS):
             self._disconnect()
 
     async def expirations(self, symbol: str, now: datetime) -> tuple[date, ...]:
@@ -581,7 +584,7 @@ class FlowQuotes:
 
     def _read_expirations(self, symbol: str, now: datetime) -> tuple[date, ...]:
         with self._lock:
-            if symbol not in SYMBOLS or not self._calendar.is_market_open(now):
+            if symbol not in ACTIVE_SYMBOLS or not self._calendar.is_market_open(now):
                 return ()
             day = now.date()
             cached = self._dates.get(symbol)
@@ -728,7 +731,11 @@ class FlowQuotes:
             if not self._calendar.is_market_open(now):
                 return {}
             parse = _lotto_contract if lotto else _parse_contract
-            wanted = {code: info for code in codes if (info := parse(code, now.date()))}
+            wanted = {
+                code: info
+                for code in codes
+                if (info := parse(code, now.date())) and info[0] in ACTIVE_SYMBOLS
+            }
             if not wanted or len(wanted) > (2 * _LOTTO_STRIKES if lotto else 400):
                 return {}
             result: dict[str, OptionQuote] = {}
@@ -878,7 +885,11 @@ class PollQuotes:
     ) -> OptionQuote | None:
         """A missing cap allows a conditional quote only with a positive minimum."""
         local = _local(now)
-        if local.second >= 26 or not 0 < minimum < math.inf:
+        if (
+            symbol.strip().upper() not in ACTIVE_SYMBOLS
+            or local.second >= 26
+            or not 0 < minimum < math.inf
+        ):
             return None
         if budget is not None and not max(minimum, 0.50 * _CONTRACT_SIZE) <= budget < math.inf:
             return None

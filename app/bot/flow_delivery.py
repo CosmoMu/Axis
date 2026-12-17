@@ -12,11 +12,12 @@ from math import isfinite
 import discord
 
 from app.bot.flow_cards import _et
-from app.integrations.flow_quotes import ETF_FUTURES, SYMBOLS
+from app.integrations.flow_quotes import ETF_FUTURES
 from app.integrations.flow_spxw import MAX_DELTA_DIFFERENCE
 from app.services.flow import ETF_RULE, EXIT_LABELS, restore_signal
 from app.services.flow_plan import POLICIES
 from app.services.flow_strategy import _close
+from app.services.flow_universe import ACTIVE_SYMBOLS
 
 # Channel strategies share the existing tracker ID and underlying minute bars.
 TRACKER = "flow_futures"
@@ -421,8 +422,9 @@ def tracking_card(day: date, state: dict, bars: dict, now: datetime, ids: dict) 
         colour=0x70D5B6,
     )
     if not finished:
-        missing = [s for s in SYMBOLS if not bars.get(s) or _et(bars[s][-1].ts) != minute]
-        card.description += f"　行情 {len(SYMBOLS) - len(missing)}/{len(SYMBOLS)}"
+        missing = [s for s in ACTIVE_SYMBOLS if not bars.get(s) or _et(bars[s][-1].ts) != minute]
+        total = len(ACTIVE_SYMBOLS)
+        card.description += f"　行情 {total - len(missing)}/{total}"
         if missing:
             card.description += "\n分钟线缺失 · " + "、".join(missing)
     card.description += "\n" + "\n".join(summary)
@@ -472,7 +474,7 @@ def _quote_daily_card(
     """Use only delivered, fully priced signals from this strategy's own ledger."""
     receipts = state.get("receipts", {})
     multi_group = f"🧭 {_MULTI}"
-    by_asset: dict[str, list[str]] = {multi_group: [], "🧭 指数与黄金 ETF": [], "🎯 个股期权": []}
+    by_asset: dict[str, list[str]] = {multi_group: [], "🧭 ETF 期权": [], "🎯 个股期权": []}
     strategies = set()
     outcomes = Counter()
     missed = missing = up = down = flat = 0
@@ -512,7 +514,7 @@ def _quote_daily_card(
             flat += 1
         times = f"{opened:%H:%M}–{ended:%H:%M}" if opened else f"{ended:%H:%M} 离场"
         percent = f"{change:+.2%}" if change else "0.00%"
-        group = "🧭 指数与黄金 ETF" if trade["symbol"] in ETF_FUTURES else "🎯 个股期权"
+        group = "🧭 ETF 期权" if trade["symbol"] in ETF_FUTURES else "🎯 个股期权"
         if _multi(trade):
             group = multi_group
         by_asset[group].append(

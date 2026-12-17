@@ -36,15 +36,16 @@ from app.bot.flow_retest_cards import publish_retests
 from app.bot.flow_spxw_lookup import SpxwLookup
 from app.db.models import FlowSession
 from app.db.session import Database
-from app.integrations.flow_quotes import MAX_SNAPSHOT_AGE, SYMBOLS, FlowQuotes, PollQuotes
+from app.integrations.flow_quotes import MAX_SNAPSHOT_AGE, FlowQuotes, PollQuotes
 from app.services import flow_lotto, flow_retest
 from app.services.flow import ETF_RULE, advance, finish, needs_quotes, restore_signal, scan_entries
 from app.services.flow_etf import advance_etf, reconcile_entries, sample_delivered
 from app.services.flow_etf_review import etf_review
 from app.services.flow_opening import opening_snapshot
-from app.services.flow_opening_rules import ETFS, LIVE_MODE, board_active, cut_time, update_board
+from app.services.flow_opening_rules import LIVE_MODE, board_active, cut_time, update_board
 from app.services.flow_plan import CONTROLS, PRIMARY, premium_targets
 from app.services.flow_portfolio import daily as review_portfolio
+from app.services.flow_universe import ACTIVE_ETFS, ACTIVE_SYMBOLS
 from app.services.flow_watch import observe_watch, unpack, watch_marker
 from app.services.flow_weighted import ACTIVE, TREND
 from app.services.trading_calendar import ET, TradingCalendarService
@@ -139,10 +140,10 @@ class FlowCog(commands.Cog):
                 "event=flow_opening_enabled live=%s policy=%s symbols=%d",
                 TREND.key if self.trend_enabled else ACTIVE.key,
                 LIVE_MODE,
-                len(ETFS),
+                len(ACTIVE_ETFS),
             )
         logger.info("event=flow_controls_ready primary=%s controls=%d", PRIMARY, len(CONTROLS))
-        logger.info("event=flow_retests_ready mode=quotes_only scope=equities_gld")
+        logger.info("event=flow_retests_ready mode=quotes_only scope=equities")
         logger.info("event=flow_alerts_started mode=quotes_only strategy=%s", ACTIVE.key)
 
     async def cog_unload(self):
@@ -225,7 +226,11 @@ class FlowCog(commands.Cog):
             state["observed"] = state.get("observed", 0) + 1
             opened = close.replace(hour=9, minute=30)
             state["expected"] = int((close - opened).total_seconds() // 60) - 1
-        if len(bars) < len(SYMBOLS) and now.second >= 20 and state.get("gap") != minute:
+        if (
+            not all(bars.get(s) for s in ACTIVE_SYMBOLS)
+            and now.second >= 20
+            and state.get("gap") != minute
+        ):
             state["gap"] = minute
             if not bars and "delivery" not in state:
                 logger.warning("event=flow_market_data_unavailable")
@@ -237,7 +242,7 @@ class FlowCog(commands.Cog):
         cut = cut_time(now)
         if cut != self._cut:
             self._cut, self._opening = cut, {}
-        for symbol in ETFS:
+        for symbol in ACTIVE_ETFS:
             if symbol in self._opening or not bars.get(symbol):
                 continue
             try:
@@ -488,7 +493,7 @@ class FlowCog(commands.Cog):
                 await self._compare_spy(row.payload, state, now, started)
             row.payload = state
             await session.commit()
-        retry = len(bars) < len(SYMBOLS) and now.second < 20
+        retry = not all(bars.get(s) for s in ACTIVE_SYMBOLS) and now.second < 20
         if channel_etfs and now.second < 20 and minute == close - timedelta(minutes=15):
             retry = retry or flow_lotto.KEY not in state
         pending = (channel_etfs and flow_lotto.needs_poll(state)) or any(
@@ -790,6 +795,9 @@ class FlowCog(commands.Cog):
                 ):
                     key = "flow_" + fn.__name__
                     slot = (now.hour * 60 + now.minute) // interval
+                    if key == "flow_market":
+                        # Refresh the existing dashboard on an intraday universe change.
+                        slot = f"{','.join(ACTIVE_ETFS)}:{slot}"
                     if receipts.get(key) != "deleted" and receipts.get(key + "_slot") != slot:
                         card = fn(bars, now)
                         await send(key, key, card, slot=slot)

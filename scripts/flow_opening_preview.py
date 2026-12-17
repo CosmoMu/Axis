@@ -19,8 +19,8 @@ from app.bot.flow_opening import opening_card, opening_chart
 from app.config import Settings
 from app.db.bootstrap import load_discord_ids
 from app.services.flow_opening import opening_snapshot, previous_session
-from app.services.flow_opening_rules import ETFS
 from app.services.flow_strategy import Bar, _sessions
+from app.services.flow_universe import ACTIVE_ETFS
 from app.services.trading_calendar import ET
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,7 +31,7 @@ def replay(directory: Path, day: date) -> dict:
     cuts = {}
     prior = previous_session(day)
     at = datetime.combine(day, time(10), ET)
-    for symbol in ETFS:
+    for symbol in ACTIVE_ETFS:
         with (directory / f"{symbol}.csv").open() as stream:
             series = [
                 Bar(

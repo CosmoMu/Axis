@@ -53,15 +53,22 @@ def test_market_tracks_first_thirty_minutes_and_session_vwap():
     rows = _session(end, 100.7)
     rows[29] = replace(rows[29], high=100.6)
     rows[30] = replace(rows[30], high=105)
-    card = market({"SPY": rows, "GLD": _session(end, 99.3)}, end)
+    card = market({"SPY": rows, "QQQ": _session(end, 99.3)}, end)
     assert "市场脉搏" in card.title
-    spy, qqq, gld = card.fields
+    spy, qqq = card.fields
     assert "$100.70" in spy.name and "较开盘 +0.70%" in spy.name
     assert "VWAP $100.03 · 较均价 +0.66%" in spy.value
     assert "低 $99.70　高 $100.60 · 区间上方" in spy.value
-    assert "不可用" in qqq.value
-    assert "黄金" in gld.name and "较开盘 -0.70%" in gld.name
-    assert "低 $99.70　高 $100.30 · 区间下方" in gld.value
+    assert "QQQ" in qqq.name and "较开盘 -0.70%" in qqq.name
+    assert "低 $99.70　高 $100.30 · 区间下方" in qqq.value
+
+
+@pytest.mark.parametrize("builder", [market, research])
+def test_retired_gold_input_cannot_add_a_panel_or_a_missing_data_warning(builder):
+    card = builder({"SPY": UP, "GLD": DOWN}, NOW)
+    assert card.to_dict() == builder({"SPY": UP}, NOW).to_dict()
+    assert "不可用" in card.fields[1].value and card.fields[1].name == "QQQ"
+    assert all(word not in str(card.to_dict()) for word in ("GLD", "黄金"))
 
 
 def test_early_session_does_not_present_provisional_levels_as_a_breakout():

@@ -10,9 +10,11 @@ from app.integrations.flow_quotes import (
     SYMBOLS,
     FlowQuotes,
     OptionQuote,
+    PollQuotes,
     contract_code,
     entry_spread_ok,
 )
+from app.services.flow_universe import ACTIVE_SYMBOLS
 from app.services.trading_calendar import ET
 
 NOW = datetime(2026, 12, 10, 9, 33, 10, tzinfo=ET)
@@ -22,7 +24,15 @@ GLD = "US.GLD261211P402000"
 
 
 def _feed(now=NOW):
-    context = Mock(spec=["subscribe", "get_cur_kline", "get_market_snapshot", "close"])
+    context = Mock(
+        spec=[
+            "subscribe",
+            "get_cur_kline",
+            "get_market_snapshot",
+            "get_option_expiration_date",
+            "close",
+        ]
+    )
     context.subscribe.return_value = (0, None)
     sdk = SimpleNamespace(
         RET_OK=0,
@@ -88,6 +98,21 @@ async def test_futures_are_display_references_only():
 
 
 @pytest.mark.asyncio
+async def test_retired_gold_skips_opend_and_cannot_reenter_through_a_mixed_batch():
+    feed, ctx = _feed()
+    assert await feed.expirations("GLD", NOW) == ()
+    assert await feed.select("gld", "PUT", 401.5, NOW) is None
+    assert await feed.quotes([GLD], NOW) == {}
+    poll = PollQuotes(feed)
+    assert await poll.select_budget("GLD", "PUT", 402, NOW, budget=500, quality=True) is None
+    assert not ctx.mock_calls
+    feed._sdk.OpenQuoteContext.assert_not_called()
+    ctx.get_market_snapshot.return_value = 0, pd.DataFrame([_snapshot(GLD), _snapshot(SPY)])
+    assert list(await poll.quotes([SPY, GLD], NOW)) == [SPY]
+    ctx.get_market_snapshot.assert_called_once_with([SPY])
+
+
+@pytest.mark.asyncio
 async def test_rth_closed_minutes_only_batched_subscription_and_cache():
     feed, ctx = _feed()
 
@@ -98,16 +123,16 @@ async def test_rth_closed_minutes_only_batched_subscription_and_cache():
 
     ctx.get_cur_kline.side_effect = read
     bars = await feed.bars(NOW.astimezone(UTC))
-    assert tuple(bars) == SYMBOLS
+    assert tuple(bars) == ACTIVE_SYMBOLS == ("SPY", "QQQ", "NVDA", "AMD", "TSLA", "AAPL", "MSFT")
     assert [b.ts.minute for b in bars["SPY"]] == [31, 32, 33]
     assert bars["SPY"][-1].ts == NOW.replace(second=0)
     assert bars["SPY"][-1].volume == 14
     bars["SPY"].clear()
     assert len((await feed.bars(NOW))["SPY"]) == 3
-    assert ctx.get_cur_kline.call_count == len(SYMBOLS)
+    assert ctx.get_cur_kline.call_count == len(ACTIVE_SYMBOLS)
     assert len((await feed.bars(NOW + timedelta(minutes=1)))["SPY"]) == 4
     ctx.subscribe.assert_called_once_with(
-        [f"US.{s}" for s in SYMBOLS], ["K_1M"], subscribe_push=False, session="RTH"
+        [f"US.{s}" for s in ACTIVE_SYMBOLS], ["K_1M"], subscribe_push=False, session="RTH"
     )
     await feed.close()
     ctx.close.assert_called_once_with()
@@ -134,7 +159,7 @@ async def test_gaps_duplicates_bad_prices_and_stale_symbols_do_not_contaminate_o
         return 0, pd.DataFrame(rows)
 
     ctx.get_cur_kline.side_effect = read
-    assert list(await feed.bars(NOW)) == ["SPY", "GLD"]
+    assert list(await feed.bars(NOW)) == ["SPY"]
     assert await feed.bars(NOW + timedelta(minutes=1)) == {}
 
 
@@ -187,12 +212,12 @@ async def test_select_confirms_exact_contract_and_batches_tracking():
 )
 async def test_select_reads_optional_greeks_from_the_same_snapshot(delta, theta, expected):
     feed, ctx = _feed()
-    row = _snapshot(GLD, option_delta=delta, option_theta=theta)
+    row = _snapshot(NVDA, option_delta=delta, option_theta=theta)
     ctx.get_market_snapshot.return_value = 0, pd.DataFrame([row])
-    selected = await feed.select("GLD", "PUT", 401.5, NOW)
-    assert selected is not None and selected.symbol == "GLD"
+    selected = await feed.select("NVDA", "PUT", 147.5, NOW)
+    assert selected is not None and selected.symbol == "NVDA"
     assert (selected.delta, selected.theta) == expected
-    ctx.get_market_snapshot.assert_called_once_with([GLD])
+    ctx.get_market_snapshot.assert_called_once_with([NVDA])
 
 
 @pytest.mark.asyncio
@@ -288,7 +313,8 @@ async def test_opening_read_cache_prior_tail_and_shorter_gateway_fallback(fallba
     ctx.get_cur_kline.side_effect = read
     rows = await feed.bars(NOW)
     assert len(rows["SPY"]) == 3
-    assert set(feed.prior_bars) == {"SPY", "QQQ", "GLD"}
+    assert set(feed.prior_bars) == {"SPY", "QQQ"}
+    assert all(code != "US.GLD" for code, _ in sizes)
     assert len(feed.prior_bars["SPY"]) == 5
     assert len((await feed.bars(NOW + timedelta(minutes=1)))["QQQ"]) == 4
     assert sizes.count(("US.SPY", 800)) == 1

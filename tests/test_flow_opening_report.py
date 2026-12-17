@@ -127,6 +127,10 @@ def test_journal_reads_only_matching_context_without_repairing_legacy_data(tmp_p
     log._writer.shutdown()
     path = tmp_path / f"{TS.date()}.jsonl"
     entries = [json.loads(x) for x in path.read_text().splitlines()]
+    # Recreate the third series that genuine journals contained before GLD retired.
+    for row in entries:
+        if row["kind"] == "bars":
+            row["series"]["GLD"] = row["series"]["SPY"]
     candidate = next(x for x in entries if x["kind"] == "candidate")
     candidate["technical"] = 90
     path.write_text("".join(json.dumps(x) + "\n" for x in entries))
@@ -145,6 +149,14 @@ def test_journal_reads_only_matching_context_without_repairing_legacy_data(tmp_p
     data, audit = portfolio.read_day(path)
     assert data[TS][0].opening is None
     assert audit["opening_partial"] and audit["opening_missing_minutes"] == 1
+
+
+def test_no_gold_required_after_retirement_and_no_change_to_past_coverage():
+    for day, missing in [(16, 115), (17, 0)]:
+        first = TS.replace(day=day, hour=9, minute=51)
+        ticks = {first + i * MIN for i in range(115)}
+        result = report.opening_coverage(first, {"SPY": ticks, "QQQ": ticks})
+        assert result["opening_missing_minutes"] == missing
 
 
 def test_replay_each_family_and_mode_before_cooldown_and_apply_w1_cost_gate(tmp_path):

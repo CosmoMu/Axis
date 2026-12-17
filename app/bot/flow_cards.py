@@ -6,8 +6,8 @@ from datetime import datetime, time, timedelta
 
 import discord
 
-from app.integrations.flow_quotes import ETF_FUTURES, SYMBOLS
 from app.services.flow_strategy import Bar, _close, _sessions
+from app.services.flow_universe import ACTIVE_ETFS, ACTIVE_SYMBOLS
 from app.services.flow_watch import (
     LIFETIME,
     NAMES,
@@ -19,9 +19,9 @@ from app.services.flow_watch import (
 from app.services.flow_weighted import ACTIVE, candidates
 from app.services.trading_calendar import ET
 
-EQUITIES = tuple(symbol for symbol in SYMBOLS if symbol not in ETF_FUTURES)
+EQUITIES = tuple(symbol for symbol in ACTIVE_SYMBOLS if symbol not in ACTIVE_ETFS)
 _MISSING = "分钟数据不可用 · 等待当日连续行情"
-_NAMES = {"SPY": "标普 500", "QQQ": "纳斯达克 100", "GLD": "黄金"}
+_NAMES = {"SPY": "标普 500", "QQQ": "纳斯达克 100"}
 
 
 def _et(ts: datetime) -> datetime:
@@ -76,7 +76,7 @@ def market(bars: dict[str, list[Bar]], now: datetime, demo: bool = False) -> dis
     card = _card("市场脉搏", now, demo)
     card.description += "\n开盘区间取 09:30–10:00 的高低点，VWAP 从开盘起累计。"
     card.description += "\n5 / 15 / 60 分钟涨跌从各时段开盘价起算，— 表示时长不足。"
-    for symbol in ETF_FUTURES:
+    for symbol in ACTIVE_ETFS:
         rows = _rows(bars, symbol, now)
         if not rows:
             card.add_field(name=symbol, value=_MISSING, inline=False)
@@ -147,7 +147,7 @@ def _radar_row(symbol: str, rows: list[Bar], active: bool) -> tuple[str, str]:
     if active:
         item = next(
             candidates(
-                rows, ACTIVE.family, latest=True, require_equity_cost=symbol not in ETF_FUTURES
+                rows, ACTIVE.family, latest=True, require_equity_cost=symbol not in ACTIVE_ETFS
             ),
             None,
         )
@@ -227,7 +227,7 @@ def radar(bars: dict[str, list[Bar]], now: datetime, demo: bool = False) -> disc
 def research(bars: dict[str, list[Bar]], now: datetime, demo: bool = False) -> discord.Embed:
     card = _card("多周期研究", now, demo)
     card.description += "\n近 5、15、60 分钟涨跌幅，均从各时段首分钟开盘价算起。"
-    for symbol in ETF_FUTURES:
+    for symbol in ACTIVE_ETFS:
         rows = _rows(bars, symbol, now)
         if not rows:
             card.add_field(name=symbol, value=_MISSING, inline=False)

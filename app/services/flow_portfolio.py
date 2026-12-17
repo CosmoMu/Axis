@@ -11,7 +11,6 @@ from datetime import date, datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal
 
 from app.integrations.flow_quotes import (
-    SYMBOLS,
     OptionQuote,
     _budget_book_ok,
     commission,
@@ -30,6 +29,7 @@ from app.services.flow_slots import (
     slots_account,
 )
 from app.services.flow_strategy import Bar, Signal, _close
+from app.services.flow_universe import coverage_symbols
 from app.services.flow_weighted import (
     MIN_BREAKOUT_VOLUME,
 )
@@ -316,6 +316,7 @@ def decode_bars(records):
 def read_day(path):
     """Reconstruct the actual candidate universe from append-only public-market observations."""
     day = date.fromisoformat(path.stem)
+    symbols = coverage_symbols(day)
     bars = defaultdict(dict)
     books = defaultdict(dict)
     pool = defaultdict(list)
@@ -337,6 +338,8 @@ def read_day(path):
             first = min(first, at) if first else at
             last = max(last, at) if last else at
             for sym, series in raw["series"].items():
+                if sym not in symbols:
+                    continue
                 for bar in decode_bars(series):
                     if bar.ts.date() != day or bar.ts > at:
                         continue
@@ -367,6 +370,8 @@ def read_day(path):
             continue
         sig = Signal(**{**raw["signal"], "ts": timestamp(raw["signal"]["ts"])})
         sym = raw["symbol"]
+        if sym not in symbols:
+            continue
         if at.replace(second=0, microsecond=0) != sig.ts or raw["technical"] < MIN_SCORE:
             continue
         audit["signals"] += 1
@@ -424,7 +429,7 @@ def read_day(path):
     start = first.replace(hour=9, minute=51, second=0, microsecond=0)
     expected = int((_close(day) - 5 * MIN - start) / MIN)
     audit["missing_minutes"] = sum(
-        any(start + i * MIN not in bars[sym] for sym in SYMBOLS) for i in range(expected)
+        any(start + i * MIN not in bars[sym] for sym in symbols) for i in range(expected)
     )
     audit["partial"] = (
         bool(audit["missing_minutes"])

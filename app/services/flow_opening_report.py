@@ -10,6 +10,7 @@ from app.services.flow_opening_rules import END, ETFS, LABELS, LIVE_MODE, MODES,
 from app.services.flow_report import _STYLE
 from app.services.flow_slots import POSITION_CAP, START_EQUITY
 from app.services.flow_strategy import equity_cost_ok
+from app.services.flow_universe import coverage_symbols
 from app.services.flow_weighted import ACTIVE, TREND
 from app.services.trading_calendar import ET
 
@@ -46,12 +47,13 @@ def decode_opening(raw, symbol: str, at: datetime) -> dict | None:
 
 
 def opening_coverage(start: datetime, ticks: dict[str, set[datetime]]) -> dict:
-    """The morning comparison needs all three ETFs through the last possible exit."""
+    """Require the session's ETFs through the last possible exit."""
+    symbols = coverage_symbols(start.date(), opening=True)
     first = datetime.combine(start.date(), _START, tzinfo=ET)
     last = datetime.combine(start.date(), END, tzinfo=ET) + timedelta(minutes=15)
     minute = timedelta(minutes=1)
     missing = sum(
-        any(first + i * minute not in ticks.get(symbol, ()) for symbol in ETFS)
+        any(first + i * minute not in ticks.get(symbol, ()) for symbol in symbols)
         for i in range((last - first) // minute + 1)
     )
     return dict(
@@ -69,7 +71,11 @@ def _collect(day, batches, family):
             continue
         for ticket in tickets:
             sig = ticket.signal
-            if ticket.symbol not in ETFS or sig.strategy != family or sig.ts != at:
+            if (
+                ticket.symbol not in coverage_symbols(day, opening=True)
+                or sig.strategy != family
+                or sig.ts != at
+            ):
                 continue
             # W1 is journalled before the final ETF equity-cost check.
             if not equity_cost_ok(sig.reference, abs(sig.reference - sig.stop)):
@@ -222,11 +228,12 @@ def write_opening_report(history, audit, output):
     ):
         return None
     last = str(max(history))
+    symbols = "、".join(coverage_symbols(max(history), opening=True))
     report = dict(
         session=last,
         live_reference=f"{TREND.family}/{LIVE_MODE}",
         note=(
-            f"SPY、QQQ、GLD，09:51–11:30 ET。每日独立从 ${START_EQUITY:,} 起算，"
+            f"当日覆盖 {symbols}，09:51–11:30 ET。每日独立从 ${START_EQUITY:,} 起算，"
             f"单持仓限 ${POSITION_CAP}。按报价扣除估算费用，不代表实盘成交。"
             "各策略内部按相同完整日累计，任一筛选组缺价则整组当日不计。"
             "仅比较已采集的合格期权候选。无数据或无入场用横线表示。"

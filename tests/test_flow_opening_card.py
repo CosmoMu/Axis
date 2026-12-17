@@ -50,16 +50,16 @@ def _snapshot(count: int = 6) -> dict:
 
 def test_daily_brief_with_replay_timestamp_and_missing_or_stale_instrument():
     spy = _snapshot()
-    data = {"GLD": _snapshot(5), "SPY": spy}
+    data = {"GLD": _snapshot(7), "QQQ": _snapshot(5), "SPY": spy}
     card = opening_card(data, replay=True)
     assert "历史回放" in card.description and "2026-12-11 10:00 ET" in card.description
     assert "历史回放" not in opening_card(data).description
     assert card.image.url == "attachment://opening.png"
-    first, second, third = card.fields
+    first, second = card.fields
     assert first.name.startswith("SPY · 等待确认") and "$722.39" in first.name
     assert all(spy[key] in first.value for key in ("reason", "up", "down", "fit"))
-    assert second.name == "QQQ" and third.name == "GLD"
-    assert second.value == third.value and "缺少" in second.value
+    assert second.name == "QQQ" and "缺少" in second.value
+    assert "GLD" not in str(card.to_dict())
     assert all(not f.inline for f in card.fields)
     assert opening_chart(data) == opening_chart({"SPY": spy})
 
@@ -80,7 +80,7 @@ def test_chart_excludes_future_premarket_incomplete_and_older_than_30_bars(count
     snapshot = _snapshot(count)
     png = opening_chart({"SPY": snapshot}, replay=True)
     with Image.open(BytesIO(png)) as image:
-        assert image.format == "PNG" and image.height > image.width
+        assert image.format == "PNG" and image.size == (920, 1011)
         image.verify()
     bars = snapshot["bars"][-30:]
     extra = [
@@ -105,7 +105,8 @@ def test_chart_preserves_half_cent_mid_and_offscreen_prior_extremes(monkeypatch)
     snapshot = _snapshot()
     png = opening_chart(dict.fromkeys(("SPY", "QQQ", "GLD"), snapshot))
     for label in ("722.305", "745.95", "690.18", "09:35", "10:00"):
-        assert labels.count(label) == 3
+        assert labels.count(label) == 2
+    assert "GLD" not in labels
     # Bringing both remote levels even farther away must leave the candles unchanged.
     far = snapshot | {"prev_high": 980.34, "prev_low": 400.21}
     other = opening_chart(dict.fromkeys(("SPY", "QQQ", "GLD"), far))
@@ -121,9 +122,9 @@ def test_chart_distinguishes_no_gap_from_no_prior_session_without_cjk_fonts(monk
     monkeypatch.setattr(flow_chart, "_CJK_FONTS", ())
     flow_chart._font.cache_clear()
     try:
-        png = opening_chart({"GLD": snapshot})
+        png = opening_chart({"QQQ": snapshot})
         assert png.startswith(b"\x89PNG")
-        assert png != opening_chart({"GLD": snapshot | {"gap": 0}})
+        assert png != opening_chart({"QQQ": snapshot | {"gap": 0}})
         assert png != opening_chart({})
     finally:
         flow_chart._font.cache_clear()

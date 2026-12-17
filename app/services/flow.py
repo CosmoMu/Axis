@@ -47,6 +47,7 @@ from app.services.flow_strategy import (
     equity_cost_ok,
     exit_check,
 )
+from app.services.flow_universe import ACTIVE_SYMBOLS
 from app.services.flow_weighted import (
     ACTIVE,
     MIN_BREAKOUT_VOLUME,
@@ -418,7 +419,8 @@ async def advance(
     if now >= close:
         finish(state)
         return
-    fresh = {s: b for s, b in bars.items() if s in SYMBOLS and b and b[-1].ts == minute}
+    symbols = ACTIVE_SYMBOLS if budgeted else SYMBOLS
+    fresh = {s: b for s, b in bars.items() if s in symbols and b and b[-1].ts == minute}
     journal = feed.journal if budgeted and weighted else None
     if journal:
         journal.bars(now, fresh)
@@ -543,6 +545,8 @@ async def scan_entries(
     seen = state.setdefault("seen", {})
     journal = feed.journal if budgeted and weighted else None
     for symbol, series in fresh.items():
+        if budgeted and symbol not in ACTIVE_SYMBOLS:
+            continue
         if (defer_etfs and symbol in LIVE_ETFS) or (etf_shadow and symbol not in LIVE_ETFS):
             continue
         if not series or series[-1].ts != minute:

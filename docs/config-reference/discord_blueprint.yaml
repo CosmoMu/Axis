@@ -106,7 +106,7 @@ categories:
       - key: flow_market
         name: "🧭・市场脉搏"
         type: text
-        topic: "SPY、QQQ、GLD 开盘结构与多周期走势。确认延续、反转或震荡时单独提醒，点击标题返回看板。"
+        topic: "SPY、QQQ 开盘结构与多周期走势。确认延续、反转或震荡时单独提醒，点击标题返回看板。"
         everyone_view: false
         everyone_send: false
         newcomer_view: false

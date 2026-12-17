@@ -222,7 +222,7 @@ def test_only_entry_receipt_acknowledges_official_and_missed_alert_expires():
 
 
 @pytest.mark.asyncio
-async def test_no_spillover_to_stocks_or_gold():
+async def test_gold_cannot_start_an_opening_shadow_or_a_signal_from_cached_bars():
     feed = AsyncMock()
     feed.expirations.return_value = (EXPIRY,)
     q = snapshot(70, "GLD")
@@ -233,6 +233,9 @@ async def test_no_spillover_to_stocks_or_gold():
     )
     await cog._advance_plans(state, {"GLD": bars(70)}, q.timestamp, CLOSE)
     assert not state["etf_watch"]["events"]
-    assert state["trades"][0]["opening_shadow"]
-    assert state["trend"]["trades"][0]["entry_rule"] == "volume_cost_v1"
-    assert not state["trend"]["trades"][0].get("etf_shadow")
+    assert "GLD" not in cog._opening
+    for book in (state, state["trend"]):
+        assert not book["trades"] and not book.get("retests")
+        assert "GLD" not in book["coverage"]
+    feed.expirations.assert_not_awaited()
+    feed.quotes.assert_not_awaited()

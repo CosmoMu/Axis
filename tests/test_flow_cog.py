@@ -91,7 +91,7 @@ async def test_sqlite_restart_same_signal_single_dashboard_and_close(monkeypatch
     minute = timedelta(minutes=1)
     before = [Bar(end - i * minute, 100, 100.3, 99.7, 100, 1000) for i in range(69, 0, -1)]
     bars = {s: before + [Bar(end, 100, 100.3, 99.7, 100, 1000)] for s in SYMBOLS}
-    symbol = "GLD" if proxy else "SPY"
+    symbol = "QQQ" if proxy else "SPY"
     # Reach the 85-point direct-entry threshold before validating the option spread.
     bars[symbol][-61] = replace(bars[symbol][-61], open=99.99)
     bars[symbol][-1] = Bar(end, 100, 100.8, 99.9, 100.6, 1500)
