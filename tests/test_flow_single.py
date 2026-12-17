@@ -12,6 +12,7 @@ from app.services.flow_journal import FlowJournal
 from app.services.flow_plan import premium_targets
 from app.services.flow_slots import entry_size
 from app.services.flow_strategy import Bar, Signal
+from app.services.flow_universe import session_symbols
 from app.services.flow_weighted import TREND
 from app.services.trading_calendar import ET
 
@@ -122,8 +123,9 @@ def test_lock_preserves_equity_across_profiles_and_sessions():
     assert p.select_profile(data)[0] == "composite"
 
 
-def test_daily_uses_observed_book_and_stays_idempotent(tmp_path, capsys):
-    t = example()
+@pytest.mark.parametrize("symbol", ["NVDA", "PLTR"])
+def test_daily_uses_observed_book_and_stays_idempotent(tmp_path, capsys, symbol):
+    t = example(symbol)
     bars = [
         Bar(TS + i * p.MIN, 120 + i * 0.04, 120.5 + i * 0.04, 119 + i * 0.04, 120.4 + i * 0.04, 120)
         for i in range(-35, 0)
@@ -143,12 +145,14 @@ def test_daily_uses_observed_book_and_stays_idempotent(tmp_path, capsys):
         bid_size=90,
         ask_size=90,
     )
-    batch = {key: bars for key in ["NVDA", "QQQ", "SPY"]}
-    log.bars(current, batch)
-    log.candidate(current, TREND, "NVDA", t.signal, 2.8, premium_targets(), batch, [entry])
-    for minute, q in t.quotes.items():
-        log.bars(q.timestamp, {"NVDA": [t.bars[minute]]})
-        log.sample(q.timestamp, [q.code], [q])
+    batch = {key: bars for key in [symbol, "QQQ", "SPY"]}
+    # The daily ranked ticker need not be part of the universe when reading the report.
+    with session_symbols([symbol]):
+        log.bars(current, batch)
+        log.candidate(current, TREND, symbol, t.signal, 2.8, premium_targets(), batch, [entry])
+        for minute, q in t.quotes.items():
+            log.bars(q.timestamp, {symbol: [t.bars[minute]]})
+            log.sample(q.timestamp, [q.code], [q])
     log._writer.shutdown()
     file = tmp_path / f"{TS.date()}.jsonl"
     # Freeze the observed technical score for the test, independent of fixture prices.
@@ -159,6 +163,7 @@ def test_daily_uses_observed_book_and_stays_idempotent(tmp_path, capsys):
     file.write_text("".join(json.dumps(item) + "\n" for item in lines))
     table, audit = p.read_day(file)
     assert audit["contracts"] == 1 and audit["partial"]
+    assert symbol in audit["monitored_symbols"] and table[TS][0].symbol == symbol
     assert p.account({TS.date(): table})[0]["net"] == 26.09
     output = tmp_path / "report"
     for _ in range(2):
@@ -325,7 +330,7 @@ def test_forward_combines_simultaneous_marked_losses_without_inventing_history()
     assert table["dual"]["marked_drawdown"] is None
 
 
-@pytest.mark.parametrize("day,expected_symbols", [(10, 8), (17, 7)])
+@pytest.mark.parametrize("day,expected_symbols", [(10, 8), (17, 7), (18, 12)])
 def test_late_bars_never_repair_a_missing_poll(tmp_path, day, expected_symbols):
     at = TS.replace(day=day, hour=9, minute=51)
     symbols = p.coverage_symbols(at.date())
@@ -361,3 +366,26 @@ def test_late_bars_never_repair_a_missing_poll(tmp_path, day, expected_symbols):
     file.write_text("\n".join(data))
     _, audit = p.read_day(file)
     assert not audit["partial"] and not audit["missing_minutes"]
+
+
+def test_mid_session_expansion_requires_observed_minutes_only_after_selection(tmp_path):
+    at = TS.replace(day=17, hour=9, minute=51)
+    path = tmp_path / f"{at.date()}.jsonl"
+    baseline = p.coverage_symbols(at.date())
+    selected = (*baseline, "GOOGL", "PLTR")
+    rows = []
+    while at <= at.replace(hour=15, minute=55):
+        observed = baseline if at.hour < 11 else selected
+        bar = dict(ts=at.isoformat(), open=1, high=1, low=1, close=1, volume=1)
+        row = dict(version=1, at=bar["ts"], kind="bars", watch_limit=300)
+        if at.hour >= 11:
+            row["universe"] = selected
+        rows.append(dict(row, series=dict.fromkeys(observed, [bar])))
+        at += p.MIN
+    path.write_text("\n".join(map(json.dumps, rows)))
+    _, audit = p.read_day(path)
+    assert not audit["partial"] and audit["monitored_symbols"] == sorted(selected)
+    del rows[-10]["series"]["PLTR"]
+    path.write_text("\n".join(map(json.dumps, rows)))
+    _, audit = p.read_day(path)
+    assert audit["partial"] and audit["missing_minutes"] == 1

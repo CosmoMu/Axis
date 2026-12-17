@@ -9,13 +9,12 @@ import json
 import sys
 from collections import Counter
 from dataclasses import asdict, replace
-from datetime import datetime
+from datetime import date, datetime
 from itertools import product
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from app.integrations.flow_quotes import SYMBOLS
 from app.services.flow_strategy import (
     COOLDOWN_MINUTES,
     MAX_LOSSES,
@@ -26,9 +25,11 @@ from app.services.flow_strategy import (
     _sessions,
     exit_check,
 )
+from app.services.flow_universe import coverage_symbols
 from app.services.flow_weighted import FACTORS, FAMILIES, WEIGHTS, Plan, candidates, detect_weighted
 from app.services.trading_calendar import ET
 
+SYMBOLS = coverage_symbols(date(2026, 12, 12))
 DATA = ROOT / "var/flow"
 DEST = DATA / "weighted-20261212"
 INTERVALS = {

@@ -87,7 +87,7 @@ def test_contract_selection_uses_the_next_strict_friday_and_half_up():
 
 @pytest.mark.asyncio
 async def test_futures_are_display_references_only():
-    assert SYMBOLS == ("SPY", "QQQ", "NVDA", "AMD", "TSLA", "AAPL", "MSFT", "GLD")
+    assert (*ACTIVE_SYMBOLS, "GLD") == SYMBOLS
     assert ETF_FUTURES == {"SPY": "MES / ES", "QQQ": "MNQ / NQ", "GLD": "MGC / GC"}
     feed, ctx = _feed()
     for label in ETF_FUTURES.values():
@@ -123,7 +123,24 @@ async def test_rth_closed_minutes_only_batched_subscription_and_cache():
 
     ctx.get_cur_kline.side_effect = read
     bars = await feed.bars(NOW.astimezone(UTC))
-    assert tuple(bars) == ACTIVE_SYMBOLS == ("SPY", "QQQ", "NVDA", "AMD", "TSLA", "AAPL", "MSFT")
+    assert (
+        tuple(bars)
+        == ACTIVE_SYMBOLS
+        == (
+            "SPY",
+            "QQQ",
+            "NVDA",
+            "AMD",
+            "TSLA",
+            "AAPL",
+            "MSFT",
+            "MU",
+            "META",
+            "GOOGL",
+            "SNDK",
+            "SPCX",
+        )
+    )
     assert [b.ts.minute for b in bars["SPY"]] == [31, 32, 33]
     assert bars["SPY"][-1].ts == NOW.replace(second=0)
     assert bars["SPY"][-1].volume == 14
@@ -159,7 +176,7 @@ async def test_gaps_duplicates_bad_prices_and_stale_symbols_do_not_contaminate_o
         return 0, pd.DataFrame(rows)
 
     ctx.get_cur_kline.side_effect = read
-    assert list(await feed.bars(NOW)) == ["SPY"]
+    assert list(await feed.bars(NOW)) == ["SPY", "MU", "META", "GOOGL", "SNDK", "SPCX"]
     assert await feed.bars(NOW + timedelta(minutes=1)) == {}
 
 
@@ -321,3 +338,143 @@ async def test_opening_read_cache_prior_tail_and_shorter_gateway_fallback(fallba
     assert sizes.count(("US.SPY", 390)) == 1 + fallback
     assert sizes.count(("US.NVDA", 390)) == 2
     assert ctx.subscribe.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_daily_hot_list_uses_real_rank_fields_stock_type_and_current_session():
+    from app.services.flow_universe import live_symbols, session_symbols
+
+    feed, _ = _feed()
+    sdk = feed._sdk
+    sdk.Market = SimpleNamespace(US="US")
+    sdk.HotListSortField = SimpleNamespace(AVERAGE_HEAT="AVERAGE_HEAT")
+    sdk.RankSortDir = SimpleNamespace(DESCENDING="DESC")
+    sdk.SecurityType = SimpleNamespace(STOCK="STOCK")
+    ctx = Mock()
+    sdk.OpenQuoteContext.return_value = ctx
+    names = [
+        "NVDA",
+        "GOOG",
+        "GLD",
+        "SPCX",
+        "SPXW",
+        "A1",
+        "SOXL",
+        "MRNA",
+        "AVGO",
+        "BE",
+        "ORCL",
+        "INTC",
+        "MRVL",
+        "META",
+        "ANT",
+        "ANT",
+    ]
+    heat = [{"security": "US." + s, "average_heat": n + 1} for n, s in enumerate(names)]
+    heat.extend(
+        [
+            {"security": "HK.TST", "average_heat": 999},
+            {"security": "US.NA", "average_heat": float("nan")},
+        ]
+    )
+    ctx.get_hot_list.return_value = 0, (len(heat), pd.DataFrame(heat))
+    ctx.get_stock_basicinfo.return_value = (
+        0,
+        pd.DataFrame(
+            [
+                dict(
+                    code=r["security"],
+                    stock_type="ETF" if r["security"] == "US.SOXL" else "STOCK",
+                    delisting=r["security"] == "US.BE",
+                    suspension="N/A",
+                )
+                for r in reversed(heat)
+            ]
+        ),
+    )
+    ctx.get_market_snapshot.return_value = (
+        0,
+        pd.DataFrame(
+            [
+                dict(
+                    code=r["security"],
+                    last_price=100,
+                    volume=0 if r["security"] == "US.MRVL" else 50,
+                    suspension=r["security"] == "US.ORCL",
+                    update_time="2026-12-09 09:33:08"
+                    if r["security"] == "US.INTC"
+                    else "2026-12-10 09:33:08",
+                )
+                for r in heat
+            ]
+        ),
+    )
+    assert await feed.hot_stocks(NOW.replace(hour=7)) == ()
+    assert not ctx.mock_calls
+    names = await feed.hot_stocks(NOW)
+    assert names == ("ANT", "AVGO", "MRNA")
+    assert ctx.get_hot_list.call_args.kwargs["sort_field"] == "AVERAGE_HEAT"
+    assert not set(ctx.get_market_snapshot.call_args.args[0]).intersection(
+        {"US.SOXL", "US.GLD", "US.META", "US.BE", "US.SPCX"}
+    )
+    ctx.close.assert_called_once()
+    with session_symbols(names):
+        assert live_symbols() == (*ACTIVE_SYMBOLS, *names)
+    assert live_symbols() == ACTIVE_SYMBOLS
+    ctx.get_hot_list.side_effect = RuntimeError("offline")
+    assert await feed.hot_stocks(NOW) == ()
+    assert ctx.close.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_ranked_subscription_isolated_cached_and_reset_on_session_change():
+    from app.services.flow_universe import session_symbols
+
+    feed, ctx = _feed()
+
+    def subscribe(codes, *a, **kw):
+        return (-1, "invalid stock code") if "US.BE" in codes else (0, None)
+
+    ctx.subscribe.side_effect = subscribe
+
+    def read(code, *_):
+        if code == "US.MU":
+            raise ValueError("no data")
+        return 0, pd.DataFrame([_bar(code, t) for t in range(31, 36)])
+
+    ctx.get_cur_kline.side_effect = read
+    with session_symbols(("BE", "MRNA", "GLD", "AAPL", "AVGO", "MRNA")):
+        rows = await feed.bars(NOW)
+        assert set(rows) == (set(ACTIVE_SYMBOLS) - {"MU"}) | {"MRNA", "AVGO"}
+        assert ctx.subscribe.call_args_list[0].args[0] == [f"US.{s}" for s in ACTIVE_SYMBOLS]
+        assert ctx.subscribe.call_args_list[1].args[0] == ["US.BE", "US.MRNA", "US.AVGO"]
+        count = ctx.subscribe.call_count
+        await feed.bars(NOW + timedelta(minutes=1))
+        assert ctx.subscribe.call_count == count
+        assert ctx.close.call_count == 0
+    await feed.bars(NOW + timedelta(days=1))
+    assert ctx.close.call_count >= 1
+    assert "US.MRNA" not in ctx.subscribe.call_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_ranked_option_isolation_and_reserved_tracking_calls():
+    from time import monotonic
+
+    from app.services.flow_universe import session_symbols
+
+    feed, ctx = _feed()
+    code = "US.MRNA261211C100000"
+    ctx.get_market_snapshot.return_value = 0, pd.DataFrame([_snapshot(code)])
+    assert not await feed.quotes([code], NOW)
+    assert not ctx.mock_calls
+    with session_symbols(("MRNA",)):
+        assert (
+            await PollQuotes(feed).select_budget("MRNA", "CALL", 100, NOW, budget=500)
+        ).code == code
+        feed._snapshots.extend([monotonic()] * 11)
+        assert await PollQuotes(feed).select_budget("MRNA", "CALL", 100, NOW, budget=500) is None
+        assert ctx.get_market_snapshot.call_count == 1
+        assert list(await feed.quotes([code], NOW)) == [code]
+    assert not await feed.quotes([code], NOW)
+    assert ctx.get_market_snapshot.call_count == 2

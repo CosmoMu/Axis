@@ -14,7 +14,7 @@ from threading import BoundedSemaphore
 from typing import TYPE_CHECKING
 
 from app.services.flow_strategy import Bar, Signal
-from app.services.flow_universe import ACTIVE_SYMBOLS
+from app.services.flow_universe import live_symbols
 from app.services.flow_weighted import Candidate, Plan, _features
 from app.services.trading_calendar import ET
 
@@ -57,7 +57,7 @@ def _current(at: datetime, stamp: datetime, received: datetime) -> bool:
 
 
 @_isolated
-def _read_watches(directory: Path, now: datetime):
+def _read_watches(directory: Path, now: datetime, symbols: tuple[str, ...]):
     """Recover only live watches and this minute's quota from today's local journal."""
     path = directory / f"{now:%Y-%m-%d}.jsonl"
     if not path.is_file():
@@ -90,7 +90,7 @@ def _read_watches(directory: Path, now: datetime):
                 elif row["kind"] != "held" or at < minute:
                     continue
                 for book in row["books"]:
-                    if not isinstance(book, dict) or book.get("symbol") not in ACTIVE_SYMBOLS:
+                    if not isinstance(book, dict) or book.get("symbol") not in symbols:
                         continue
                     code = book["code"]
                     stamp = datetime.fromisoformat(book["timestamp"])
@@ -123,7 +123,7 @@ class FlowJournal:
         self._until: dict[str, datetime] = {}
         self._observed: dict[str, datetime] = {}
         self._sampled: datetime | None = None
-        self._restored_day: date | None = None
+        self._restored: tuple[date, tuple[str, ...]] | None = None
 
     @_isolated
     def _write(self, now: datetime, kind: str, row: dict) -> None:
@@ -160,8 +160,9 @@ class FlowJournal:
     def bars(self, now: datetime, fresh: dict[str, list[Bar]]) -> None:
         """Save each newly observed minute once, including late retry coverage."""
         new = {}
+        symbols = live_symbols()
         for symbol, series in fresh.items():
-            if symbol not in ACTIVE_SYMBOLS:
+            if symbol not in symbols or not series:
                 continue
             last = self._last_bar.get(symbol)
             if not last or series[-1].ts > last:
@@ -171,6 +172,8 @@ class FlowJournal:
                 now,
                 "bars",
                 series=new,
+                # Include missing names too. A later ranking cannot reconstruct this poll.
+                universe=symbols,
                 watch_limit=SHADOW_PREMIUM_LIMIT,
                 opening_version=1 if self.opening_enabled else 0,
             )
@@ -192,7 +195,7 @@ class FlowJournal:
         opening: dict | None = None,
         breakout: dict | None = None,
     ) -> None:
-        if symbol not in ACTIVE_SYMBOLS:
+        if symbol not in live_symbols():
             return
         observed = tuple(book for book in books or () if book.symbol == symbol)
         self._enqueue(
@@ -240,6 +243,8 @@ class FlowJournal:
     def held(
         self, now: datetime, plan: Plan, signal: Signal, bars: list[Bar], quote: OptionQuote
     ) -> None:
+        if quote.symbol not in live_symbols():
+            return
         self._enqueue(
             now,
             "held",
@@ -252,14 +257,15 @@ class FlowJournal:
         self._observed[quote.code] = quote.timestamp
 
     async def restore(self, now: datetime) -> None:
-        """Read on the writer thread once per session, after official alerts are sent."""
+        """Recheck on the writer thread if a delayed ranking expands today's list."""
         now = now.astimezone(ET)
-        if self._restored_day == now.date():
+        key = (now.date(), live_symbols())
+        if self._restored == key:
             return
         recovered = await asyncio.get_running_loop().run_in_executor(
-            self._writer, _read_watches, self.directory, now
+            self._writer, _read_watches, self.directory, now, key[1]
         )
-        self._restored_day = now.date()
+        self._restored = key
         if recovered:
             until, observed, sampled = recovered
             # Current polling can add newer watches while the file is being read.

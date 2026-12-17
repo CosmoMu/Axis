@@ -7,7 +7,7 @@ from datetime import datetime, time, timedelta
 import discord
 
 from app.services.flow_strategy import Bar, _close, _sessions
-from app.services.flow_universe import ACTIVE_ETFS, ACTIVE_SYMBOLS
+from app.services.flow_universe import ACTIVE_ETFS, ACTIVE_SYMBOLS, live_equities
 from app.services.flow_watch import (
     LIFETIME,
     NAMES,
@@ -184,34 +184,55 @@ def _opening_summary(sessions: dict[str, list[Bar]], now: datetime) -> str:
     return "\n".join(lines)
 
 
-def _next_levels(rows: list[Bar]) -> str:
+def _next_levels(rows: list[Bar], *, compact: bool = False) -> str:
     """Display the exact observation range for the next minute, not the W1 bounds."""
     now = rows[-1].ts
     end = watch_end(now)
     if not end or now >= end:
-        return "今日个股观察已结束"
+        return "观察结束" if compact else "今日个股观察已结束"
     levels = watch_levels(rows, len(rows))
     if not levels:
         return f"开盘 5 分钟形成中 · {len(rows)}/5"
     kind, high, low = levels
-    return f"观察边界 · {NAMES[kind]}　↑ {_price(high)}　↓ {_price(low)}"
+    levels_text = f"↑ {_price(high)}　↓ {_price(low)}"
+    return levels_text if compact else f"观察边界 · {NAMES[kind]}　{levels_text}"
+
+
+def _hot_row(symbol: str, rows: list[Bar]) -> str:
+    """Use the same next-minute levels as the fixed watchlist in a compact row."""
+    name = f"**{symbol}**"
+    if not rows:
+        return f"{name}　等待分钟行情"
+    return f"{name} {_price(rows[-1].close)}　{_next_levels(rows, compact=True)}"
 
 
 def radar(bars: dict[str, list[Bar]], now: datetime, demo: bool = False) -> discord.Embed:
     card = _card("个股雷达", now, demo)
     window, active = _window(now)
-    sessions = {s: _rows(bars, s, now) for s in EQUITIES}
+    sessions = {s: _rows(bars, s, now) for s in live_equities()}
+    hot = [s for s in sessions if s not in EQUITIES]
     summary = _opening_summary(sessions, now)
     if demo:
         card.description += f"\n{summary}"
     else:
         card.description = f"{summary}\n`{_et(now):%H:%M} ET` · 价格观察 · 非入场信号"
-    for symbol, rows in sessions.items():
+    if hot:
+        card.description += f"\n固定 {len(EQUITIES)} 只 · 热门 {len(hot)} 只"
+    for symbol in EQUITIES:
+        rows = sessions[symbol]
         if not rows:
             card.add_field(name=symbol, value=_MISSING, inline=False)
             continue
         name, value = _radar_row(symbol, rows, active)
         card.add_field(name=name, value=f"{_next_levels(rows)}\n首破 · {value}", inline=False)
+    # A field per ticker would exceed Discord's 25-field limit on a full trading day.
+    for i in range(0, len(hot), 5):
+        batch = hot[i : i + 5]
+        card.add_field(
+            name=f"热门个股 · {i + 1}–{i + len(batch)}　分钟收盘与观察边界",
+            value="\n".join(_hot_row(s, sessions[s]) for s in batch),
+            inline=False,
+        )
     detail = (
         "**个股观察** · 09:36 起跟踪开盘 5 / 15 分钟、滚动 20 分钟边界。"
         "午间继续，触发后 5 分钟更新原卡。\n"

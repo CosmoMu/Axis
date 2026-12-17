@@ -17,7 +17,7 @@ from app.integrations.flow_spxw import MAX_DELTA_DIFFERENCE
 from app.services.flow import ETF_RULE, EXIT_LABELS, restore_signal
 from app.services.flow_plan import POLICIES
 from app.services.flow_strategy import _close
-from app.services.flow_universe import ACTIVE_SYMBOLS
+from app.services.flow_universe import live_symbols
 
 # Channel strategies share the existing tracker ID and underlying minute bars.
 TRACKER = "flow_futures"
@@ -422,14 +422,16 @@ def tracking_card(day: date, state: dict, bars: dict, now: datetime, ids: dict) 
         colour=0x70D5B6,
     )
     if not finished:
-        missing = [s for s in ACTIVE_SYMBOLS if not bars.get(s) or _et(bars[s][-1].ts) != minute]
-        total = len(ACTIVE_SYMBOLS)
+        symbols = live_symbols()
+        missing = [s for s in symbols if not bars.get(s) or _et(bars[s][-1].ts) != minute]
+        total = len(symbols)
         card.description += f"　行情 {total - len(missing)}/{total}"
         if missing:
             card.description += "\n分钟线缺失 · " + "、".join(missing)
     card.description += "\n" + "\n".join(summary)
     if finished:
         card.description += "\n今日跟踪结束，收盘复盘见本频道。"
+    compact: dict[str, list[str]] = {}
     for strategy, receipt, trade in live:
         if strategy != _MULTI and sum(other == receipt for _, other, _ in live) > 1:
             if strategy == _MOMENTUM:
@@ -464,7 +466,15 @@ def tracking_card(day: date, state: dict, bars: dict, now: datetime, ids: dict) 
         card.add_field(
             name=f"{strategy} · {label} · {side} · {status}", value=f"{line}\n{ref}", inline=False
         )
+        compact.setdefault(strategy, []).append(f"{label} · {side} · 标的 {price} · {status}")
     card.set_footer(text="AXIS · 标的价格取最近已收盘的 1 分钟线 · 未向券商提交委托")
+    # In a broad move, both strategies can have open entries for the whole universe.
+    if len(card.fields) > 25 or len(card) > 5950:
+        card.clear_fields()
+        card.description += "\n跟踪项目较多，目标与风控详见各自入场卡。"
+        for name, rows in compact.items():
+            for start in range(0, len(rows), 8):
+                card.add_field(name=name, value="\n".join(rows[start : start + 8]), inline=False)
     return card
 
 

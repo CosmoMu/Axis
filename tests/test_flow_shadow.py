@@ -8,6 +8,7 @@ import pytest
 
 from app.services import flow_shadow as shadow
 from app.services.flow_strategy import Bar, _cost
+from app.services.flow_universe import session_symbols
 from app.services.flow_weighted import ACTIVE, FAMILIES, Candidate, Signal, candidates
 from app.services.trading_calendar import ET
 
@@ -72,6 +73,16 @@ def test_invalid_future_and_stale_prefixes_do_not_backfill_signals():
     state = {}
     shadow.observe(state, {"QQQ": rows[:70]}, rows[69].ts + timedelta(seconds=30), CLOSE)
     assert not trades(state)
+
+
+def test_observe_uses_current_ranked_stocks_without_reactivating_gold():
+    rows = session()
+    state = {}
+    with session_symbols(["PLTR"]):
+        batch = dict.fromkeys(("GOOGL", "PLTR", "GLD", "F"), rows[:70])
+        shadow.observe(state, batch, rows[69].ts, CLOSE)
+    assert {trade["symbol"] for trade in trades(state)} == {"GOOGL", "PLTR"}
+    assert set(state["shadow"]["seen"]) == {"GOOGL", "PLTR"}
 
 
 def test_missing_entry_or_exit_is_unpriced_and_settlement_final():

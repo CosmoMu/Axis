@@ -316,7 +316,9 @@ def decode_bars(records):
 def read_day(path):
     """Reconstruct the actual candidate universe from append-only public-market observations."""
     day = date.fromisoformat(path.stem)
-    symbols = coverage_symbols(day)
+    baseline = frozenset(coverage_symbols(day))
+    symbols = baseline
+    required_by_minute = {}
     bars = defaultdict(dict)
     books = defaultdict(dict)
     pool = defaultdict(list)
@@ -333,6 +335,17 @@ def read_day(path):
         if raw["kind"] in ("bars", "candidate") and raw.get("watch_limit", 0) < POSITION_CAP:
             audit["legacy_polls"] += 1
         if raw["kind"] == "bars":
+            # The live list may have changed since this journal was written. Keep
+            # legacy requirements, and only require additions from activation on.
+            if "universe" in raw:
+                recorded = raw["universe"]
+                if not isinstance(recorded, list) or not all(
+                    isinstance(s, str) and s.isascii() and s.isalpha() and s.isupper()
+                    for s in recorded
+                ):
+                    raise ValueError("Invalid recorded FLOW universe")
+                symbols = baseline.union(s for s in recorded if s != "GLD")
+            required_by_minute[at.replace(second=0, microsecond=0)] = symbols
             if opening_start is None and raw.get("opening_version") == 1:
                 opening_start = at
             first = min(first, at) if first else at
@@ -428,8 +441,10 @@ def read_day(path):
     # from calibration even if both ends of the trading day are present.
     start = first.replace(hour=9, minute=51, second=0, microsecond=0)
     expected = int((_close(day) - 5 * MIN - start) / MIN)
+    audit["monitored_symbols"] = sorted(baseline.union(*required_by_minute.values()))
     audit["missing_minutes"] = sum(
-        any(start + i * MIN not in bars[sym] for sym in symbols) for i in range(expected)
+        any(minute not in bars[sym] for sym in required_by_minute.get(minute, baseline))
+        for minute in (start + i * MIN for i in range(expected))
     )
     audit["partial"] = (
         bool(audit["missing_minutes"])

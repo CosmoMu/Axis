@@ -14,6 +14,7 @@ from app.db.models import FlowSession, GuildConfig
 from app.db.session import Database
 from app.services.flow import signal_data
 from app.services.flow_strategy import Bar, Signal
+from app.services.flow_universe import ACTIVE_SYMBOLS, session_symbols
 from app.services.trading_calendar import ET
 
 NOW = datetime(2026, 12, 14, 10, 30, 8, tzinfo=ET)
@@ -64,7 +65,7 @@ def test_tracker_uses_current_underlying_only_and_links_entry():
     original = tracking_card(NOW.date(), state, bars, NOW, IDS)
     assert "/1/8888/321" in original.fields[0].value
     assert "PRIVATE" not in str(card.to_dict())
-    assert "行情 1/7" in card.description and "GLD" not in card.description
+    assert "行情 1/12" in card.description and "GLD" not in card.description
     stale = tracking_card(NOW.date(), state, bars, NOW + MINUTE, IDS)
     assert "标的 —" in stale.fields[0].value and "$100.20" not in stale.fields[0].value
     trade["reason"] = "TIME"
@@ -95,6 +96,25 @@ def test_tracker_uses_each_strategy_receipt_for_the_same_contract():
     assert not end.fields
     assert "**开盘首破**　跟踪中 **0**　已结束 **1**" in end.description
     assert "**区间突破动量**　跟踪中 **0**　已结束 **2**" in end.description
+
+
+def test_tracker_counts_dynamic_coverage_and_preserves_all_open_signals():
+    ranked = tuple(f"HOT{letter}" for letter in "ABCDEFGHIJKLMNO")
+    symbols = ACTIVE_SYMBOLS + ranked
+    trades = [dict(sample(), symbol=s, contract=f"{s} 12/18 100C") for s in symbols]
+    state = dict(trades=trades, receipts={f"entry{i}": i + 1 for i in range(len(trades))})
+    trend = dict(state, delivery="channels", receipts={f"entry{i}": i + 100 for i in range(27)})
+    bars = dict.fromkeys(symbols, [Bar(STAMP, 100, 101, 99, 100.2, 50)])
+    bars["HOTO"] = [Bar(STAMP - MINUTE, 100, 101, 99, 100.2, 50)]
+    with session_symbols(ranked):
+        card = tracking_card(NOW.date(), dict(state, trend=trend), bars, NOW, IDS)
+    assert "行情 26/27" in card.description and "分钟线缺失 · HOTO" in card.description
+    assert len(card.fields) <= 25 and len(card) < 6000
+    assert all(len(field.value) <= 1024 for field in card.fields)
+    for name in ("开盘首破", "区间突破动量"):
+        lines = [line for f in card.fields if f.name == name for line in f.value.splitlines()]
+        assert [line.split()[0] for line in lines] == list(symbols)
+        assert "标的 —" in lines[-1]
 
 
 @pytest.mark.parametrize(

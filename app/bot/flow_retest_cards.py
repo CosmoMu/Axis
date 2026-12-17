@@ -6,8 +6,9 @@ from decimal import Decimal
 
 import discord
 
-from app.bot.flow_cards import EQUITIES, _et
+from app.bot.flow_cards import _et
 from app.services.flow_retest import MINUTE, RECLAIM, WAITING
+from app.services.flow_universe import live_equities
 
 _STATES = {
     "waiting": ("待回踩", 0xFFD166),
@@ -106,10 +107,11 @@ async def publish_retests(
     state: dict, trend: dict | None, send, now: datetime | Callable[[], datetime]
 ) -> None:
     """Issue a fresh alert once. All later transitions edit its original receipt silently."""
+    equities = live_equities()
     groups = {}
     for book in (state, trend or {}):
         for item in book.get("retests", []):
-            if item["symbol"] in EQUITIES:
+            if item["symbol"] in equities:
                 groups.setdefault(marker(item), []).append((book, item))
 
     receipts = state.get("receipts", {})

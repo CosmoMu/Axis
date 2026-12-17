@@ -136,7 +136,7 @@ categories:
       - key: flow_radar
         name: "📡・个股雷达"
         type: text
-        topic: "NVDA、AMD、TSLA、AAPL、MSFT 的突破观察。待确认后跟踪 5 分钟，结果更新在原卡。正式入场请看「交易信号」。支持 /research。"
+        topic: "固定关注 NVDA、AMD、TSLA、AAPL、MSFT、MU、META、GOOGL、SNDK、SPCX，每天另选 15 只 Moomoo 热门个股。突破观察在原卡跟踪 5 分钟。正式入场请看「交易信号」。支持 /research。"
         everyone_view: false
         everyone_send: false
         newcomer_view: false

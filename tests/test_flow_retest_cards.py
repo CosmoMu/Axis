@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from app.bot.flow_retest_cards import marker, publish_retests, retest_card
+from app.services.flow_universe import session_symbols
 from app.services.trading_calendar import ET
 
 AT = datetime(2026, 12, 17, 10, 24, tzinfo=ET)
@@ -96,6 +97,15 @@ async def test_different_levels_are_distinct_and_gold_is_not_sent_or_edited():
     gold["status"] = "failed"
     await publish_retests(state, None, send, AT + MINUTE)
     assert send.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_ranked_and_fixed_stock_retests_share_the_active_equities():
+    state = {"retests": [dict(SETUP, symbol=s) for s in ("MU", "AVGO", "GLD", "QQQ", "XYZ")]}
+    send = _sender(state)
+    with session_symbols(["AVGO"]):
+        await publish_retests(state, None, send, AT)
+    assert [call.args[2].title.split()[0] for call in send.await_args_list] == ["MU", "AVGO"]
 
 
 @pytest.mark.asyncio

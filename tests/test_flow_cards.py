@@ -6,6 +6,7 @@ import pytest
 from app.bot.flow_cards import EQUITIES, market, radar, research
 from app.integrations.flow_quotes import SYMBOLS
 from app.services.flow_strategy import Bar
+from app.services.flow_universe import session_symbols
 from app.services.trading_calendar import ET
 
 START = datetime(2026, 12, 11, 9, 31, tzinfo=ET)
@@ -76,7 +77,7 @@ def test_early_session_does_not_present_provisional_levels_as_a_breakout():
     card = radar(data, NOW)
     assert "个股雷达" in card.title and "还在形成" in card.description
     assert "等待首破时段" in card.fields[-1].value
-    assert len(card.fields[:-1]) == len(EQUITIES) == 5
+    assert len(card.fields[:-1]) == len(EQUITIES) == 10
     assert "暂高 $104.00" in card.fields[0].value and "21/30" in card.fields[0].value
     assert "暂低 $96.00" in card.fields[1].value
     assert all("首次" not in field.name for field in card.fields[:-1])
@@ -211,3 +212,24 @@ def test_early_close_and_last_watch_update():
     data = {"AAPL": _session(cut)}
     assert "滚动 20 分钟" in radar(data, cut - timedelta(minutes=1)).fields[3].value
     assert "今日个股观察已结束" in radar(data, cut).fields[3].value
+
+
+def test_radar_shows_all_ranked_stocks_in_order_without_overflow():
+    ranked = tuple(f"HOT{letter}" for letter in "ABCDEFGHIJKLMNO")
+    end = NOW.replace(hour=10, minute=40)
+    bars = dict.fromkeys((*EQUITIES, *ranked, "GLD", "SPY", "QQQ"), _session(end, 100.7))
+    bars["HOTO"] = PRIOR  # Never reuse a stale quote as the latest minute.
+    with session_symbols(ranked):
+        card = radar(bars, end)
+    assert "固定 10 只 · 热门 15 只" in card.description
+    assert "缺少行情　HOTO" in card.description
+    assert not any(s in str(card.to_dict()) for s in ("SPY", "QQQ", "GLD"))
+    assert len(card.fields) == 14 and len(card) < 6000
+    assert all(len(f.value) <= 1024 for f in card.fields)
+    assert tuple(f.name.split(" · ")[0] for f in card.fields[:10]) == EQUITIES
+    extra = [line for f in card.fields[10:-1] for line in f.value.splitlines()]
+    assert [line.split("**")[1] for line in extra] == list(ranked)
+    assert extra[0] == "**HOTA** $100.70　↑ $100.80　↓ $99.70"
+    assert extra[-1] == "**HOTO**　等待分钟行情"
+    assert card.fields[-1].name == "判断规则"
+    assert "HOTA" not in str(radar(bars, end).to_dict())

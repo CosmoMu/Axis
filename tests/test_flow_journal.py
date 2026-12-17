@@ -14,6 +14,7 @@ from app.services.flow import advance
 from app.services.flow_journal import FlowJournal
 from app.services.flow_plan import premium_targets
 from app.services.flow_strategy import Bar
+from app.services.flow_universe import ACTIVE_SYMBOLS, session_symbols
 from app.services.flow_weighted import ACTIVE, TREND
 from app.services.trading_calendar import ET
 
@@ -228,6 +229,30 @@ async def test_restart_reuses_held_and_sampled_books_until_original_deadline(des
     _restart(desk)
     await desk.feed.sample_shadow(desk.now)
     assert request.call_count == 4
+
+
+@pytest.mark.asyncio
+async def test_restart_restores_only_live_ranked_watches_on_worker_thread(desk):
+    desk.ctx.get_market_snapshot.return_value = _ok(_book(THIN, 1.01, size=1))
+    await _poll(desk, {}, _bars(), TREND)
+    _, candidate = _records(desk)
+    code = "US.PLTR261218C102000"
+    with desk.path.open("a") as file:
+        for symbol in ("PLTR", "F"):
+            candidate["symbol"] = symbol
+            candidate["books"][0].update(code=code.replace("PLTR", symbol), symbol=symbol)
+            file.write(json.dumps(candidate) + "\n")
+    _restart(desk)
+    desk.now += MINUTE
+    log = desk.feed.journal
+    await log.restore(desk.now)  # First restart poll could still be waiting for the ranking.
+    with session_symbols(["PLTR"]):
+        log.bars(desk.now, dict.fromkeys(("F", "PLTR", "GLD", "MU"), _bars()["SPY"]))
+        await log.restore(desk.now)
+        assert log.due(desk.now) == [THIN, code]
+    row = _records(desk)[-1]
+    assert row["universe"] == [*ACTIVE_SYMBOLS, "PLTR"]
+    assert set(row["series"]) == {"MU", "PLTR"}
 
 
 @pytest.mark.asyncio

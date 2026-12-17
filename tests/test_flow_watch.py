@@ -280,9 +280,27 @@ def test_active_channel_trade_blocks_new_watch_but_not_a_final_update(family):
 
 
 def test_production_universe_never_competes_with_etfs():
-    assert EQUITIES == ("NVDA", "AMD", "TSLA", "AAPL", "MSFT")
+    assert EQUITIES == (
+        "NVDA",
+        "AMD",
+        "TSLA",
+        "AAPL",
+        "MSFT",
+        "MU",
+        "META",
+        "GOOGL",
+        "SNDK",
+        "SPCX",
+    )
     data = {s: sample() for s in SYMBOLS}
     for s in ("SPY", "QQQ", "GLD"):
         data[s][-1] = replace(data[s][-1], volume=9000)
     result = observe_watch({}, data, TRIGGER, EQUITIES)
     assert [unpack(item).symbol for item in result["events"]] == ["AAPL"]
+
+
+def test_one_missing_name_cannot_hide_a_valid_radar_event_until_after_cutoff():
+    bars = {"SPY": sample()}
+    assert not observe_watch({}, bars, TRIGGER.replace(second=10), ["SPY", "BE"])["events"]
+    late = observe_watch({}, bars, TRIGGER.replace(second=18), ["SPY", "BE"])
+    assert late["events"] == fresh()["events"]

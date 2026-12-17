@@ -12,6 +12,8 @@ from app.services.trading_calendar import ET
 
 MINUTE = timedelta(minutes=1)
 LIFETIME = 5
+# Leave one full 8-second poll before the :26 cutoff, even if a ticker is halted.
+PARTIAL_AT = 16
 WINDOW_LIMITS = (5, 3, 4)
 LIMIT = sum(WINDOW_LIMITS)
 PER_TICKER = 2
@@ -236,13 +238,13 @@ def observe_watch(
                 penultimate=follow[-2].close if n == LIFETIME else None,
                 retest=any(direction * (bar.close - event.level) <= 0 for bar in follow),
             )
-        elif finished or elapsed > LIFETIME or (elapsed == LIFETIME and now.second >= 20):
+        elif finished or elapsed > LIFETIME or (elapsed == LIFETIME and now.second >= PARTIAL_AT):
             item.update(slot=LIFETIME, gap=True, last=None)
 
     result = {**previous, "events": items}
     if finished or now.second > 25 or previous.get("scanned", "") >= minute.isoformat():
         return result
-    if now.second < 20 and sum(s[-1].ts == minute for s in rows.values()) < len(symbols):
+    if now.second < PARTIAL_AT and sum(s[-1].ts == minute for s in rows.values()) < len(symbols):
         return result
     result["scanned"] = minute.isoformat()
     # A pending delivery also reserves the symbol until that entry is marked missed.

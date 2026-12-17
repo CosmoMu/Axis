@@ -158,3 +158,68 @@ async def test_sqlite_restart_same_signal_single_dashboard_and_close(monkeypatch
         assert len(posts) == 9 and feed.bars.await_count == 3
     finally:
         await db.dispose()
+
+
+@pytest.mark.asyncio
+async def test_real_feed_roster_fallback_retry_persistence_restart_and_day_rollover():
+    import asyncio
+
+    from app.services.flow_universe import ACTIVE_SYMBOLS, live_symbols
+
+    db = Database("sqlite+aiosqlite:///:memory:")
+    async with db.engine.begin() as conn:
+        await conn.run_sync(GuildConfig.__table__.create)
+        await conn.run_sync(FlowSession.__table__.create)
+    now = datetime(2026, 12, 17, 10, 12, 21, tzinfo=ET)
+    names = (
+        "MRNA",
+        "AVGO",
+        "ORCL",
+        "INTC",
+        "TSM",
+        "BE",
+        "MSTR",
+        "ARM",
+        "NBIS",
+        "PLTR",
+        "WDC",
+        "COHR",
+        "SOFI",
+        "NFLX",
+        "CRWV",
+    )
+    read = []
+
+    async def bars(_):
+        read.append(await asyncio.to_thread(live_symbols))
+        return {}
+
+    feed = flow.FlowQuotes("", 0, sdk=True)
+    feed.hot_stocks = AsyncMock(side_effect=[(), names, ("MRNA", "AVGO")])
+    feed.bars = bars
+    feed.sample_shadow = AsyncMock()
+
+    def build():
+        cog = flow.FlowCog(MagicMock(), db, dict(guild_id=7), feed)
+        cog.publish = AsyncMock()
+        return cog
+
+    try:
+        cog = build()
+        for delta in (0, 1, 5):
+            await cog.tick(now + timedelta(minutes=delta))
+        assert read == [ACTIVE_SYMBOLS, ACTIVE_SYMBOLS, (*ACTIVE_SYMBOLS, *names)]
+        assert feed.hot_stocks.await_count == 2
+        async with db.session() as session:
+            saved = (await session.get(FlowSession, (7, now.date()))).payload
+            assert saved["hot_list"]["symbols"] == list(names)
+        assert live_symbols() == ACTIVE_SYMBOLS
+        other = build()
+        await other.tick(now + timedelta(minutes=6))
+        assert read[-1] == (*ACTIVE_SYMBOLS, *names)
+        assert feed.hot_stocks.await_count == 2
+        await other.tick(now + timedelta(days=1))
+        assert read[-1] == (*ACTIVE_SYMBOLS, "MRNA", "AVGO")
+        assert feed.hot_stocks.await_count == 3
+    finally:
+        await db.dispose()

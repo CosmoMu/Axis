@@ -22,10 +22,16 @@ from app.integrations.moomoo_market_data import _quote_time, moomoo_option_code
 from app.services.flow_journal import FlowJournal
 from app.services.flow_opening import previous_session
 from app.services.flow_strategy import Bar, Signal
-from app.services.flow_universe import ACTIVE_ETFS, ACTIVE_SYMBOLS
+from app.services.flow_universe import (
+    ACTIVE_ETFS,
+    ACTIVE_SYMBOLS,
+    live_symbols,
+    ranked_stocks,
+    valid_root,
+)
 from app.services.trading_calendar import ET, TradingCalendarService
 
-# The historical parser also accepts retired tickers. Live reads use ACTIVE_SYMBOLS.
+# The historical parser also accepts retired tickers. Live reads are gated by live_symbols().
 SYMBOLS = (*ACTIVE_SYMBOLS, "GLD")
 # SPXW is a separate read-only comparison. It never joins the signal universe.
 ETF_FUTURES = {"SPY": "MES / ES", "QQQ": "MNQ / NQ", "GLD": "MGC / GC"}
@@ -41,6 +47,7 @@ _BAD_CONTRACT = re.compile(
 _CONTRACT_SIZE = 100
 _LOTTO_STRIKES = 3
 _ENTRY_WINDOW = timedelta(seconds=26)
+_RANKED_ENTRY_CAP = 12
 logger = logging.getLogger(__name__)
 
 
@@ -76,7 +83,7 @@ def contract_code(symbol: str, side: str, spot: float, day: date) -> str:
     symbol, side = symbol.strip().upper(), side.strip().upper()
     price = Decimal(str(spot))
     if (
-        symbol not in SYMBOLS
+        (symbol not in SYMBOLS and not valid_root(symbol))
         or side not in {"CALL", "PUT"}
         or not price.is_finite()
         or not 0 < price < 100_000
@@ -220,7 +227,7 @@ def budget_codes(
 ) -> tuple[str, ...]:
     """Near-to-far search keys only. A key never establishes that a contract is listed."""
     symbol, side = symbol.strip().upper(), side.strip().upper()
-    if symbol not in SYMBOLS or side not in {"CALL", "PUT"}:
+    if (symbol not in SYMBOLS and not valid_root(symbol)) or side not in {"CALL", "PUT"}:
         return ()
     try:
         price = Decimal(str(spot))
@@ -388,7 +395,7 @@ def _completed_bars(code: str, frame: Any, end: datetime, *, last_five: bool = F
 
 def _parse_contract(code: str, today: date) -> tuple[str, date, float, str] | None:
     match = _OPTION.fullmatch(code)
-    if not match or match[1] not in SYMBOLS:
+    if not match or (match[1] not in SYMBOLS and not valid_root(match[1])):
         return None
     try:
         expiry = datetime.strptime(match[2], "%y%m%d").date()
@@ -470,7 +477,8 @@ class FlowQuotes:
         self._calendar = TradingCalendarService()
         self._lock = threading.Lock()
         self._context: Any = None
-        self._subscribed = False
+        self._subscribed: set[str] = set()
+        self._retry_sub: dict[str, float] = {}
         self._snapshots: deque[float] = deque()
         self._dates: dict[str, tuple[date, tuple[date, ...], float]] = {}
         self._spxw_listings: dict[date, tuple[float, dict]] = {}
@@ -496,7 +504,8 @@ class FlowQuotes:
             with suppress(Exception):
                 self._context.close()
         self._context = None
-        self._subscribed = False
+        self._subscribed.clear()
+        self._retry_sub.clear()
 
     async def close(self) -> None:
         await asyncio.to_thread(self._close)
@@ -516,12 +525,16 @@ class FlowQuotes:
             if not self._calendar.is_market_open(end) or end.time() <= time(9, 30):
                 return {}
             if self._prior_day != end.date():
+                if self._prior_day is not None:
+                    # Also covers a machine sleeping through the closing tick.
+                    self._disconnect()
+                    self._dates.clear()
                 self._prior_day = end.date()
                 self.prior_bars.clear()
             if end != self._bar_minute:
                 self._bars.clear()
                 self._bar_minute, self._retry_at = end, 0.0
-            if len(self._bars) < len(ACTIVE_SYMBOLS) and monotonic() >= self._retry_at:
+            if not all(s in self._bars for s in live_symbols()) and monotonic() >= self._retry_at:
                 self._retry_at = monotonic() + 5
                 try:
                     self._fetch_missing(end)
@@ -529,23 +542,145 @@ class FlowQuotes:
                     self._disconnect()
             return {symbol: list(bars) for symbol, bars in self._bars.items()}
 
+    def _subscribe(self, group: list[str], tick: float) -> None:
+        sdk = self._sdk
+        status, detail = self._context.subscribe(
+            [f"US.{s}" for s in group],
+            [sdk.SubType.K_1M],
+            subscribe_push=False,
+            session=sdk.Session.RTH,
+        )
+        if status == sdk.RET_OK:
+            self._subscribed.update(group)
+            for s in group:
+                self._retry_sub.pop(s, None)
+            return
+        if len(group) > 1 and _BAD_CONTRACT.search(str(detail)):
+            # Isolate a delisted/rejected root. Never fan out on quota failures.
+            mid = len(group) // 2
+            self._subscribe(group[:mid], tick)
+            self._subscribe(group[mid:], tick)
+            return
+        self._retry_sub.update(dict.fromkeys(group, tick + 60))
+        logger.warning("event=flow_subscription_unavailable count=%d", len(group))
+
+    async def hot_stocks(self, now: datetime) -> tuple[str, ...]:
+        """Short-lived ranking connection, never waits on the tracking SDK lock."""
+        if not self._calendar.is_market_open(_local(now)):
+            return ()
+        try:
+            async with asyncio.timeout(2):
+                return await asyncio.to_thread(self._rank_stocks, _local(now))
+        except Exception as exc:
+            logger.warning("event=flow_ranking_unavailable error_type=%s", type(exc).__name__)
+            return ()
+
+    def _rank_stocks(self, now: datetime) -> tuple[str, ...]:
+        sdk = self._sdk
+        if sdk is None:
+            import moomoo as sdk
+        sdk.SysConfig.enable_console_log(False)
+        ctx = sdk.OpenQuoteContext(host=self._host, port=self._port)
+        try:
+            status, result = ctx.get_hot_list(
+                sdk.Market.US,
+                sort_field=sdk.HotListSortField.AVERAGE_HEAT,
+                sort_dir=sdk.RankSortDir.DESCENDING,
+                count=60,
+                offset=0,
+            )
+            if status != sdk.RET_OK:
+                return ()
+            heat = result[1].to_dict("records")
+            codes = list(
+                dict.fromkeys(
+                    code
+                    for item in heat
+                    if isinstance(code := item.get("security"), str)
+                    and code.startswith("US.")
+                    and valid_root(code[3:])
+                    and code[3:] not in ACTIVE_SYMBOLS
+                )
+            )
+            if not codes:
+                return ()
+            status, frame = ctx.get_stock_basicinfo(
+                sdk.Market.US, sdk.SecurityType.STOCK, code_list=codes
+            )
+            if status != sdk.RET_OK:
+                return ()
+            securities = frame.to_dict("records")
+            # US static data often reports suspension as N/A. Verify it on a
+            # single fresh batch, without subscribing to the whole leader board.
+            stocks = [
+                row["code"]
+                for row in securities
+                if row.get("code") in codes
+                and row.get("stock_type") == "STOCK"
+                and row.get("delisting") is False
+            ]
+            if not stocks:
+                return ()
+            # Charge even the separate ranking connection to the common snapshot budget.
+            if not self._lock.acquire(blocking=False):
+                return ()
+            try:
+                tick = monotonic()
+                if sum(tick - t < 30 for t in self._snapshots) >= _RANKED_ENTRY_CAP:
+                    return ()
+                self._snapshots.append(tick)
+            finally:
+                self._lock.release()
+            status, snapshot = ctx.get_market_snapshot(stocks)
+            if status != sdk.RET_OK:
+                return ()
+            fresh = set()
+            for row in snapshot.to_dict("records"):
+                stamp = _quote_time(row.get("update_time"))
+                if (
+                    not stamp
+                    or stamp.date() != now.date()
+                    or not -5 <= (now - stamp).total_seconds() <= 120
+                ):
+                    continue
+                try:
+                    if (
+                        row["suspension"] is False
+                        and 0 < float(row["last_price"]) < math.inf
+                        and 0 < float(row["volume"]) < math.inf
+                    ):
+                        fresh.add(row["code"])
+                except (ValueError, KeyError, TypeError):
+                    continue
+            return ranked_stocks(heat, [s for s in securities if s.get("code") in fresh])
+        finally:
+            ctx.close()
+
     def _fetch_missing(self, end: datetime) -> None:
         context = self._connect()
         sdk = self._sdk
-        if not self._subscribed:
-            status, _ = context.subscribe(
-                [f"US.{s}" for s in ACTIVE_SYMBOLS],
-                [sdk.SubType.K_1M],
-                subscribe_push=False,
-                session=sdk.Session.RTH,
-            )
-            if status != sdk.RET_OK:
-                self._disconnect()
-                return
-            self._subscribed = True
+        tick = monotonic()
+        missing = [
+            s
+            for s in live_symbols()
+            if s not in self._subscribed and self._retry_sub.get(s, 0) <= tick
+        ]
+        # A rejected ranked stock cannot invalidate the fixed subscriptions.
+        for fixed in (True, False):
+            group = [s for s in missing if (s in ACTIVE_SYMBOLS) == fixed]
+            if group:
+                try:
+                    self._subscribe(group, tick)
+                except Exception as exc:
+                    if fixed and not self._subscribed:
+                        raise
+                    self._retry_sub.update(dict.fromkeys(group, tick + 60))
+                    logger.warning(
+                        "event=flow_subscription_failed error_type=%s", type(exc).__name__
+                    )
         errors = 0
-        for symbol in ACTIVE_SYMBOLS:
-            if symbol in self._bars:
+        for symbol in live_symbols():
+            if symbol in self._bars or symbol not in self._subscribed:
                 continue
             code = f"US.{symbol}"
             # One larger existing RTH read per ETF per session. No extra subscription
@@ -553,12 +688,18 @@ class FlowQuotes:
             extend = (
                 self.opening_enabled and symbol in ACTIVE_ETFS and symbol not in self.prior_bars
             )
-            status, frame = context.get_cur_kline(
-                code, 800 if extend else 390, sdk.KLType.K_1M, sdk.AuType.NONE
-            )
-            if extend and status != sdk.RET_OK:
-                self.prior_bars[symbol] = []
-                status, frame = context.get_cur_kline(code, 390, sdk.KLType.K_1M, sdk.AuType.NONE)
+            try:
+                status, frame = context.get_cur_kline(
+                    code, 800 if extend else 390, sdk.KLType.K_1M, sdk.AuType.NONE
+                )
+                if extend and status != sdk.RET_OK:
+                    self.prior_bars[symbol] = []
+                    status, frame = context.get_cur_kline(
+                        code, 390, sdk.KLType.K_1M, sdk.AuType.NONE
+                    )
+            except Exception:
+                errors += 1
+                continue
             if status != sdk.RET_OK:
                 errors += 1
                 continue
@@ -575,8 +716,21 @@ class FlowQuotes:
                     except Exception as exc:
                         self.prior_bars[symbol] = []
                         logger.warning("event=flow_prior_missing error_type=%s", type(exc).__name__)
-        if errors == len(ACTIVE_SYMBOLS):
+        if self._subscribed and errors == len(self._subscribed):
             self._disconnect()
+
+    def ranked_entry_available(self, now: datetime) -> bool:
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            tick = monotonic()
+            deadline = now.replace(second=0, microsecond=0) + _ENTRY_WINDOW
+            return (
+                _local(self._clock()) < deadline
+                and sum(tick - t < 30 for t in self._snapshots) < _RANKED_ENTRY_CAP
+            )
+        finally:
+            self._lock.release()
 
     async def expirations(self, symbol: str, now: datetime) -> tuple[date, ...]:
         """Cache confirmed non-0DTE listings per underlying, not market prices."""
@@ -584,7 +738,7 @@ class FlowQuotes:
 
     def _read_expirations(self, symbol: str, now: datetime) -> tuple[date, ...]:
         with self._lock:
-            if symbol not in ACTIVE_SYMBOLS or not self._calendar.is_market_open(now):
+            if symbol not in live_symbols() or not self._calendar.is_market_open(now):
                 return ()
             day = now.date()
             cached = self._dates.get(symbol)
@@ -618,8 +772,12 @@ class FlowQuotes:
             return None
         return (await self.quotes([code], now)).get(code)
 
-    async def quotes(self, codes: list[str], now: datetime) -> dict[str, OptionQuote]:
-        return await asyncio.to_thread(self._read_quotes, list(codes), _local(now))
+    async def quotes(
+        self, codes: list[str], now: datetime, *, ranked_entry: bool = False
+    ) -> dict[str, OptionQuote]:
+        return await asyncio.to_thread(
+            self._read_quotes, list(codes), _local(now), ranked_entry=ranked_entry
+        )
 
     async def lotto_quotes(self, codes: list[str], now: datetime) -> dict[str, OptionQuote]:
         return await asyncio.to_thread(self._read_quotes, list(codes), _local(now), lotto=True)
@@ -717,7 +875,13 @@ class FlowQuotes:
             logger.warning("event=flow_shadow_sample_failed error_type=%s", type(exc).__name__)
 
     def _read_quotes(
-        self, codes: list[str], now: datetime, *, shadow: bool = False, lotto: bool = False
+        self,
+        codes: list[str],
+        now: datetime,
+        *,
+        shadow: bool = False,
+        lotto: bool = False,
+        ranked_entry: bool = False,
     ) -> dict[str, OptionQuote]:
         if not self._lock.acquire(blocking=not shadow):
             return {}
@@ -734,14 +898,16 @@ class FlowQuotes:
             wanted = {
                 code: info
                 for code in codes
-                if (info := parse(code, now.date())) and info[0] in ACTIVE_SYMBOLS
+                if (info := parse(code, now.date())) and info[0] in live_symbols()
             }
             if not wanted or len(wanted) > (2 * _LOTTO_STRIKES if lotto else 400):
                 return {}
             result: dict[str, OptionQuote] = {}
             seen: set[str] = set()
             try:
-                for row, received in self._snapshot_rows(list(wanted), now, shadow=shadow):
+                for row, received in self._snapshot_rows(
+                    list(wanted), now, shadow=shadow, ranked_entry=ranked_entry
+                ):
                     code = row.get("code")
                     if not isinstance(code, str) or code not in wanted:
                         continue
@@ -785,7 +951,7 @@ class FlowQuotes:
             self._lock.release()
 
     def _snapshot_rows(
-        self, codes: list[str], now: datetime, *, shadow: bool = False
+        self, codes: list[str], now: datetime, *, shadow: bool = False, ranked_entry: bool = False
     ) -> Iterator[tuple[dict[str, Any], datetime]]:
         """Isolate explicitly rejected contracts without retrying outages or rate limits."""
         pending = [codes]
@@ -793,15 +959,17 @@ class FlowQuotes:
         deadline = minute + (_ENTRY_WINDOW if now.second < 26 else timedelta(minutes=1))
         # Eleven calls suffice to isolate one unnamed bad key among 32 candidates.
         # Do not consume the full rolling quota when an entire chain is unavailable.
-        for _ in range(11):
+        # Reserve quotes for held positions and the fixed list even on a burst of
+        # breakouts. The lower ceiling only applies to discovering NEW ranked entries.
+        cap = 8 if shadow else (_RANKED_ENTRY_CAP if ranked_entry else 20)
+        for _ in range(3 if ranked_entry else 11):
             if not pending:
                 return
             # Every retry consumes the same OpenD budget as the original request.
             tick = monotonic()
             while self._snapshots and tick - self._snapshots[0] >= 30:
                 self._snapshots.popleft()
-            # Preserve capacity for at least one full production retry sequence.
-            if len(self._snapshots) >= (8 if shadow else 20):
+            if len(self._snapshots) >= cap or (ranked_entry and _local(self._clock()) >= deadline):
                 return
             batch = pending.pop()
             self._snapshots.append(tick)
@@ -886,7 +1054,7 @@ class PollQuotes:
         """A missing cap allows a conditional quote only with a positive minimum."""
         local = _local(now)
         if (
-            symbol.strip().upper() not in ACTIVE_SYMBOLS
+            symbol.strip().upper() not in live_symbols()
             or local.second >= 26
             or not 0 < minimum < math.inf
         ):
@@ -898,6 +1066,12 @@ class PollQuotes:
         if not codes:
             return None
         if signal is not None:
+            if (
+                symbol not in ACTIVE_SYMBOLS
+                and type(self.source) is FlowQuotes
+                and not self.source.ranked_entry_available(local)
+            ):
+                return None
             dates = await self.source.expirations(symbol, local)
             listed = tuple(
                 code
@@ -906,7 +1080,7 @@ class PollQuotes:
                 for code in generate(symbol, side, spot, local.date(), expiry=expiry)
             )
             codes = listed or codes
-        books = await self.quotes(list(codes), now)
+        books = await self.quotes(list(codes), now, ranked_entry=symbol not in ACTIVE_SYMBOLS)
         if observed is not None:
             observed.extend(books.values())
         total = Decimal(str(total_target)) if total_target is not None else None
@@ -932,10 +1106,15 @@ class PollQuotes:
                     ranked.append((rank, book))
         return min(ranked, key=lambda item: item[0])[1] if ranked else None
 
-    async def quotes(self, codes: list[str], now: datetime) -> dict[str, OptionQuote]:
+    async def quotes(
+        self, codes: list[str], now: datetime, *, ranked_entry: bool = False
+    ) -> dict[str, OptionQuote]:
         missing = [code for code in dict.fromkeys(codes) if (now, code) not in self._books]
         if missing:
-            replies = await self.source.quotes(missing, now)
+            if ranked_entry and type(self.source) is FlowQuotes:
+                replies = await self.source.quotes(missing, now, ranked_entry=True)
+            else:
+                replies = await self.source.quotes(missing, now)
             for code in missing:
                 self._books[now, code] = replies.get(code)
         return {code: book for code in codes if (book := self._books[now, code]) is not None}

@@ -45,8 +45,16 @@ from app.services.flow_opening import opening_snapshot
 from app.services.flow_opening_rules import LIVE_MODE, board_active, cut_time, update_board
 from app.services.flow_plan import CONTROLS, PRIMARY, premium_targets
 from app.services.flow_portfolio import daily as review_portfolio
-from app.services.flow_universe import ACTIVE_ETFS, ACTIVE_SYMBOLS
-from app.services.flow_watch import observe_watch, unpack, watch_marker
+from app.services.flow_universe import (
+    ACTIVE_ETFS,
+    HOT_LIMIT,
+    HOT_SOURCE,
+    extra_symbols,
+    live_equities,
+    live_symbols,
+    session_symbols,
+)
+from app.services.flow_watch import PARTIAL_AT, observe_watch, unpack, watch_marker
 from app.services.flow_weighted import ACTIVE, TREND
 from app.services.trading_calendar import ET, TradingCalendarService
 
@@ -114,6 +122,9 @@ class FlowCog(commands.Cog):
         self.feed = feed
         self.lookup_spxw = SpxwLookup()
         self._sample: asyncio.Task | None = None
+        self._hot_day: date | None = None
+        self._hot: dict = {}
+        self._hot_retry: datetime | None = None
         self._reviewed: date | None = None
         self._retry_review: datetime | None = None
         self.trend_enabled = trend_enabled
@@ -227,8 +238,8 @@ class FlowCog(commands.Cog):
             opened = close.replace(hour=9, minute=30)
             state["expected"] = int((close - opened).total_seconds() // 60) - 1
         if (
-            not all(bars.get(s) for s in ACTIVE_SYMBOLS)
-            and now.second >= 20
+            not all(bars.get(s) for s in live_symbols())
+            and now.second >= PARTIAL_AT
             and state.get("gap") != minute
         ):
             state["gap"] = minute
@@ -426,6 +437,31 @@ class FlowCog(commands.Cog):
             except Exception as exc:
                 logger.warning("event=flow_spxw_failed error_type=%s", type(exc).__name__)
 
+    async def _daily_radar(self, now: datetime) -> tuple[str, ...]:
+        """Freeze the ranked names in the same session as their watches/receipts."""
+        if type(self.feed) is not FlowQuotes:
+            return ()
+        today = now.date()
+        if self._hot_day != today:
+            async with self.database.session() as session:
+                row = await session.get(FlowSession, (self.ids["guild_id"], today))
+                saved = row.payload.get("hot_list") if row else None
+            self._hot_day, self._hot_retry, self._hot = today, None, {}
+            if isinstance(saved, dict) and isinstance(saved.get("symbols"), list):
+                self._hot = saved
+        current = extra_symbols(self._hot.get("symbols", ()))
+        if len(current) == HOT_LIMIT or (self._hot_retry and now < self._hot_retry):
+            return current
+        self._hot_retry = now + timedelta(minutes=5)
+        ranked = await self.feed.hot_stocks(now)
+        symbols = extra_symbols((*current, *ranked))
+        if symbols != current:
+            self._hot = dict(source=HOT_SOURCE, asof=now.isoformat(), symbols=list(symbols))
+            logger.info("event=flow_ranking_ready count=%d", len(symbols))
+        elif not symbols:
+            logger.warning("event=flow_ranking_empty retry_minutes=5")
+        return symbols
+
     async def tick(self, now: datetime):
         today = now.date()
         if today != self.checked and (self.retry_prior is None or now >= self.retry_prior):
@@ -472,6 +508,11 @@ class FlowCog(commands.Cog):
         if now.second < 4 or self.last == minute:
             return
         started = monotonic()
+        with session_symbols(await self._daily_radar(now)):
+            await self._open_tick(now, close, started)
+
+    async def _open_tick(self, now: datetime, close: datetime, started: float):
+        today, minute = now.date(), now.replace(second=0, microsecond=0)
         bars = await self.feed.bars(now)
         async with self.database.session() as session:
             identity = (self.ids["guild_id"], today)
@@ -480,6 +521,8 @@ class FlowCog(commands.Cog):
                 row = FlowSession(guild_id=identity[0], session_date=today, payload={})
                 session.add(row)
             state = deepcopy(row.payload)
+            if self._hot:
+                state["hot_list"] = self._hot
             poll = await self._advance_plans(state, bars, now, close)
             channel_etfs = self.etf_enabled and self._channel_trend(state) is not None
             if channel_etfs and now >= close - timedelta(minutes=15):
@@ -493,7 +536,7 @@ class FlowCog(commands.Cog):
                 await self._compare_spy(row.payload, state, now, started)
             row.payload = state
             await session.commit()
-        retry = not all(bars.get(s) for s in ACTIVE_SYMBOLS) and now.second < 20
+        retry = not all(bars.get(s) for s in live_symbols()) and now.second < PARTIAL_AT
         if channel_etfs and now.second < 20 and minute == close - timedelta(minutes=15):
             retry = retry or flow_lotto.KEY not in state
         pending = (channel_etfs and flow_lotto.needs_poll(state)) or any(
@@ -524,7 +567,8 @@ class FlowCog(commands.Cog):
                 finish(trend)
             row.payload = state
             await session.commit()
-        await self.publish(day, {}, datetime.now(ET), dashboard=False)
+        with session_symbols(state.get("hot_list", {}).get("symbols", [])):
+            await self.publish(day, {}, datetime.now(ET), dashboard=False)
 
     async def publish(self, day, bars, now, *, dashboard, started=None, poll=None):
         guild = self.bot.get_guild(self.ids["guild_id"])
@@ -816,7 +860,7 @@ class FlowCog(commands.Cog):
             if dashboard or state.get("finished"):
                 try:
                     state["watch"] = await asyncio.to_thread(
-                        observe_watch, state, bars, now, flow_cards.EQUITIES
+                        observe_watch, state, bars, now, live_equities()
                     )
                     radar_id = receipts.get("flow_radar")
                     room_id = self.ids.get("channels", {}).get("flow_radar")
@@ -827,7 +871,7 @@ class FlowCog(commands.Cog):
                         if item.get("missed"):
                             continue
                         event = unpack(item)
-                        if event.symbol not in flow_cards.EQUITIES:
+                        if event.symbol not in live_equities():
                             continue
                         marker = watch_marker(event)
                         elapsed = monotonic() - started if started is not None else 0

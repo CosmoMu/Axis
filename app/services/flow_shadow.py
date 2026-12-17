@@ -20,7 +20,7 @@ from app.services.flow_strategy import (
     _sessions,
     exit_check,
 )
-from app.services.flow_universe import ACTIVE_SYMBOLS
+from app.services.flow_universe import live_symbols
 from app.services.flow_weighted import ACTIVE, FAMILIES, candidates
 from app.services.trading_calendar import ET
 
@@ -182,8 +182,9 @@ def observe(state: dict, bars: dict[str, list[Bar]], now: datetime, close: datet
     )
     if shadow["finished"] or shadow["date"] != now.date().isoformat():
         return
+    symbols = live_symbols()
     for symbol, series in bars.items():
-        if symbol not in ACTIVE_SYMBOLS or not series or _local(series[-1].ts) != minute:
+        if symbol not in symbols or not series or _local(series[-1].ts) != minute:
             continue
         seen = shadow["seen"].get(symbol)
         if seen and datetime.fromisoformat(seen) >= minute:
