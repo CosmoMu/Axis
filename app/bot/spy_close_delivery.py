@@ -121,3 +121,17 @@ async def bump(channel: discord.TextChannel, day: date) -> int | None:
         file = discord.File(BytesIO(data), _FILENAME)
         card.set_image(url=f"attachment://{_FILENAME}")
     return await _replace(channel, card, file, boards, edit=False)
+
+
+async def annotate(channel: discord.TextChannel, day: date, summary: str) -> None:
+    """Append actuals once to the existing card only, never recreate deleted history."""
+    _, boards = await _history(channel, day)
+    if not boards:
+        return
+    message = boards[0]
+    card = message.embeds[0].copy()
+    name = "收盘核对"
+    if any(field.name == name for field in card.fields):
+        return
+    card.add_field(name=name, value=summary, inline=False)
+    await message.edit(embed=card, allowed_mentions=discord.AllowedMentions.none())

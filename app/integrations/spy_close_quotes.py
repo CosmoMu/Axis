@@ -7,7 +7,7 @@ import math
 import threading
 from collections import defaultdict
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from itertools import accumulate
 from typing import Any
@@ -26,6 +26,12 @@ _MIN_PER_SIDE = 2
 
 type Pair = tuple[str, str]
 type Row = dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class _Batch:
+    snapshot: GexSnapshot
+    volumes: dict[str, tuple[int, int]]
 
 
 class SpyCloseDataError(RuntimeError):
@@ -94,6 +100,15 @@ def _active(row: Row, now: datetime) -> bool:
     )
 
 
+def _day_volume(row: Row) -> int | None:
+    value = row.get("volume")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float) and not value.is_integer():
+        return None
+    return int(value) if value >= 0 else None
+
+
 def _contract(
     row: Row, day: date, strike: float, side: OptionSide, now: datetime
 ) -> GexOptionContract | None:
@@ -118,7 +133,7 @@ def _contract(
 
 def _snapshot(
     slot: datetime, spot: float, pairs: dict[float, Pair], rows: list[Row], now: datetime
-) -> GexSnapshot:
+) -> _Batch:
     quotes = {row.get("code"): row for row in rows}
     stock = quotes.get(_SYMBOL, {})
     last = _positive(stock.get("last_price"))
@@ -134,6 +149,7 @@ def _snapshot(
 
     # A missing leg is unknown. Omitting its pair avoids a fictitious signed imbalance.
     contracts = []
+    volumes: dict[str, tuple[int, int]] = {}
     valid = set()
     fresh = set()
     for strike, (call_code, put_code) in pairs.items():
@@ -144,6 +160,9 @@ def _snapshot(
         if c and p:
             contracts.extend((c, p))
             valid.add(strike)
+            call_volume, put_volume = _day_volume(call), _day_volume(put)
+            if call_volume is not None and put_volume is not None:
+                volumes[format(strike, "g")] = (call_volume, put_volume)
             if _active(call, now) and _active(put, now):
                 fresh.add(strike)
     core = sorted(pairs, key=lambda strike: abs(strike - spot))[:3]
@@ -172,7 +191,7 @@ def _snapshot(
                 gex.analysis_zh[2],
             ),
         )
-    return replace(gex, skipped_contracts=2 * len(pairs) - len(contracts))
+    return _Batch(replace(gex, skipped_contracts=2 * len(pairs) - len(contracts)), volumes)
 
 
 class SpyCloseQuotes:
@@ -188,7 +207,18 @@ class SpyCloseQuotes:
         self._day: date | None = None
         self._pairs: dict[float, Pair] = {}
         self._attempt: datetime | None = None
-        self._cached: GexSnapshot | None = None
+        self._cached: _Batch | None = None
+
+    def volumes(self, snapshot: GexSnapshot) -> dict[str, list[int]]:
+        """Return cumulative CALL/PUT volumes from this exact current-cycle read."""
+        batch = self._cached
+        if (
+            batch is None
+            or batch.snapshot is not snapshot
+            or _cycle(snapshot.timestamp_et) != _cycle(_now())
+        ):
+            return {}
+        return {key: list(pair) for key, pair in batch.volumes.items()}
 
     async def fetch(self, slot: datetime, spot: float) -> GexSnapshot:
         return await asyncio.to_thread(self._fetch, slot, spot)
@@ -214,12 +244,13 @@ class SpyCloseQuotes:
             ):
                 raise SpyCloseDataError("SPY_SLOT_INVALID")
             if self._attempt == cycle:
-                if self._cached and self._cached.timestamp_et == slot and self._cached.spot == spot:
-                    return self._cached
+                cached = self._cached.snapshot if self._cached else None
+                if cached and cached.timestamp_et == slot and cached.spot == spot:
+                    return cached
                 raise SpyCloseDataError("SPY_SLOT_ALREADY_ATTEMPTED")
             self._attempt, self._cached = cycle, None
             self._cached = self._read(slot, spot)
-            return self._cached
+            return self._cached.snapshot
         except SpyCloseDataError:
             raise
         except Exception:
@@ -227,7 +258,7 @@ class SpyCloseQuotes:
         finally:
             self._guard.release()
 
-    def _read(self, slot: datetime, spot: float) -> GexSnapshot:
+    def _read(self, slot: datetime, spot: float) -> _Batch:
         from moomoo import RET_OK, OpenQuoteContext, SysConfig
 
         SysConfig.enable_console_log(False)

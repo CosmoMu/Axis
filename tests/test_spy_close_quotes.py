@@ -4,6 +4,7 @@ import asyncio
 import sys
 import threading
 from collections import deque
+from dataclasses import replace
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
@@ -241,3 +242,51 @@ async def test_sdk_details_are_sanitized(quotes):
         await SpyCloseQuotes("", 0).fetch(_SLOT, _SPOT)
     assert str(exc.value) == exc.value.code == "SPY_OPEND_UNAVAILABLE"
     assert quotes.closed == 1
+
+
+@pytest.mark.asyncio
+async def test_cumulative_volumes_use_only_exact_valid_pairs_from_existing_batch(quotes):
+    quotes.overrides = {
+        (722, "CALL"): {"volume": None},
+        (723, "PUT"): {"volume": 1.5},
+        (723.5, "CALL"): {"volume": False},
+        (724, "PUT"): {"volume": float("inf")},
+        (725, "CALL"): {"volume": 1982.0},
+        (725, "PUT"): {"volume": 1691},
+        (726.5, "CALL"): {"volume": 0},
+        (727, "PUT"): {"volume": -1},
+        (728, "PUT"): {"volume": float("nan")},
+        (729, "CALL"): {"option_gamma": None},
+        (730, "PUT"): {"update_time": "2026-12-18 13:20:00"},
+    }
+    feed = SpyCloseQuotes("", 0)
+    snapshot = await feed.fetch(_SLOT, _SPOT)
+    volumes = feed.volumes(snapshot)
+    assert volumes["725"] == [1982, 1691]
+    assert volumes["726.5"] == [0, 1000]
+    assert not volumes.keys() & {"722", "723", "723.5", "724", "727", "728", "729", "730"}
+    assert all(type(n) is int for pair in volumes.values() for n in pair)
+    assert feed.volumes(replace(snapshot)) == {}
+    volumes["725"][0] = 0
+    assert feed.volumes(await feed.fetch(_SLOT, _SPOT))["725"] == [1982, 1691]
+    assert len(quotes.batches) == len(quotes.chains) == 1
+
+
+@pytest.mark.asyncio
+async def test_no_volume_carryover_on_new_cycle_or_failed_read(quotes):
+    feed = SpyCloseQuotes("", 0)
+    first = await feed.fetch(_SLOT, _SPOT)
+    assert feed.volumes(first)["726"] == [1000, 1000]
+    quotes.now += timedelta(minutes=5)
+    assert feed.volumes(first) == {}
+    quotes.overrides = {(726, "PUT"): {"volume": None}, (725, "CALL"): {"volume": 1234}}
+    second = await feed.fetch(_SLOT + timedelta(minutes=5), _SPOT)
+    assert feed.volumes(first) == {}
+    assert "726" not in feed.volumes(second)
+    assert feed.volumes(second)["725"] == [1234, 1000]
+    quotes.now += timedelta(minutes=5)
+    quotes.overrides = {"spot": {"suspension": True}}
+    with pytest.raises(SpyCloseDataError, match="STALE"):
+        await feed.fetch(_SLOT + timedelta(minutes=10), _SPOT)
+    assert feed.volumes(second) == {}
+    assert len(quotes.batches) == 3

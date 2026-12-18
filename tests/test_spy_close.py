@@ -137,6 +137,7 @@ async def desk(monkeypatch):
     monkeypatch.setattr(board.spy_close_delivery, "upsert", AsyncMock(return_value=51))
     monkeypatch.setattr(board.spy_close_delivery, "bump", AsyncMock(return_value=52))
     quotes = AsyncMock()
+    quotes.volumes = MagicMock(return_value={})
     quotes.fetch.return_value = snapshot(bars())
     cog = FlowCog(bot, db, ids, SimpleNamespace(), spy_close=quotes)
     try:
@@ -231,4 +232,55 @@ async def test_bumps_only_for_other_messages_in_this_market_channel(desk, monkey
     board.spy_close_delivery.bump.assert_awaited_once()
     saved = await read_saved(b)
     assert saved["message_id"] == 52 and len(saved["history"]) == 1
+    b.quotes.fetch.assert_awaited_once()
+
+
+def test_frozen_batch_uses_options_only_on_adjacent_matching_strikes():
+    from app.services.spy_close_models import MODELS, forecasts
+
+    rows = bars()
+    snap = snapshot(rows)
+    points = list(snap.by_strike)
+    snap = replace(
+        snap,
+        gamma_magnet=101,
+        by_strike=tuple([replace(points[0], strike=98), *points, replace(points[-1], strike=102)]),
+    )
+    volumes = {str(k): [100, 100] for k in range(98, 103)}
+    before = {
+        "asof": (rows[-1].ts - 5 * MIN).isoformat(),
+        "magnet": 100,
+        "volumes": {str(k): [80, 80] for k in range(98, 103)},
+    }
+    batch = forecasts(rows, snap, END, 96, volumes, before)
+    assert set(batch.estimates) == set(MODELS)
+    assert batch.estimates["original"] == estimate(rows, snap, END)
+    assert batch.inputs["magnet_shift"] == 1 and batch.inputs["atm_share"] == 0.6
+    assert batch.inputs["gap"] > 0
+    assert batch.inputs["vwap"] < snap.spot
+    assert len({result.center for result in batch.estimates.values()}) > 3
+    volumes["100"] = [0, 0]
+    assert forecasts(rows, snap, END, 96, volumes, before).inputs["atm_share"] is None
+    before["asof"] = (rows[-1].ts - 10 * MIN).isoformat()
+    stale = forecasts(rows, snap, END, None, volumes, before)
+    assert all(stale.inputs[k] is None for k in ("magnet_shift", "atm_share", "gap"))
+
+
+@pytest.mark.asyncio
+async def test_freeze_model_and_store_all_comparisons_without_multiple_sends(desk):
+    from app.services.spy_close_models import MODELS, VERSION
+
+    b, now = desk
+    b.quotes.volumes.return_value = {"100": [124, 126]}
+    choice = {"version": VERSION, "model": "revert", "source": "live"}
+    b.schedule(bars(), now[0], END, {"choice": choice}, 96)
+    await b._update
+    saved = await read_saved(b)
+    assert saved["choice"] == choice
+    assert saved["latest"]["model"] == "revert"
+    assert saved["latest"]["center"] == saved["latest"]["centers"]["revert"]
+    assert set(saved["history"]["10:00"]["centers"]) == set(MODELS)
+    assert not saved["history"]["10:00"].get("volumes")
+    assert saved["latest"]["volumes"] == {"100": [124, 126]}
+    board.spy_close_delivery.upsert.assert_awaited_once()
     b.quotes.fetch.assert_awaited_once()

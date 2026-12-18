@@ -15,8 +15,11 @@ from app.db.models import FlowSession
 from app.db.session import Database
 from app.integrations.spy_close_quotes import SpyCloseDataError, SpyCloseQuotes
 from app.market_intelligence.gex_explorer.models import GexSnapshot
-from app.services.flow_strategy import Bar
-from app.services.spy_close import INTERVAL, Estimate, cycle, estimate
+from app.services import spy_close_review
+from app.services.flow_strategy import Bar, _close
+from app.services.spy_close import INTERVAL, Estimate, cycle
+from app.services.spy_close_models import MODELS, VERSION, forecasts
+from app.services.spy_close_score import CHECKS
 from app.services.trading_calendar import ET
 
 log = logging.getLogger(__name__)
@@ -70,12 +73,26 @@ def _card(
     )
 
 
+def _summary(report: dict, now: datetime) -> str:
+    end = _close(now.date())
+    lines = [f"**实际收盘 ${report['actual']:.2f}** · {now:%H:%M} ET 核对"]
+    for minutes in (*CHECKS, 5):
+        key = (end - timedelta(minutes=minutes)).strftime("%H:%M")
+        row = report["published"].get(key)
+        if row:
+            lines.append(f"{key} 估计 ${row['center']:.2f} · 相差 ${abs(row['error']):.2f}")
+    return "\n".join(lines)
+
+
 class SpyCloseBoard:
     def __init__(self, bot: discord.Client, database: Database, ids: dict, quotes: SpyCloseQuotes):
         self.bot, self.db, self.ids, self.quotes = bot, database, ids, quotes
         self._lock = asyncio.Lock()
         self._update: asyncio.Task | None = None
         self._move: asyncio.Task | None = None
+        self._review: asyncio.Task | None = None
+        self._review_phase = None
+        self._review_retry: datetime | None = None
         self._dirty = False
         self._last: datetime | None = None
         self._attempt: datetime | None = None
@@ -84,7 +101,14 @@ class SpyCloseBoard:
         guild = self.bot.get_guild(self.ids["guild_id"])
         return private_room(guild, self.ids, "flow_market")
 
-    def schedule(self, bars: tuple[Bar, ...], now: datetime, close: datetime, saved: dict):
+    def schedule(
+        self,
+        bars: tuple[Bar, ...],
+        now: datetime,
+        close: datetime,
+        saved: dict,
+        prior_close: float | None = None,
+    ):
         slot = cycle(now, close)
         if not slot or self._last == slot or (self._update and not self._update.done()):
             return
@@ -97,10 +121,12 @@ class SpyCloseBoard:
         if self._attempt == stamp:
             return
         self._attempt = stamp
-        previous = None
+        previous = {}
         if saved.get("slot") == (slot - INTERVAL).isoformat():
-            previous = saved.get("latest", {}).get("center")
-        self._update = asyncio.create_task(self._refresh(bars, stamp, slot, close, previous))
+            previous = saved.get("latest", {})
+        self._update = asyncio.create_task(
+            self._refresh(bars, stamp, slot, close, previous, prior_close, saved.get("choice"))
+        )
 
     def on_message(self, message: discord.Message):
         if (
@@ -132,7 +158,7 @@ class SpyCloseBoard:
             except Exception as exc:
                 log.warning("event=spy_close_move_failed error_type=%s", type(exc).__name__)
 
-    async def _save(self, day: date, message_id: int, slot=None, observation=None):
+    async def _save(self, day: date, message_id: int, slot=None, observation=None, choice=None):
         # A FLOW writer can commit while the SDK or Discord is busy. Merge into
         # the current row only after delivery, never into the pre-fetch payload.
         async with self.db.session() as session:
@@ -144,11 +170,16 @@ class SpyCloseBoard:
             board["message_id"] = message_id
             if slot:
                 board.update(slot=slot.isoformat(), latest=observation)
-                board.setdefault("history", {})[slot.strftime("%H:%M")] = observation
+                if choice:
+                    board["choice"] = choice
+                # Cumulative volume is only needed for the next adjacent snapshot.
+                board.setdefault("history", {})[slot.strftime("%H:%M")] = {
+                    k: v for k, v in observation.items() if k != "volumes"
+                }
             row.payload = state
             await session.commit()
 
-    async def _refresh(self, bars, stamp, slot, close, previous):
+    async def _refresh(self, bars, stamp, slot, close, previous, prior_close, choice):
         try:
             self._channel()
             if cycle(_now(), close) != slot:
@@ -159,7 +190,18 @@ class SpyCloseBoard:
                     raise ValueError("Missing SPY minute")
                 async with asyncio.timeout(20):
                     snapshot = await self.quotes.fetch(stamp, bars[-1].close)
-                result = estimate(bars, snapshot, close)
+                volumes = self.quotes.volumes(snapshot)
+                batch = forecasts(bars, snapshot, close, prior_close, volumes, previous)
+                if (
+                    not choice
+                    or choice.get("model") not in MODELS
+                    or choice.get("version") != VERSION
+                ):
+                    choice = await spy_close_review.decision(
+                        self.db, self.ids["guild_id"], slot.date()
+                    )
+                    choice["version"] = VERSION
+                result = batch.estimates[choice["model"]]
             except Exception as exc:
                 code = exc.code if isinstance(exc, SpyCloseDataError) else type(exc).__name__
                 log.warning("event=spy_close_unavailable code=%s", code)
@@ -174,9 +216,9 @@ class SpyCloseBoard:
                 updated = _now()
                 if cycle(updated, close) != slot or updated - stamp >= timedelta(seconds=90):
                     return
-                card = _card(updated, close, snapshot, result, previous)
+                card = _card(updated, close, snapshot, result, previous.get("center"))
                 message_id = await spy_close_delivery.upsert(self._channel(), card, image)
-                observation = {"updated": updated.isoformat()}
+                observation = {"updated": updated.isoformat(), "delivered": _now().isoformat()}
                 if result:
                     observation.update(
                         center=result.center,
@@ -186,8 +228,15 @@ class SpyCloseBoard:
                         net_gex=snapshot.net_gex,
                         asof=stamp.isoformat(),
                         strikes=len(snapshot.by_strike),
+                        model=choice["model"],
+                        version=VERSION,
+                        centers={key: value.center for key, value in batch.estimates.items()},
+                        volumes=volumes,
+                        **batch.inputs,
                     )
-                await self._save(slot.date(), message_id, slot, observation)
+                await self._save(
+                    slot.date(), message_id, slot, observation, choice if result else None
+                )
                 self._last = slot
                 log.info(
                     "event=spy_close_updated slot=%s data=%s", slot.strftime("%H:%M"), bool(result)
@@ -195,8 +244,40 @@ class SpyCloseBoard:
         except Exception as exc:
             log.warning("event=spy_close_failed error_type=%s", type(exc).__name__)
 
+    def schedule_review(self, now: datetime):
+        # Run even when FLOW has already finished or slept through yesterday's close.
+        end = _close(now.date())
+        phase = (now.date(), bool(end and now >= end + timedelta(minutes=5)))
+        if self._review and not self._review.done():
+            return
+        if phase == self._review_phase and (not self._review_retry or now < self._review_retry):
+            return
+        self._review_phase = phase
+        self._review_retry = now + timedelta(minutes=5)
+        self._review = asyncio.create_task(self._settle(now))
+
+    async def _settle(self, now: datetime):
+        try:
+            guild = self.ids["guild_id"]
+            missing, report = await spy_close_review.reconcile(
+                self.db, guild, self.quotes.host, self.quotes.port, now
+            )
+            if report and _now().date() == now.date():
+                async with self._lock:
+                    await spy_close_delivery.annotate(
+                        self._channel(), now.date(), _summary(report, now)
+                    )
+                    await spy_close_review.mark_posted(self.db, guild, now.date())
+                log.info("event=spy_close_review_done count=%d", report["observations"])
+            if not missing:
+                self._review_retry = None
+            else:
+                log.warning("event=spy_close_label_pending")
+        except Exception as exc:
+            log.warning("event=spy_close_review_failed error_type=%s", type(exc).__name__)
+
     async def close(self):
-        jobs = [t for t in (self._update, self._move) if t]
+        jobs = [t for t in (self._update, self._move, self._review) if t]
         for job in jobs:
             job.cancel()
         await asyncio.gather(*jobs, return_exceptions=True)

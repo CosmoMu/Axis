@@ -33,6 +33,19 @@ def cycle(now: datetime, close: datetime) -> datetime | None:
     return None
 
 
+def remaining_move(rows: Sequence[Bar], close: datetime) -> float:
+    # Use intraday returns only, excluding the overnight gap. Blend recent
+    # variance with the full session so a quiet patch cannot erase earlier risk.
+    spot, stamp = rows[-1].close, rows[-1].ts
+    prices = [rows[0].open, *(b.close for b in rows)]
+    squares = [(b / a - 1) ** 2 for a, b in zip(prices[:-1], prices[1:], strict=True)]
+    minutes = (close - stamp).total_seconds() / 60
+    move = spot * sqrt(minutes * (0.6 * fmean(squares[-30:]) + 0.4 * fmean(squares)))
+    if not 0.01 <= move < spot / 2:
+        raise ValueError("Insufficient or implausible SPY variation")
+    return move
+
+
 def estimate(bars: Sequence[Bar], snapshot: GexSnapshot, close: datetime) -> Estimate:
     stamp = snapshot.timestamp_et.astimezone(ET)
     spot = snapshot.spot
@@ -54,15 +67,8 @@ def estimate(bars: Sequence[Bar], snapshot: GexSnapshot, close: datetime) -> Est
     if len(rows) < 5 or len(rows) != len(bars) or rows[-1].ts != stamp or rows[-1].close != spot:
         raise ValueError("Incomplete or misaligned SPY bars")
 
-    # Use intraday returns only, excluding the overnight gap. Blend recent
-    # variance with the full session so a quiet patch cannot erase earlier risk.
+    move = remaining_move(rows, close)
     prices = [rows[0].open, *(b.close for b in rows)]
-    squares = [(b / a - 1) ** 2 for a, b in zip(prices[:-1], prices[1:], strict=True)]
-    minutes = (close - stamp).total_seconds() / 60
-    move = spot * sqrt(minutes * (0.6 * fmean(squares[-30:]) + 0.4 * fmean(squares)))
-    if not 0.01 <= move < spot / 2:
-        raise ValueError("Insufficient or implausible SPY variation")
-
     # The sign convention is a proxy. It changes dispersion, not direction.
     strong, positive, negative, _ = DEFAULT_REGIME_THRESHOLDS
     strength = min(1.0, abs(ratio) / strong)

@@ -51,7 +51,7 @@ from app.services.flow import (
 )
 from app.services.flow_etf import advance_etf, reconcile_entries, sample_delivered
 from app.services.flow_etf_review import etf_review
-from app.services.flow_opening import opening_snapshot
+from app.services.flow_opening import opening_snapshot, previous_session
 from app.services.flow_opening_rules import LIVE_MODE, board_active, cut_time, update_board
 from app.services.flow_plan import CONTROLS, PRIMARY, premium_targets
 from app.services.flow_portfolio import daily as review_portfolio
@@ -489,6 +489,8 @@ class FlowCog(commands.Cog):
 
     async def tick(self, now: datetime):
         today = now.date()
+        if self.spy_close:
+            self.spy_close.schedule_review(now)
         if today != self.checked and (self.retry_prior is None or now >= self.retry_prior):
             # A restart after close must not settle yesterday with today's prices.
             async with self.database.session() as session:
@@ -574,8 +576,12 @@ class FlowCog(commands.Cog):
         finally:
             # An unrelated radar delivery failure must not freeze the SPY estimate.
             if self.spy_close and not retry:
+                prior = getattr(self.feed, "prior_bars", {}).get("SPY")
+                prior_close = None
+                if prior and prior[-1].ts == self.calendar.session_close(previous_session(today)):
+                    prior_close = prior[-1].close
                 self.spy_close.schedule(
-                    tuple(bars.get("SPY", ())), now, close, state.get("spy_close", {})
+                    tuple(bars.get("SPY", ())), now, close, state.get("spy_close", {}), prior_close
                 )
         # Low priority. Production decisions and channel delivery always run first.
         if (

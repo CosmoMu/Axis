@@ -164,3 +164,23 @@ async def test_discord_embed_without_attachments_reuses_only_same_room_png():
     assert options["file"].fp.read() == data
     assert options["embed"].image.url == "attachment://spy-close.png"
     old.delete.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_settlement_edits_only_existing_current_day_card_without_duplicate_notes():
+    from app.bot.spy_close_delivery import annotate
+
+    old = message(1)
+    old.embeds[0].description = "预估 $720"
+    channel = room(old)
+    await annotate(channel, DAY, "收盘 $721")
+    old.edit.assert_awaited_once()
+    card = old.edit.await_args.kwargs["embed"]
+    assert card.fields[0].value == "收盘 $721" and card.description == "预估 $720"
+    old.embeds[0] = card
+    await annotate(channel, DAY, "重复")
+    other = room(message(99, TITLE_PREFIX + "2026-12-17"))
+    await annotate(other, DAY, "旧记录")
+    other.send.assert_not_called()
+    old.edit.assert_awaited_once()
+    channel.send.assert_not_called()
