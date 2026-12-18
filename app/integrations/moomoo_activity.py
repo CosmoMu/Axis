@@ -258,7 +258,9 @@ class MoomooActivityReader:
         output = []
         for row in _rows(frame):
             code = str(row.get("code") or "").strip().upper()
-            quantity = _quantity(row.get("qty"))
+            quantity = _signed_decimal(row.get("qty")) or Decimal(0)
+            if _enum_name(row.get("position_side")) == "SHORT":
+                quantity = -abs(quantity)
             position_type = _enum_name(row.get("position_type"))
             if not code or quantity == 0 or position_type == "LEG":
                 continue

@@ -89,7 +89,7 @@
 - Owner-only Personal Moomoo Execution 已按最终规格实现，当前只允许 DRY_RUN；真实 OpenD
   只读对账与 SIMULATE E2E 尚未验收，LIVE broker writes 被安全门阻止。
 - `💰・真实账户记录` 位于 `🟢・会员专区`，是独立的 Moomoo 只读镜像：Manager/Owner 私密可见，同步真实账户委托状态、
-  成交和 `16:15 ET` 收盘汇总；它不启用或调用任何 broker write。
+  成交、自动持仓关键位提醒和 `16:15 ET` 收盘汇总。空仓后继续等待下一笔，全程只读。
 - AXIS Multi-Agent Research 已在 Member Lounge 上线 `/research ticker:TICKER`。技术面和 GEX
   复用原引擎；基本面、新闻和分析师共识使用 Moomoo。默认展示总结，所有详情按钮只原地切换
   同一条 public card；仅发起人和 Manager/管理员/Owner 可操作。普通会员每人 30 秒、同 ticker

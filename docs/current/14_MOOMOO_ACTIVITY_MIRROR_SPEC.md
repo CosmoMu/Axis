@@ -41,28 +41,42 @@ orders, fills, current positions, and a post-close daily summary into Discord so
   does not possess a reliable tracked cost basis, unavailable return fields remain `—`.
 - Reconciliation defaults to 30 seconds and reports failure/recovery through System Alerts.
 
-## Optional private position alerts
+## Automatic private position alerts
 
-The real-account mirror can watch one open US equity call. Arming is local to the running
-instance. Keep the private file `var/private/position_watch.json` outside Git with mode 0600.
-Without that file, the mirror makes no additional quote requests. Bind the plan to `guild_id`,
-`channel_id` (the configured `one_k_challenge` room), masked `account_ref`, and the exact OpenD
-`code`. Set `upper` and `lower` to lists of stock price strings. Optional `recovery` enables
-support recapture alerts and `bid_floor` sets a premium warning price. First observations
-establish the baseline. The watcher persists its own latest values and daily receipts in the
-same file. To disarm manually, replace the file atomically with `{"stopped":true}`.
+The production account mirror automatically follows open US positions in the existing private
+real-account channel. The same successful REAL snapshot powers both fills and alerts. The watcher
+never opens a trade connection or writes to the broker. FLOW alerts, performance and account
+positions remain independent.
 
-- Use the mirror's successful REAL snapshot for quantity, average cost, and unrealized P&L.
-  A changed average cost resets the premium baseline. No extra trade connection is opened.
-- During US regular hours, compare completed five-minute closes reconstructed from five
-  contiguous regular-session minutes. Evaluate the option bid against cost and the optional
-  warning level on each poll. When the trade snapshot is old, check the timestamped book.
-  Skip stale or invalid quotes. Brief moves between polls may be missed.
-- Coalesce simultaneous events and report each condition once per Eastern trading day.
-  Validate private visibility before delivery. Alerts go only to the real-account record.
-  These observations do not enter strategy results or initiate broker operations.
-- A missing, closed, short, or combined position in a valid matching account snapshot, or
-  expiry, ends the watch. Re-entry requires a new plan. An account mismatch blocks delivery.
+- Keep `var/private/position_watch.json` outside Git in the running instance, mode 0600. Bind
+  `mode` = `auto`, the configured `guild_id`, `channel_id` (one_k_challenge) and the unique
+  masked `account_ref`. Start with an empty `positions` object. Never store a raw account ID.
+  Missing configuration or `{"stopped":true}` disables the watcher. A manually scoped single
+  Call configuration remains opt-in for that contract only. Preserve the private file on upgrades.
+- One private overview per instrument, holding cycle and Eastern session. A quantity or cost change
+  updates that overview in place. A valid flat snapshot clears the position while leaving automatic
+  discovery armed. A later re-entry starts over. Within one poll a close and reopen can also be
+  distinguished when new fills reconcile to the reported quantity. A new trading day rebuilds levels.
+- Check the unique account, guild, exact room, category and private permissions before delivery.
+  Skip snapshots older than 30 seconds. Process quotes only during regular US sessions, including
+  early closes. No quote requests while flat. OpenD reads are batched and candles shared by root.
+  Missing data is shown as unavailable and retried. The first observation establishes a baseline.
+- Track shares, single Calls and Puts, and recognizable multi-strike and calendar combinations.
+  Ignore individual combo legs. Short positions and combinations get underlying alerts only.
+  Require the actual SPX index for SPXW underlying levels. If unavailable, keep valid option bid
+  alerts active without substituting SPY or a synthetic index price.
+- At the first valid completed five-minute boundary, freeze up to three observed reference levels
+  per side using the last block, recent confirmed pivots and nearby strike. A complete session
+  prefix also permits session extremes, the first 15-minute range and volume-weighted typical price.
+  Missing or incomplete candles never trigger a crossing. Check five-minute closes for breaks above
+  resistance, below support and recoveries of support. No intrabar spot substitution.
+- Independently poll fresh long-option bids against average cost and a warning at 70% of cost
+  rounded to the nearest cent. A cost change resets the bid baseline. The 30-second cadence can
+  miss moves between observations. These thresholds never place stops or imply executions.
+- Combine simultaneous events, once per condition per holding cycle and day. Retry unsent events
+  for up to two minutes while the same position is open, checking recent bot messages first.
+  Watch health events include `position_watch_auto_ready`, `position_watch_plan_sent`,
+  `position_watch_alert_sent`, `position_watch_item_failed` and `position_watch_failed`.
 
 ## Daily summary
 
