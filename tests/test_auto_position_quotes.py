@@ -19,6 +19,7 @@ CALL = "US.ABC270111C50000"
 PUT = "US.ABC270115P52500"
 SPXW = "US.SPXW270111C7025000"
 INDEX = "US..SPX"
+SPY = "US.SPY"
 
 
 def contract(code, owner, expiry, side, strike, bid):
@@ -118,8 +119,8 @@ def test_same_root_shares_puts_and_calls_share_one_quote_and_candle_read(feed):
 
 
 @pytest.mark.parametrize("alias", ["US.SPX", "US.SPXW", INDEX])
-def test_index_mapping_never_uses_spy(feed, alias):
-    data = read((SPXW, alias), (SPXW, alias))
+def test_direct_index_requests_and_legacy_levels_still_use_spx(feed, alias):
+    data = quotes.read_positions("test", 123, (SPXW, alias), (SPXW, alias), END, spxw_proxy=False)
     assert data[SPXW].bid == Decimal("8.65")
     assert data[SPXW].spot == data[alias].spot == Decimal("7017.08")
     assert data[alias].bid is None
@@ -131,15 +132,49 @@ def test_index_mapping_never_uses_spy(feed, alias):
     ]
 
 
-def test_missing_index_entitlement_never_suppresses_option_or_other_stocks(feed):
+def test_spxw_calls_and_puts_only_use_spy_for_market_structure(feed):
+    put = "US.SPXW270111P7050000"
+    feed.rows[put] = contract(put, INDEX, "2027-01-11", "PUT", 7050, 3.52)
+    feed.rows[SPY] = dict(feed.rows[STOCK], code=SPY, last_price=701.11)
+    keys = (SPXW, put, SPY)
+    data = read(keys, keys)
+    assert data[SPXW].spot == data[put].spot == data[SPY].spot == Decimal("701.11")
+    assert data[SPXW].bars is data[put].bars is data[SPY].bars
+    assert len(data[SPXW].bars) == 15
+    assert data[SPXW].bid == Decimal("8.65") and data[put].bid == Decimal("3.52")
+    feed.ctx.get_market_snapshot.assert_called_once_with([SPY, SPXW, put])
+    feed.ctx.get_cur_kline.assert_called_once()
+    assert feed.ctx.get_cur_kline.call_args.args[0] == SPY
+    feed.rows[SPXW]["stock_owner"] = SPY
+    assert read((SPXW,))[SPXW].bid is None
+
+
+def test_live_spx_and_spxw_positions_get_distinct_candles(feed):
+    direct = "US.SPX270111C7025000"
+    feed.rows[direct] = dict(feed.rows[SPXW], code=direct)
+    feed.rows[SPY] = dict(feed.rows[STOCK], code=SPY, last_price=701.11)
+    data = read((direct, SPXW), (direct, SPXW))
+    assert data[direct].spot == Decimal("7017.08")
+    assert data[SPXW].spot == Decimal("701.11")
+    assert data[direct].bars is not data[SPXW].bars
+    assert {call.args[0] for call in feed.ctx.get_cur_kline.call_args_list} == {INDEX, SPY}
+
+
+def test_missing_spy_and_index_data_never_substitute_a_contract_bid(feed):
     def snapshots(codes):
         if INDEX in codes:
             raise RuntimeError("Index permission denied")
+        if SPY in codes:
+            return -1, "SPY unavailable"
         return 0, pd.DataFrame([feed.rows[c] for c in codes])
 
     feed.ctx.get_market_snapshot.side_effect = snapshots
     feed.ctx.subscribe.side_effect = lambda codes, *a, **kw: (-1 if INDEX in codes else 0, None)
-    data = read((SPXW, CALL), (SPXW, CALL))
+    get_bars = feed.ctx.get_cur_kline.side_effect
+    feed.ctx.get_cur_kline.side_effect = lambda code, *a: (
+        (-1, None) if code == SPY else get_bars(code, *a)
+    )
+    data = read((SPXW, CALL, INDEX), (SPXW, CALL, INDEX))
     assert data[SPXW] == quotes.PositionQuote(None, Decimal("8.65"), ())
     assert data[CALL].bars and data[CALL].spot and data[CALL].bid
     feed.rows[SPXW]["stock_owner"] = "US.SPY"

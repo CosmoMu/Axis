@@ -26,6 +26,7 @@ CALL = "US.ABC270115C50000"
 PUT = "US.ABC270115P50000"
 STOCK = "US.ABC"
 COMBO = "US.ABC270115C49/50/51"
+SPXW = "US.SPXW270111P6000000"
 ACCOUNT = "masked-only"
 
 
@@ -153,7 +154,7 @@ async def test_put_break_and_premium_coalesce_once_with_missing_spot_for_another
     run.bad.add(x.instrument_code)
     plans = await run.tick(p, x)
     assert plans[x.instrument_code]["upper"] == []
-    assert "指数关键位" in str(run.messages[-1].embeds[0].to_dict())
+    assert "SPY" in str(run.messages[-1].embeds[0].to_dict())
     run.close = 52
     run.bid = "1.25"
     await run.tick(p, x, sec=300)
@@ -169,6 +170,118 @@ async def test_put_break_and_premium_coalesce_once_with_missing_spot_for_another
     run.bid = "1.25"
     await run.tick(p, x, sec=900)
     assert len(run.messages) == 4
+
+
+@pytest.mark.asyncio
+async def test_spxw_put_spy_break_and_actual_premium_are_independent(run):
+    p = position(SPXW)
+    plan = (await run.tick(p))[SPXW]
+    assert run.quotes.call_args.args[2] == (SPXW,)
+    assert plan["level_source"] == "US.SPY"
+    assert plan["bid_floor"] == "1.30" and plan["cost"] == "1.85"
+    assert plan["upper"] == ["51.00"] and plan["lower"] == ["49.00"]
+    overview = run.messages[0].embeds[0]
+    assert "SPXW 01/11 6000P" in overview.title
+    assert "SPY" in overview.description and "$50" in overview.description
+    assert "买一" in overview.description and "$1.5" in overview.description
+    run.close = 52
+    await run.tick(p, sec=300)
+    alert = run.messages[1].embeds[0]
+    assert "SPXW" in alert.title
+    assert "SPY" in alert.description and "突破 $51" in alert.description
+    assert alert.colour.value == RED
+    run.bad.add(SPXW)
+    run.bid = "1.30"
+    await run.tick(p, sec=330)
+    risk = run.messages[2].embeds[0]
+    assert "SPXW" in risk.title and "买一降至 $1.3" in risk.description
+    run.bid = "1.85"
+    await run.tick(p, sec=360)
+    assert "回到成本 $1.85" in run.messages[3].embeds[0].description
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("old_index_levels", [True, False])
+async def test_live_spxw_plan_switches_scale_once_without_replaying_alerts(run, old_index_levels):
+    p = position(SPXW)
+    await run.tick(p)
+    state = json.loads(run.path.read_text())
+    upper, lower = (["6020.00"], ["5980.00"]) if old_index_levels else ([], [])
+    # Recreate the deployed schema before switching chart sources, even within one candle.
+    risk = "期权买一降至 $1.3"
+    legacy = dict(
+        session=START.date().isoformat(),
+        started=START.isoformat(),
+        quantity="2",
+        fills=[],
+        upper=upper,
+        lower=lower,
+        recovery=True,
+        sent=[risk],
+        bid="1.50",
+        cost="1.85",
+        bid_floor="1.30",
+        display=["2", "1.85", upper, lower],
+        message_id=1,
+    )
+    if old_index_levels:
+        legacy.update(close="6000", end=START.replace(second=0).isoformat())
+        legacy["sent"].append("正股突破 $6020")
+        legacy["pending"] = [
+            {
+                "at": START.isoformat(),
+                "embed": {"title": "SPXW · 持仓提醒", "description": "指数突破 $6020"},
+            }
+        ]
+    state["positions"][SPXW] = legacy
+    watch._save(run.path, state)
+    run.bid = None
+    plan = (await run.tick(p, sec=30))[SPXW]
+    assert plan["message_id"] == 1 and len(run.messages) == 1
+    assert plan["level_source"] == "US.SPY"
+    assert plan["sent"] == [risk] and plan["bid_floor"] == "1.30"
+    assert D(plan["bid"]) == D("1.50")
+    assert plan["upper"] == ["51.00"] and plan["lower"] == ["49.00"]
+    assert D(plan["close"]) == D(50)
+    edit = run.messages[0].edit
+    assert "SPY" in edit.await_args.kwargs["embed"].description
+    await run.tick(p, sec=60)
+    edit.assert_awaited_once()
+    run.close = 48
+    await run.tick(p, sec=300)
+    assert len(run.messages) == 2
+    assert "跌破 $49" in run.messages[-1].embeds[0].description
+
+
+@pytest.mark.asyncio
+async def test_spxw_combo_tracks_spy_only_without_synthetic_premium(run):
+    combo = position(
+        "US.SPXW270111C5995/6000/6005", strategy_type="BUTTERFLY", position_type="COMBINED"
+    )
+    plan = (await run.tick(combo))[combo.instrument_code]
+    assert run.quotes.call_args.args[2:4] == (("US.SPY",), ("US.SPY",))
+    assert "bid" not in plan and "bid_floor" not in plan
+    card = run.messages[0].embeds[0]
+    assert "SPXW" in card.title and "蝶式" in card.title
+    assert "SPY" in card.description and "买一" not in str(card.to_dict())
+    run.bid = "0.90"
+    await run.tick(combo, sec=30)
+    assert len(run.messages) == 1
+    run.close = 48
+    await run.tick(combo, sec=300)
+    alert = run.messages[-1].embeds[0]
+    assert "SPY" in alert.description and "跌破 $49" in alert.description
+    assert "买一" not in alert.description
+
+
+@pytest.mark.asyncio
+async def test_only_spxw_uses_spy_proxy(run):
+    standard = position("US.SPX270111P6000000")
+    weekly = position(SPXW)
+    await run.tick(standard, weekly)
+    index_card, weekly_card = (msg.embeds[0] for msg in run.messages)
+    assert "指数" in index_card.description and "SPY" not in index_card.description
+    assert "SPY" in weekly_card.description
 
 
 @pytest.mark.asyncio

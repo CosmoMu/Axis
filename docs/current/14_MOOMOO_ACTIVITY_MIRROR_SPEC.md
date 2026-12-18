@@ -63,8 +63,14 @@ positions remain independent.
   Missing data is shown as unavailable and retried. The first observation establishes a baseline.
 - Track shares, single Calls and Puts, and recognizable multi-strike and calendar combinations.
   Ignore individual combo legs. Short positions and combinations get underlying alerts only.
-  Require the actual SPX index for SPXW underlying levels. If unavailable, keep valid option bid
-  alerts active without substituting SPY or a synthetic index price.
+- **SPXW automatic watches** use actual SPY ETF quotes and completed candles for reference
+  levels, including SPXW spreads. The overview and crossing cards label these prices as SPY.
+  Never scale the SPXW strike or use it as a SPY level. Keep the exact SPXW option and its
+  original index owner for book validation, cost recovery and premium warnings. When SPY data is
+  missing, retry without fabricating levels or suppressing an available SPXW bid.
+  On transition, reset old chart thresholds, last close and chart receipts, retaining the
+  holding cycle, overview message, bid and premium receipts. The first SPY close establishes
+  the baseline. Ordinary SPX, manual watches, research, FLOW and execution remain independent.
 - At the first valid completed five-minute boundary, freeze up to three observed reference levels
   per side using the last block, recent confirmed pivots and nearby strike. A complete session
   prefix also permits session extremes, the first 15-minute range and volume-weighted typical price.

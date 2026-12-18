@@ -25,7 +25,7 @@ from app.bot.moomoo_activity_cards import (
 )
 from app.integrations.moomoo_activity import ActivityPosition, ActivitySnapshot
 from app.integrations.moomoo_market_data import _moomoo_underlying_code
-from app.integrations.position_quotes import PositionQuote
+from app.integrations.position_quotes import SPXW_REFERENCE, PositionQuote
 from app.services.trading_calendar import TradingCalendarService
 
 _CENT = Decimal("0.01")
@@ -38,6 +38,7 @@ class Target:
     unit: str
     strike: Decimal | None = None
     put: bool = False
+    spy_proxy: bool = False
 
     @property
     def label(self) -> str:
@@ -52,6 +53,8 @@ class Target:
 
     @property
     def underlying(self) -> str:
+        if self.spy_proxy:
+            return "SPY"
         match = OPTION_CODE.fullmatch(self.quote_code)
         index = self.quote_code == "US..SPX" or (match and match[1] in ("SPX", "SPXW"))
         return "指数" if index else "正股"
@@ -85,10 +88,14 @@ def targets(
                 and (not calendar.is_trading_day(expiry) or now >= calendar.session_close(expiry))
             ):
                 continue
+            proxy = match[1] == "SPXW"
             if combo:
-                result[code] = Target(p, _moomoo_underlying_code(match[1]), "组")
+                reference = SPXW_REFERENCE if proxy else _moomoo_underlying_code(match[1])
+                result[code] = Target(p, reference, "组", spy_proxy=proxy)
             elif p.strategy_type == "SINGLE" and p.position_type != "COMBINED":
-                result[code] = Target(p, code, "张", Decimal(match[4]) / 1000, match[3] == "P")
+                # A strike denominated in SPX points must never become an ETF price level.
+                strike = None if proxy else Decimal(match[4]) / 1000
+                result[code] = Target(p, code, "张", strike, match[3] == "P", spy_proxy=proxy)
         elif p.strategy_type == "SINGLE" and re.fullmatch(r"US\.[A-Z][A-Z0-9.-]{0,9}", code):
             result[code] = Target(p, code, "股")
     return result
@@ -137,6 +144,12 @@ def sync_plan(previous: dict, target: Target, snapshot: ActivitySnapshot, now: d
         )
     else:
         plan = dict(previous)
+    if target.spy_proxy and plan.get("level_source") != SPXW_REFERENCE:
+        # Rebase only the chart. Keep the original Discord receipt, holding cycle and bid history.
+        for key in ("close", "end", "display", "pending"):
+            plan.pop(key, None)
+        plan.update(level_source=SPXW_REFERENCE, upper=[], lower=[])
+        plan["sent"] = [event for event in plan["sent"] if event.startswith("期权买一")]
     if plan.get("quantity") != str(p.quantity):
         plan.pop("pending", None)
     plan.update(quantity=str(p.quantity), fills=fills)
@@ -168,7 +181,10 @@ def card(
     color = RED if risk else GREEN if alerts and unit != "组" else NEUTRAL
     title = f"{target.label} · {'持仓提醒' if alerts else '持仓关键位'}"
     embed = discord.Embed(title=title, colour=color)
-    lines = [f"**{label.replace('正股', target.underlying)}**" for label in alerts]
+    prefix = "SPY " if target.spy_proxy else target.underlying
+    lines = [f"**{label.replace('正股', prefix)}**" for label in alerts]
+    if target.spy_proxy:
+        lines.append("SPY 走势参考 · 持仓仍为 SPXW")
     lines.append(f"**{_number(p.quantity)} {unit} · 均价 {_money(p.average_cost)}**")
     marks = []
     if quote.spot is not None:
@@ -179,7 +195,8 @@ def card(
         lines.append("　·　".join(marks))
     if plan.get("end") and plan.get("close"):
         end = datetime.fromisoformat(plan["end"])
-        lines.append(f"{end:%H:%M} 五分钟收盘 ${Decimal(plan['close']):.2f}")
+        symbol = "SPY " if target.spy_proxy else ""
+        lines.append(f"{end:%H:%M} {symbol}五分钟收盘 ${Decimal(plan['close']):.2f}")
     embed.description = "\n".join(lines)
     if alerts:
         embed.add_field(
@@ -197,7 +214,9 @@ def card(
         ):
             if plan[key]:
                 embed.add_field(
-                    name=label, value=" → ".join(f"**${v}**" for v in plan[key]), inline=False
+                    name=f"SPY {label}" if target.spy_proxy else label,
+                    value=" → ".join(f"**${v}**" for v in plan[key]),
+                    inline=False,
                 )
         if not plan["upper"] and not plan["lower"]:
             hint = "等待首根 5 分钟线收盘" if now.time() < time(9, 35) else "暂缺有效点位，自动重试"
@@ -210,7 +229,8 @@ def card(
                 text += "\n等待有效买一报价"
             elif plan.get("bid_floor") and quote.bid <= Decimal(plan["bid_floor"]):
                 text += "\n当前买一已在风险位或以下"
-            embed.add_field(name="期权买一 · 独立提醒", value=text, inline=False)
+            name = "SPXW 期权买一 · 独立提醒" if target.spy_proxy else "期权买一 · 独立提醒"
+            embed.add_field(name=name, value=text, inline=False)
         elif unit == "组":
             embed.add_field(
                 name="组合持仓", value="只跟踪标的关键位，组合按整体显示。", inline=False
