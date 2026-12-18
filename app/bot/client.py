@@ -31,6 +31,7 @@ from app.bot.position_watch import PositionWatch
 from app.config import ConfigurationError, Settings
 from app.domain.public_identity import PublicIdentityPolicy
 from app.integrations.flow_quotes import FlowQuotes
+from app.integrations.spy_close_quotes import SpyCloseQuotes
 from app.integrations.stripe_gateway import StripeGateway
 from app.market_intelligence.research_engine.service import ResearchService
 from app.market_intelligence.trade_plan import SwingLeapsTradePlanService
@@ -116,11 +117,20 @@ class AxisBot(commands.Bot):
         if settings.flow_simulation_enabled:
             if discord_ids.get("guild_id") != settings.discord_guild_id:
                 raise ConfigurationError("FLOW 服务器 ID 不匹配。")
+            feed = FlowQuotes(settings.moomoo_host, settings.moomoo_port)
+            spy_close = None
+            if settings.flow_trend_enabled:
+                spy_close = SpyCloseQuotes(
+                    settings.moomoo_host,
+                    settings.moomoo_port,
+                    reserve_snapshot=lambda: feed.reserve_background_snapshot(timeout=1),
+                )
             self._flow_cog = FlowCog(
                 self,
                 signal_input_service.database,
                 discord_ids,
-                FlowQuotes(settings.moomoo_host, settings.moomoo_port),
+                feed,
+                spy_close=spy_close,
                 trend_enabled=settings.flow_trend_enabled,
                 opening_enabled=True,
                 etf_enabled=settings.flow_trend_enabled,

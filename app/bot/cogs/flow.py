@@ -34,9 +34,11 @@ from app.bot.flow_lotto_card import publish_lotto
 from app.bot.flow_opening import opening_card, opening_change, opening_chart
 from app.bot.flow_retest_cards import publish_retests
 from app.bot.flow_spxw_lookup import SpxwLookup
+from app.bot.spy_close_board import SpyCloseBoard
 from app.db.models import FlowSession
 from app.db.session import Database
 from app.integrations.flow_quotes import MAX_SNAPSHOT_AGE, FlowQuotes, PollQuotes
+from app.integrations.spy_close_quotes import SpyCloseQuotes
 from app.services import flow_lotto, flow_retest
 from app.services.flow import (
     DYNAMIC_HOLD,
@@ -123,6 +125,7 @@ class FlowCog(commands.Cog):
         ids: dict,
         feed: FlowQuotes,
         *,
+        spy_close: SpyCloseQuotes | None = None,
         trend_enabled: bool = False,
         opening_enabled: bool = False,
         etf_enabled: bool = False,
@@ -132,6 +135,7 @@ class FlowCog(commands.Cog):
         self.database = database
         self.ids = ids
         self.feed = feed
+        self.spy_close = SpyCloseBoard(bot, database, ids, spy_close) if spy_close else None
         self.lookup_spxw = SpxwLookup()
         self._sample: asyncio.Task | None = None
         self._hot_day: date | None = None
@@ -176,6 +180,8 @@ class FlowCog(commands.Cog):
 
     async def cog_unload(self):
         self.monitor.cancel()
+        if self.spy_close:
+            await self.spy_close.close()
         if self._sample is not None:
             self._sample.cancel()
             await asyncio.gather(self._sample, return_exceptions=True)
@@ -183,6 +189,8 @@ class FlowCog(commands.Cog):
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message) -> None:
+        if self.spy_close:
+            self.spy_close.on_message(message)
         if self.etf_enabled:
             await self.lookup_spxw(message, self.ids, self.feed, datetime.now(ET))
 
@@ -561,7 +569,14 @@ class FlowCog(commands.Cog):
             for book in (state, self._channel_trend(state) or {})
             for t in book.get("trades", [])
         )
-        await self.publish(today, bars, now, dashboard=not retry, started=started, poll=poll)
+        try:
+            await self.publish(today, bars, now, dashboard=not retry, started=started, poll=poll)
+        finally:
+            # An unrelated radar delivery failure must not freeze the SPY estimate.
+            if self.spy_close and not retry:
+                self.spy_close.schedule(
+                    tuple(bars.get("SPY", ())), now, close, state.get("spy_close", {})
+                )
         # Low priority. Production decisions and channel delivery always run first.
         if (
             type(self.feed) is FlowQuotes

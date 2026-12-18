@@ -622,15 +622,8 @@ class FlowQuotes:
             if not stocks:
                 return ()
             # Charge even the separate ranking connection to the common snapshot budget.
-            if not self._lock.acquire(blocking=False):
+            if not self.reserve_background_snapshot():
                 return ()
-            try:
-                tick = monotonic()
-                if sum(tick - t < 30 for t in self._snapshots) >= _RANKED_ENTRY_CAP:
-                    return ()
-                self._snapshots.append(tick)
-            finally:
-                self._lock.release()
             status, snapshot = ctx.get_market_snapshot(stocks)
             if status != sdk.RET_OK:
                 return ()
@@ -718,6 +711,21 @@ class FlowQuotes:
                         logger.warning("event=flow_prior_missing error_type=%s", type(exc).__name__)
         if self._subscribed and errors == len(self._subscribed):
             self._disconnect()
+
+    def reserve_background_snapshot(self, *, timeout: float = 0) -> bool:
+        """Charge a separate OpenD connection, leaving capacity for trade quotes."""
+        if not self._lock.acquire(timeout=timeout):
+            return False
+        try:
+            tick = monotonic()
+            while self._snapshots and tick - self._snapshots[0] >= 30:
+                self._snapshots.popleft()
+            if len(self._snapshots) >= _RANKED_ENTRY_CAP:
+                return False
+            self._snapshots.append(tick)
+            return True
+        finally:
+            self._lock.release()
 
     def ranked_entry_available(self, now: datetime) -> bool:
         if not self._lock.acquire(blocking=False):
