@@ -32,6 +32,7 @@ from app.bot.flow_delivery import (
 from app.bot.flow_etf_cards import publish_etf
 from app.bot.flow_lotto_card import publish_lotto
 from app.bot.flow_opening import opening_card, opening_change, opening_chart
+from app.bot.flow_premarket import PremarketPlan
 from app.bot.flow_retest_cards import publish_retests
 from app.bot.flow_spxw_lookup import SpxwLookup
 from app.bot.spy_close_board import SpyCloseBoard
@@ -126,6 +127,7 @@ class FlowCog(commands.Cog):
         feed: FlowQuotes,
         *,
         spy_close: SpyCloseQuotes | None = None,
+        premarket: PremarketPlan | None = None,
         trend_enabled: bool = False,
         opening_enabled: bool = False,
         etf_enabled: bool = False,
@@ -136,6 +138,7 @@ class FlowCog(commands.Cog):
         self.ids = ids
         self.feed = feed
         self.spy_close = SpyCloseBoard(bot, database, ids, spy_close) if spy_close else None
+        self.premarket = premarket
         self.lookup_spxw = SpxwLookup()
         self._sample: asyncio.Task | None = None
         self._hot_day: date | None = None
@@ -180,6 +183,8 @@ class FlowCog(commands.Cog):
 
     async def cog_unload(self):
         self.monitor.cancel()
+        if self.premarket:
+            await self.premarket.close()
         if self.spy_close:
             await self.spy_close.close()
         if self._sample is not None:
@@ -218,6 +223,8 @@ class FlowCog(commands.Cog):
                 len(ROOMS),
                 ACTIVE.key,
             )
+            if self.premarket:
+                logger.info("event=flow_premarket_ready room=flow_market start=09:15_ET")
             if self.etf_enabled:
                 logger.info("event=flow_etf_ready symbols=QQQ,SPY mode=channel_alerts controls=2")
                 logger.info(
@@ -489,6 +496,8 @@ class FlowCog(commands.Cog):
 
     async def tick(self, now: datetime):
         today = now.date()
+        if self.premarket:
+            self.premarket.schedule(now)
         if self.spy_close:
             self.spy_close.schedule_review(now)
         if today != self.checked and (self.retry_prior is None or now >= self.retry_prior):

@@ -26,6 +26,7 @@ from app.bot.cogs.signal_input import SignalInputCog
 from app.bot.cogs.stock_analyst import StockAnalystCog
 from app.bot.cogs.swing_tracking import SwingTrackingCog
 from app.bot.cogs.system_alerts import SystemAlertsCog
+from app.bot.flow_premarket import PremarketPlan
 from app.bot.intents import axis_intents
 from app.bot.position_watch import PositionWatch
 from app.config import ConfigurationError, Settings
@@ -119,7 +120,15 @@ class AxisBot(commands.Bot):
                 raise ConfigurationError("FLOW 服务器 ID 不匹配。")
             feed = FlowQuotes(settings.moomoo_host, settings.moomoo_port)
             spy_close = None
+            premarket = None
             if settings.flow_trend_enabled:
+                premarket = PremarketPlan(
+                    self,
+                    signal_input_service.database,
+                    discord_ids,
+                    settings.moomoo_host,
+                    settings.moomoo_port,
+                )
                 spy_close = SpyCloseQuotes(
                     settings.moomoo_host,
                     settings.moomoo_port,
@@ -131,6 +140,7 @@ class AxisBot(commands.Bot):
                 discord_ids,
                 feed,
                 spy_close=spy_close,
+                premarket=premarket,
                 trend_enabled=settings.flow_trend_enabled,
                 opening_enabled=True,
                 etf_enabled=settings.flow_trend_enabled,

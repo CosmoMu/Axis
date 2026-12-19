@@ -1,10 +1,20 @@
 # AXIS Current Development Status
 
-**更新日期** 2026-12-18
+**更新日期** 2026-12-19
 
 **Current stage:** MOOMOO MARKET DATA PRODUCTION / CORE PRODUCTION STABILIZATION
 
 **数据库版本** 20261212_0035
+
+## 市场脉搏 · 每日盘前计划
+
+- 已部署至私密「市场脉搏」。启动已确认 `flow_premarket_ready`，美股交易日 09:15 ET
+  发一张盘前计划，开盘后不补发，不提醒全员。盘中 SPY 五分钟收盘估计保持原状。
+- OpenD 只读回放 12 月 18 日 09:15 ET，SPY、QQQ 各取得 20 个先前交易日和当时的
+  盘前成交分钟线。当前 SPX 独立指数日线和快照均不受支持，缺失时只标明数据不足。
+- 已核对线上频道权限和回执表。FLOW 与收盘估计相关 970 项测试通过，全量 1,480 项通过。
+  12 月 21 日首次定时投递待核对 `flow_premarket_delivered` 和当日回执。未向正式频道发测试消息。
+  见[每日盘前计划](../current/15_PRIVATE_INTRADAY_SIMULATION.md#市场脉搏--每日盘前计划)。
 
 ## 市场脉搏 · SPY 收盘估计与 0DTE GEX
 
