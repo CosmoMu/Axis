@@ -1,4 +1,4 @@
-"""Premarket observations must belong to the requested instrument and session."""
+"""Plans use only verified ETF observations and complete trading sessions."""
 
 import asyncio
 import sys
@@ -9,13 +9,13 @@ from unittest.mock import Mock
 
 import pytest
 
-from app.integrations.flow_premarket import DailyBar, MarketInput, fetch
+from app.integrations.flow_premarket import DailyBar, MarketInput, fetch, fetch_closed
 from app.market_intelligence.stock_analyst import market_data
 from app.services.trading_calendar import ET
 
 _NOW = datetime(2026, 12, 21, 9, 15, 12, tzinfo=ET)
 _PRIOR = date(2026, 12, 18)
-_SPY, _QQQ, _SPX = "US.SPY", "US.QQQ", "US..SPX"
+_SPY, _QQQ = "US.SPY", "US.QQQ"
 
 
 def _row(code, day, stamp="00:00:00", **updates):
@@ -36,11 +36,8 @@ def _row(code, day, stamp="00:00:00", **updates):
 @pytest.fixture
 def provider(monkeypatch):
     data = {}
-    for code in (_SPY, _QQQ, _SPX):
-        data[code, "day"] = [
-            _row(code, _PRIOR - timedelta(days=n), volume=None if code == _SPX else 100)
-            for n in range(32)
-        ]
+    for code in (_SPY, _QQQ):
+        data[code, "day"] = [_row(code, _PRIOR - timedelta(days=n)) for n in range(32)]
         data[code, "minute"] = [_row(code, _NOW.date(), "09:15:00", close=103.25)]
 
     def read(code, *, ktype, **kwargs):
@@ -52,7 +49,7 @@ def provider(monkeypatch):
         return 0, SimpleNamespace(to_dict=lambda fmt: rows), None
 
     context = Mock(spec=["get_history_kl_quota", "request_history_kline", "close"])
-    context.get_history_kl_quota.return_value = 0, (0, 3, [])
+    context.get_history_kl_quota.return_value = 0, (0, 2, [])
     context.request_history_kline.side_effect = read
     sdk = SimpleNamespace(
         RET_OK=0,
@@ -76,22 +73,21 @@ async def test_daily_unadjusted_sessions_and_only_etf_premarket(provider):
     sdk.OpenQuoteContext.assert_called_once_with(host="localhost", port=12345)
     context.get_history_kl_quota.assert_called_once_with(get_detail=True)
     context.close.assert_called_once()
-    assert set(result) == {"SPX", "SPY", "QQQ"}
+    assert set(result) == {"SPY", "QQQ"}
     bars = result["SPY"].bars
     assert len(bars) == 20 and bars[0].day == date(2026, 11, 20)
     assert bars[-1] == DailyBar(_PRIOR, 105, 101, 104)
     assert all(bar.day.weekday() < 5 and bar.day != date(2026, 11, 26) for bar in bars)
-    assert result["SPX"] == MarketInput(bars)
     assert result["SPY"] == result["QQQ"] == MarketInput(bars, 103.25, _NOW.replace(second=0))
-    assert len(context.request_history_kline.call_args_list) == 5
+    assert len(context.request_history_kline.call_args_list) == 4
     for call in context.request_history_kline.call_args_list:
+        assert call.args[0] in {_SPY, _QQQ}
         kwargs = call.kwargs
         assert kwargs["autype"] == "none"
         if kwargs["ktype"] == "day":
             assert kwargs["start"] == "2026-11-20" and kwargs["end"] == "2026-12-18"
             assert kwargs["session"] == "regular" and not kwargs["extended_time"]
         else:
-            assert call.args[0] in {_SPY, _QQQ}
             assert kwargs["start"] == kwargs["end"] == "2026-12-21"
             assert kwargs["session"] == "extended" and kwargs["extended_time"]
     assert market_data._LAST_HISTORY_REQUEST_AT > 0
@@ -112,7 +108,6 @@ async def test_holiday_weekend_and_incomplete_history(provider):
     # Monday after Thanksgiving, previous session was the shortened Friday.
     now = _NOW.replace(month=11, day=30)
     data[_QQQ, "day"].append(_row(_QQQ, "2026-11-27", close=103.0))
-    data[_SPX, "day"] = [_row(_SPY, "2026-11-27")]
     result = await fetch("", 0, now)
     assert set(result) == {"SPY"}
     assert result["SPY"].bars[-1].day == date(2026, 11, 27)
@@ -138,7 +133,6 @@ async def test_no_stale_substitution_or_bridging_holes(provider, invalid):
     _, _, data = provider
     data[_SPY, "day"][0].update(invalid)
     data[_QQQ, "day"][7].update(volume=-1)
-    data[_SPX, "day"][4].update(low=106.0)
     result = await fetch("", 0, _NOW)
     assert set(result) == {"QQQ"} and len(result["QQQ"].bars) == 5
 
@@ -169,7 +163,6 @@ async def test_minutes_exclude_future_stale_wrong_code_and_conflicts(provider):
 @pytest.mark.asyncio
 async def test_sdk_errors_and_low_quota_preserve_independent_symbols(provider, caplog):
     _, context, data = provider
-    data[_SPX, "day"] = (-1, "private sdk detail", None)
     data[_SPY, "day"] = RuntimeError("private sdk detail")
     assert set(await fetch("", 0, _NOW)) == {"QQQ"}
     assert "private sdk detail" not in caplog.text
@@ -205,3 +198,83 @@ async def test_cancelling_waiter_does_not_start_duplicate_sdk_worker(provider):
     finally:
         release.set()
         assert await asyncio.to_thread(closed.wait, 1)
+
+
+@pytest.mark.asyncio
+async def test_closed_day_uses_exact_regular_close_and_skips_minutes(provider):
+    _, context, data = provider
+    data[_SPY, "day"][0].update(close=103.25)
+    data[_QQQ, "day"].pop(0)
+    result = await fetch_closed("", 0, _PRIOR)
+    assert set(result) == {"SPY"}
+    assert result["SPY"].bars[-1] == DailyBar(_PRIOR, 105, 101, 103.25)
+    assert len(result["SPY"].bars) == 20
+    assert result["SPY"].pre_at is None and result["SPY"].pre_price is None
+    assert context.request_history_kline.call_count == 2
+    for call in context.request_history_kline.call_args_list:
+        assert call.args[0] in {_SPY, _QQQ}
+        assert call.kwargs["session"] == "regular" and call.kwargs["ktype"] == "day"
+        assert not call.kwargs["extended_time"]
+        assert call.kwargs["end"] == _PRIOR.isoformat()
+
+
+@pytest.mark.asyncio
+async def test_completed_weeks_aggregate_only_expected_sessions_and_short_friday(provider):
+    _, context, data = provider
+    last = date(2026, 12, 24)
+    for code in (_SPY, _QQQ):
+        rows = [_row(code, last - timedelta(days=i)) for i in range(145)]
+        rows[3].update(high=119, close=112)  # Monday
+        rows[1].update(low=91)  # Wednesday
+        rows[0].update(close=103.75)  # Thursday half-day close
+        rows[28].update(high=1000)  # Thanksgiving is excluded
+        rows.append(_row(code, "2026-12-25", high=1100))  # Christmas is excluded
+        rows.append(_row(code, "2026-12-28", high=1200))  # Future
+        data[code, "day"] = rows
+    result = await fetch_closed("", 0, last, weekly=True)
+    assert set(result) == {"SPY", "QQQ"}
+    assert result["QQQ"] == result["SPY"]
+    bars = result["QQQ"].bars
+    assert len(bars) == 20 and bars[0].day == date(2026, 8, 14)
+    assert bars[-1] == DailyBar(last, 119, 91, 103.75)
+    assert bars[-5] == DailyBar(date(2026, 11, 27), 105, 101, 104)
+    assert result["QQQ"].pre_at is None and result["QQQ"].pre_price is None
+    assert context.request_history_kline.call_count == 2
+    for call in context.request_history_kline.call_args_list:
+        kwargs = call.kwargs
+        assert call.args[0] in {_SPY, _QQQ}
+        assert kwargs["start"] == "2026-08-10" and kwargs["end"] == "2026-12-24"
+        assert kwargs["max_count"] >= 100
+        assert kwargs["autype"] == "none" and kwargs["session"] == "regular"
+        assert not kwargs["extended_time"] and kwargs["ktype"] == "day"
+
+
+@pytest.mark.asyncio
+async def test_reject_incomplete_week_even_if_latest_date_has_a_price(provider):
+    sdk, _, data = provider
+    for day in (date(2026, 12, 17), date(2026, 12, 25), date(2026, 12, 26)):
+        assert await fetch_closed("", 0, day, weekly=True) == {}
+    sdk.OpenQuoteContext.assert_not_called()
+    for code in (_SPY, _QQQ):
+        data[code, "day"] = [_row(code, _PRIOR - timedelta(days=i)) for i in range(145)]
+    data[_SPY, "day"][1].update(volume=0)
+    data[_QQQ, "day"][5 * 7 + 2].update(close=0)
+    result = await fetch_closed("", 0, _PRIOR, weekly=True)
+    assert set(result) == {"QQQ"} and len(result["QQQ"].bars) == 5
+    data[_QQQ, "day"][4 * 7 + 2].update(volume=0)
+    assert await fetch_closed("", 0, _PRIOR, weekly=True) == {}
+
+
+@pytest.mark.asyncio
+async def test_weekly_cutoff_across_new_year_and_provider_failure_isolation(provider):
+    _, _, data = provider
+    last = date(2027, 1, 8)
+    data[_SPY, "day"] = [_row(_SPY, last - timedelta(days=i)) for i in range(145)]
+    data[_QQQ, "day"] = (-1, "sdk error", None)
+    result = await fetch_closed("", 0, last, weekly=True)
+    assert set(result) == {"SPY"}
+    assert [bar.day for bar in result["SPY"].bars[-3:]] == [
+        date(2026, 12, 24),
+        date(2026, 12, 31),
+        last,
+    ]

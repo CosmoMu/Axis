@@ -41,31 +41,30 @@ def test_both_paths_bracket_reference_with_two_distinct_targets(price):
         assert row.down[1] == 97.67
 
 
-def test_stale_or_future_minutes_never_appear_as_fresh_or_as_index_data():
+def test_stale_or_future_minutes_are_ignored_and_index_is_out_of_scope():
     data = sample()
     for stamp in (MON + timedelta(minutes=1), MON - timedelta(minutes=6), None):
         row = plan("QQQ", replace(data, pre_at=stamp), MON)
         assert row.reference == row.prior and row.pre_at is None
-    assert plan("SPX", data, MON).pre_at is None
+    assert plan("SPX", data, MON) is None
     assert plan("SPY", replace(data, bars=data.bars[:-1]), MON) is None
     assert plan("SPY", replace(data, bars=data.bars[:8] + data.bars[9:]), MON) is None
     assert plan("SPY", replace(data, bars=(*data.bars, DailyBar(MON.date(), 1, 1, 1))), MON) is None
 
 
-def test_christmas_short_session_independent_index_and_no_template_prices():
+def test_christmas_short_session_etfs_only_and_no_template_prices():
     early = MON.replace(day=24)
     card = build_card({"SPY": sample(early), "QQQ": sample(early, 250)}, early)
     assert "13:00 ET 提前收市" in card.description
-    assert "SPX 暂无" in card.description
-    assert all("SPX" not in f.value for f in card.fields)
+    assert "SPX" not in str(card.to_dict())
     assert "多头路径" in card.fields[0].name and "空头路径" in card.fields[1].name
     assert "核心观察位" in card.fields[2].name and "5 分钟" in card.fields[3].value
     assert "@everyone" not in str(card.to_dict())
     assert build_card({}, MON) is None
     assert build_card({"SPY": sample()}, MON.replace(day=25)) is None
     card = build_card({"SPY": sample(), "SPX": sample(MON, 7200)}, MON)
-    assert "**SPX**　前收 7200" in card.description and "12/18" in card.description
-    assert "SPX" in card.fields[0].value and "SPY" in card.fields[1].value
+    assert "SPX" not in str(card.to_dict()) and "12/18" in card.description
+    assert "SPY" in card.fields[0].value and "SPY" in card.fields[1].value
     assert "QQQ" not in card.fields[0].value
 
 
@@ -80,6 +79,17 @@ def test_window_observes_et_dst_short_sessions_and_market_holidays():
         MON.replace(minute=30),
     ):
         assert not delivery._due(stamp)
+
+
+async def closed_quotes(host, port, last, *, weekly=False):
+    result = {}
+    for symbol, base in (("SPY", 700), ("QQQ", 650)):
+        rows, day = [], last
+        for _ in range(20):
+            rows.append(DailyBar(day, base + 5, base - 3, base))
+            day = previous_session(day - timedelta(days=day.weekday()) if weekly else day)
+        result[symbol] = MarketInput(tuple(reversed(rows)))
+    return result
 
 
 @pytest_asyncio.fixture
@@ -103,6 +113,7 @@ async def desk(monkeypatch):
     monkeypatch.setattr(delivery, "_now", lambda: now[0])
     monkeypatch.setattr(delivery, "private_room", MagicMock(return_value=room))
     monkeypatch.setattr(delivery, "fetch", AsyncMock(return_value={"SPY": sample()}))
+    monkeypatch.setattr(delivery, "fetch_closed", AsyncMock(side_effect=closed_quotes))
 
     def new():
         return delivery.PremarketPlan(bot, db, IDS, "localhost", 11111)
@@ -116,6 +127,100 @@ async def desk(monkeypatch):
 async def saved(db):
     async with db.session() as session:
         return list(await session.scalars(select(ScheduledJob)))
+
+
+async def run_at(desk, planner, now):
+    desk.now[0] = now
+    planner.schedule(now.astimezone(UTC))
+    if planner._task:
+        await planner._task
+
+
+def check_forecast(desk, kind, target):
+    kwargs = desk.room.send.await_args.kwargs
+    assert kwargs["allowed_mentions"].to_dict()["parse"] == []
+    card = kwargs["embed"]
+    assert kind in card.title and target in card.title.replace("-", "/")
+    assert ("周线" if kind == "下周" else "日线") in card.title
+    body = str(card.to_dict())
+    assert "SPY" in body and "QQQ" in body
+    assert "SPX" not in body and "@everyone" not in body
+
+
+@pytest.mark.asyncio
+async def test_same_day_morning_and_evening_use_separate_receipts(desk):
+    p = desk.new()
+    await run_at(desk, p, MON)
+    await run_at(desk, p, MON.replace(hour=16, minute=14, second=59))
+    desk.room.send.assert_awaited_once()
+    await run_at(desk, p, MON.replace(hour=16))
+    await run_at(desk, desk.new(), MON.replace(hour=23, minute=59))
+    check_forecast(desk, "下一交易日", "12/22")
+    assert desk.room.send.await_count == len(await saved(desk.db)) == 2
+    delivery.fetch.assert_awaited_once()
+    delivery.fetch_closed.assert_awaited_once_with("localhost", 11111, MON.date(), weekly=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("now", "target"),
+    [(MON.replace(day=24, hour=13), "12/28"), (MON.replace(month=9, day=4, hour=16), "09/08")],
+)
+async def test_daily_skips_holidays_and_starts_fifteen_minutes_after_actual_close(
+    desk, now, target
+):
+    p = desk.new()
+    await run_at(desk, p, now - timedelta(seconds=1))
+    delivery.fetch_closed.assert_not_called()
+    await run_at(desk, p, now)
+    check_forecast(desk, "下一交易日", target)
+    delivery.fetch_closed.assert_awaited_once_with("localhost", 11111, now.date(), weekly=False)
+
+
+@pytest.mark.asyncio
+async def test_weekend_once_even_after_restart_with_friday_closed(desk):
+    p = desk.new()
+    sat = MON.replace(day=26, hour=10, minute=0)
+    await run_at(desk, p, sat - timedelta(seconds=1))
+    delivery.fetch_closed.assert_not_called()
+    await run_at(desk, p, sat)
+    desk.room.send.assert_awaited_once()
+    await run_at(desk, p, sat + timedelta(days=1))
+    await run_at(desk, desk.new(), sat.replace(day=27, hour=23, minute=59))
+    desk.room.send.assert_awaited_once()
+    check_forecast(desk, "下周", "12/28–12/31")
+    delivery.fetch_closed.assert_awaited_once_with(
+        "localhost", 11111, MON.replace(day=24).date(), weekly=True
+    )
+    delivery.fetch.assert_not_called()
+    assert len(await saved(desk.db)) == 1
+
+
+@pytest.mark.asyncio
+async def test_friday_and_weekend_have_distinct_plans_for_same_holiday_adjusted_target(desk):
+    friday = MON.replace(month=9, day=4, hour=16)
+    p = desk.new()
+    await run_at(desk, p, friday)
+    check_forecast(desk, "下一交易日", "09/08")
+    await run_at(desk, p, friday + timedelta(days=2))
+    check_forecast(desk, "下周", "09/08–09/11")
+    assert desk.room.send.await_count == len(await saved(desk.db)) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("day", [21, 27])
+async def test_closed_quotes_returning_after_window_cannot_publish(desk, day):
+    now = MON.replace(day=day, hour=23, minute=59)
+
+    async def delayed(*args, **kwargs):
+        desk.now[0] = now + timedelta(minutes=1)
+        return await closed_quotes(*args, **kwargs)
+
+    delivery.fetch_closed.side_effect = delayed
+    await run_at(desk, desk.new(), now)
+    delivery.fetch_closed.assert_awaited_once()
+    desk.room.send.assert_not_called()
+    assert not await saved(desk.db)
 
 
 @pytest.mark.asyncio

@@ -1,4 +1,4 @@
-"""Read-only, unadjusted Moomoo history for the private premarket plan."""
+"""Read-only, unadjusted Moomoo history for private daily and weekly plans."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from app.services.flow_strategy import _close
 from app.services.trading_calendar import ET
 
 log = logging.getLogger(__name__)
-_CODES = {"SPY": "US.SPY", "QQQ": "US.QQQ", "SPX": "US..SPX"}
+_CODES = {"SPY": "US.SPY", "QQQ": "US.QQQ"}
 _IN_FLIGHT = threading.Lock()
 
 
@@ -58,7 +58,7 @@ def _history(
             autype=AuType.NONE,
             session=Session.ETH if minute else Session.RTH,
             extended_time=minute,
-            max_count=1000 if minute else 40,
+            max_count=1000,
         )
         if status != RET_OK or more:
             return {}
@@ -77,7 +77,7 @@ def _values(code: str, rows: list[dict]) -> dict[str, tuple[float, float, float]
         stamp = row.get("time_key")
         if not isinstance(stamp, str) or row.get("code") != code:
             continue
-        if code != "US..SPX" and _positive(row.get("volume")) is None:
+        if _positive(row.get("volume")) is None:
             continue
         opened, high, low, close = (_positive(row.get(k)) for k in ("open", "high", "low", "close"))
         if not (
@@ -91,18 +91,46 @@ def _values(code: str, rows: list[dict]) -> dict[str, tuple[float, float, float]
     return {k: v for k, v in values.items() if k not in conflicts}
 
 
-def _symbol(context: Any, code: str, days: list[date], now: datetime) -> MarketInput | None:
-    daily = _history(context, code, days[-1], days[0])
+def _periods(last: date, weekly: bool) -> list[tuple[date, ...]]:
+    """Newest period first, with all required trading sessions in chronological order."""
+    if not _close(last):
+        return []
+    periods = []
+    if weekly:
+        monday = last - timedelta(days=last.weekday())
+        for _ in range(20):
+            dates = (monday + timedelta(days=n) for n in range(7))
+            week = tuple(d for d in dates if _close(d))
+            if not week:
+                break
+            if week[-1] > last:
+                return []  # Midweek. A holiday Friday can make Thursday the last session.
+            periods.append(week)
+            monday -= timedelta(weeks=1)
+    else:
+        for _ in range(20):
+            periods.append((last,))
+            last = previous_session(last)
+    return periods
+
+
+def _symbol(
+    context: Any, code: str, periods: list[tuple[date, ...]], now: datetime | None
+) -> MarketInput | None:
+    daily = _history(context, code, periods[-1][0], periods[0][-1])
     bars = []
-    for day in days:  # newest first, no jumping over a missing session
-        item = daily.get(f"{day} 00:00:00")
-        if item is None:
-            break
-        bars.append(DailyBar(day, *item))
+    for dates in periods:
+        try:
+            rows = [daily[f"{day} 00:00:00"] for day in dates]
+        except KeyError:
+            break  # Stop at the first gap, even if only one session of a week is missing.
+        high = max(row[0] for row in rows)
+        low = min(row[1] for row in rows)
+        bars.append(DailyBar(dates[-1], high, low, rows[-1][2]))
     if len(bars) < 5:
         return None
     history = tuple(reversed(bars))
-    if code != "US..SPX":
+    if now is not None:
         # OpenD timestamps US bars at the end of the minute. The generic snapshot
         # timestamp does not certify the time of its separate pre_price field.
         intraday = _history(context, code, now.date(), now.date(), minute=True)
@@ -115,14 +143,14 @@ def _symbol(context: Any, code: str, days: list[date], now: datetime) -> MarketI
     return MarketInput(history)
 
 
-def _read(host: str, port: int, now: datetime) -> dict[str, MarketInput]:
+def _read(
+    host: str, port: int, last: date, weekly: bool, now: datetime | None
+) -> dict[str, MarketInput]:
     from moomoo import RET_OK, OpenQuoteContext, SysConfig
 
-    days = []
-    day = now.date()
-    for _ in range(20):
-        day = previous_session(day)
-        days.append(day)
+    periods = _periods(last, weekly)
+    if not periods:
+        return {}
     SysConfig.enable_console_log(False)
     context = OpenQuoteContext(host=host, port=port)
     try:
@@ -138,7 +166,7 @@ def _read(host: str, port: int, now: datetime) -> dict[str, MarketInput]:
                 if remaining <= 0:
                     continue
                 remaining -= 1
-            data = _symbol(context, code, days, now)
+            data = _symbol(context, code, periods, now)
             if data:
                 result[symbol] = data
         return result
@@ -147,12 +175,14 @@ def _read(host: str, port: int, now: datetime) -> dict[str, MarketInput]:
             context.close()
 
 
-def _guarded(host: str, port: int, now: datetime) -> dict[str, MarketInput]:
+def _guarded(
+    host: str, port: int, last: date, weekly: bool, now: datetime | None = None
+) -> dict[str, MarketInput]:
     # Cancelling the asyncio caller does not stop a running SDK call.
     if not _IN_FLIGHT.acquire(blocking=False):
         return {}
     try:
-        return _read(host, port, now)
+        return _read(host, port, last, weekly, now)
     except Exception as exc:
         log.warning("event=flow_premarket_unavailable error_type=%s", type(exc).__name__)
         return {}
@@ -167,4 +197,11 @@ async def fetch(host: str, port: int, now: datetime) -> dict[str, MarketInput]:
     now = now.astimezone(ET)
     if not clock(4) <= now.time() < clock(9, 30) or not _close(now.date()):
         return {}
-    return await asyncio.to_thread(_guarded, host, port, now)
+    return await asyncio.to_thread(_guarded, host, port, previous_session(now.date()), False, now)
+
+
+async def fetch_closed(
+    host: str, port: int, last: date, *, weekly: bool = False
+) -> dict[str, MarketInput]:
+    """Read through the caller's last completed ET trading day, without extended hours."""
+    return await asyncio.to_thread(_guarded, host, port, last, weekly)

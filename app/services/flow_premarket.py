@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, time, timedelta
+from functools import lru_cache
 from math import isfinite
+from typing import Literal
 
 from app.integrations.flow_premarket import MarketInput
 from app.market_intelligence.stock_analyst.indicators import (
@@ -12,9 +14,72 @@ from app.market_intelligence.stock_analyst.indicators import (
     confirmed_pivot_levels,
 )
 from app.services.flow_opening import previous_session
-from app.services.trading_calendar import ET
+from app.services.flow_strategy import _close
+from app.services.trading_calendar import ET, TradingCalendarService
 
-SYMBOLS = ("SPX", "SPY", "QQQ")
+SYMBOLS = ("SPY", "QQQ")
+
+
+@dataclass(frozen=True, slots=True)
+class Window:
+    kind: Literal["premarket", "daily", "weekly"]
+    start: datetime
+    stop: datetime
+    target: date
+    through: date
+
+    @property
+    def cutoff(self) -> date:
+        return previous_session(self.target)
+
+
+@lru_cache(maxsize=14)
+def _windows(day: date) -> tuple[Window, ...]:
+    calendar = TradingCalendarService()
+    if day.weekday() >= 5:
+        saturday = day - timedelta(days=day.weekday() - 5)
+        monday = saturday + timedelta(days=2)
+        first = calendar.next_trading_day(monday)
+        through = previous_session(monday + timedelta(days=7))
+        if first > through:
+            return ()
+        return (
+            Window(
+                "weekly",
+                datetime.combine(saturday, time(10), ET),
+                datetime.combine(monday, time(), ET),
+                first,
+                through,
+            ),
+        )
+    end = _close(day)
+    if not end:
+        return ()
+    tomorrow = day + timedelta(days=1)
+    target = calendar.next_trading_day(tomorrow)
+    return (
+        Window(
+            "premarket",
+            datetime.combine(day, time(9, 15), ET),
+            datetime.combine(day, time(9, 30), ET),
+            day,
+            day,
+        ),
+        Window(
+            "daily",
+            end + timedelta(minutes=15),
+            datetime.combine(tomorrow, time(), ET),
+            target,
+            target,
+        ),
+    )
+
+
+def window(now: datetime) -> Window | None:
+    if now.utcoffset() is None:
+        return None
+    now = now.astimezone(ET)
+    return next((w for w in _windows(now.date()) if w.start <= now < w.stop), None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,14 +91,18 @@ class Plan:
     down: tuple[float, ...]
 
 
-def _path(reference: float, levels: set[float], atr: float, sign: int) -> tuple[float, ...]:
+def _path(
+    reference: float, levels: set[float], atr: float, sign: int, edge: float
+) -> tuple[float, ...]:
     # Prefer nearby structure. If price has moved beyond it, project from the last level.
     cursor = round(reference, 2)
     path = []
     ordered = sorted({round(x, 2) for x in levels}, reverse=sign < 0)
     for i, level in enumerate(ordered):
         distance = sign * (level - cursor)
-        if distance < max(0.01, atr * (0.16 if path else 0.06)):
+        # Keep the last bar's actual high/low even when it closed just inside the edge.
+        at_edge = not path and level == round(edge, 2) and distance > 0
+        if not at_edge and distance < max(0.01, atr * (0.16 if path else 0.06)):
             continue
         if distance > 0.75 * atr:
             break
@@ -55,13 +124,16 @@ def _path(reference: float, levels: set[float], atr: float, sign: int) -> tuple[
     return tuple(path)
 
 
-def plan(symbol: str, data: MarketInput, now: datetime) -> Plan | None:
+def plan(
+    symbol: str, data: MarketInput, now: datetime, *, period: Window | None = None
+) -> Plan | None:
     """All three numbers on each side are conditional levels, never observed fills."""
     bars = data.bars
     now = now.astimezone(ET)
     if symbol not in SYMBOLS or not 5 <= len(bars) <= 20:
         return None
-    expected = previous_session(now.date())
+    weekly = period is not None and period.kind == "weekly"
+    expected = period.cutoff if period else previous_session(now.date())
     for bar in reversed(bars):
         if not (
             bar.day == expected
@@ -69,11 +141,12 @@ def plan(symbol: str, data: MarketInput, now: datetime) -> Plan | None:
             and 0 < bar.low <= bar.close <= bar.high
         ):
             return None
-        expected = previous_session(expected)
+        start = expected - timedelta(days=expected.weekday()) if weekly else expected
+        expected = previous_session(start)
     last = bars[-1]
     price, stamp = last.close, None
     if (
-        symbol != "SPX"
+        (period is None or period.kind == "premarket")
         and data.pre_at is not None
         and data.pre_at.utcoffset() is not None
         and data.pre_price is not None
@@ -113,5 +186,9 @@ def plan(symbol: str, data: MarketInput, now: datetime) -> Plan | None:
         if level is not None:
             levels.add(level)
     return Plan(
-        last.close, price, stamp, _path(price, levels, atr, 1), _path(price, levels, atr, -1)
+        last.close,
+        price,
+        stamp,
+        _path(price, levels, atr, 1, last.high),
+        _path(price, levels, atr, -1, last.low),
     )

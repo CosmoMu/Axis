@@ -224,7 +224,10 @@ class FlowCog(commands.Cog):
                 ACTIVE.key,
             )
             if self.premarket:
-                logger.info("event=flow_premarket_ready room=flow_market start=09:15_ET")
+                logger.info(
+                    "event=flow_premarket_ready room=flow_market start=09:15_ET "
+                    "next_session=close+15m weekly=Sat_10:00_ET symbols=SPY,QQQ"
+                )
             if self.etf_enabled:
                 logger.info("event=flow_etf_ready symbols=QQQ,SPY mode=channel_alerts controls=2")
                 logger.info(
