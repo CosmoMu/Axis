@@ -13,6 +13,8 @@ import discord
 from app.services.trading_calendar import ET
 
 TITLE_PREFIX = "SPY · 收盘估计与 0DTE GEX · "
+DIRECTION_PREFIX = "**超短方向 · "
+_PAUSE_PREFIX = "⚠️ 本轮暂停更新收盘估计和 GEX"
 _FILENAME = "spy-close.png"
 logger = logging.getLogger(__name__)
 
@@ -64,9 +66,13 @@ async def _replace(
     mentions = discord.AllowedMentions.none()
     if edit:
         current, *boards = boards
-        await current.edit(
-            embed=card, attachments=[file] if file else [], allowed_mentions=mentions
-        )
+        if file is None and card.image.url:
+            # A paused refresh edits text only. Keep the original Discord upload.
+            await current.edit(embed=card, allowed_mentions=mentions)
+        else:
+            await current.edit(
+                embed=card, attachments=[file] if file else [], allowed_mentions=mentions
+            )
     else:
         options = {"file": file} if file else {}
         current = await channel.send(embed=card, silent=True, allowed_mentions=mentions, **options)
@@ -81,11 +87,49 @@ async def _replace(
     return current.id
 
 
-async def upsert(channel: discord.TextChannel, card: discord.Embed, image: bytes | None) -> int:
+def _historical(
+    last: discord.Embed, current: discord.Embed, paused_at: datetime
+) -> discord.Embed | None:
+    """Keep the original data timestamp and replace only the pause notice and bias."""
+    body = last.description or ""
+    if "**预估收盘 $" not in body or "**近价净 GEX" not in body:
+        return None
+    lines = [
+        line
+        for line in body.splitlines()
+        if not line.startswith((_PAUSE_PREFIX, DIRECTION_PREFIX, "**未来 5 分钟 · "))
+    ]
+    lines.insert(0, f"{_PAUSE_PREFIX}（{paused_at:%H:%M} ET），以下为历史快照。")
+    direction = (current.description or "").split("\n")[-1]
+    if direction.startswith(DIRECTION_PREFIX):
+        lines.append(direction)
+    card = last.copy()
+    card.description = "\n".join(lines)
+    card.color = current.color
+    return card
+
+
+async def upsert(
+    channel: discord.TextChannel,
+    card: discord.Embed,
+    image: bytes | None,
+    *,
+    paused_at: datetime | None = None,
+) -> int:
     day = _day(card.title)
     if day is None:
         raise ValueError("Invalid SPY close board title")
     latest, boards = await _history(channel, day)
+    if paused_at and boards and image is None:
+        retained = _historical(boards[0].embeds[0], card, paused_at)
+        if retained:
+            if latest:
+                return await _replace(channel, retained, None, boards, edit=True)
+            moved = await _repost(channel, boards, retained)
+            if moved:
+                return moved
+            # A missing upload must not remove the last successful board.
+            return await _replace(channel, retained, None, boards, edit=True)
     file = discord.File(BytesIO(image), _FILENAME) if image else None
     card = card.copy().set_image(url=f"attachment://{_FILENAME}" if file else None)
     return await _replace(channel, card, file, boards, edit=latest)
@@ -96,8 +140,13 @@ async def bump(channel: discord.TextChannel, day: date) -> int | None:
     latest, boards = await _history(channel, day)
     if latest or not boards:
         return None
+    return await _repost(channel, boards, boards[0].embeds[0].copy())
+
+
+async def _repost(
+    channel: discord.TextChannel, boards: list[discord.Message], card: discord.Embed
+) -> int | None:
     old = boards[0]
-    card = old.embeds[0].copy()
     file = None
     if old.attachments:
         file = await old.attachments[0].to_file()

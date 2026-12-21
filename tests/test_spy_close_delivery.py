@@ -145,6 +145,54 @@ async def test_unknown_card_title_cannot_modify_messages():
 
 
 @pytest.mark.asyncio
+async def test_pauses_retain_latest_chart_with_explicit_time_and_only_one_current_direction():
+    original = message(11)
+    body = "**更新于 15:45:08 ET**\n\n**预估收盘 $720**\n**近价净 GEX　+10**"
+    url = "https://cdn.discordapp.com/attachments/22/9/spy-close.png"
+    original.embeds[0].description = body + "\n**超短方向 · 偏多**　15:45–15:50 ET"
+    original.embeds[0].set_image(url=url)
+    channel = room(original)
+    for minute, bias in [(50, "偏空"), (55, None)]:
+        at = datetime.combine(DAY, time(15, minute), tzinfo=ET)
+        note = f"\n**超短方向 · {bias}**　15:50–15:55 ET" if bias else ""
+        paused = discord.Embed(title=TITLE, description="行情不足" + note, color=0xEAC27B)
+        assert await upsert(channel, paused, None, paused_at=at) == original.id
+        options = original.edit.await_args.kwargs
+        card = options["embed"]
+        assert card.image.url == url and "attachments" not in options
+        assert card.description.endswith(body + note)
+        assert card.description.count("历史快照") == 1
+        assert f"{at:%H:%M} ET" in card.description
+        assert card.description.count("超短方向") == int(bool(bias))
+        original.embeds[0] = card
+    channel.send.assert_not_awaited()
+    fresh = discord.Embed(title=TITLE, description="新数据")
+    await upsert(channel, fresh, b"fresh")
+    assert original.edit.await_args.kwargs["embed"].description == "新数据"
+    assert original.edit.await_args.kwargs["attachments"][0].fp.read() == b"fresh"
+
+
+@pytest.mark.asyncio
+async def test_paused_move_copies_full_chart_without_carrying_an_old_bias():
+    old = message(4)
+    old.embeds[0].description = "**预估收盘 $700**\n**近价净 GEX　+10**\n**超短方向 · 偏空**"
+    old.embeds[0].set_image(url="https://cdn.example/old")
+    old.attachments = [
+        SimpleNamespace(
+            to_file=AsyncMock(return_value=discord.File(BytesIO(b"original"), "spy-close.png"))
+        )
+    ]
+    channel = room(message(5, "other"), old)
+    paused = discord.Embed(title=TITLE, description="暂停")
+    await upsert(channel, paused, None, paused_at=datetime.combine(DAY, time(15, 50), tzinfo=ET))
+    options = channel.send.await_args.kwargs
+    assert options["file"].fp.read() == b"original"
+    assert "历史快照" in options["embed"].description
+    assert "偏空" not in options["embed"].description
+    old.delete.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_discord_embed_without_attachments_reuses_only_same_room_png():
     old = message(1)
     channel = room(message(2, "盘中确认"), old)

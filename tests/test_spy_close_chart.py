@@ -1,7 +1,6 @@
 from dataclasses import replace
 from datetime import datetime, timedelta
 from io import BytesIO
-from types import SimpleNamespace
 
 import pytest
 from PIL import Image, ImageColor
@@ -80,37 +79,3 @@ def test_invalid_or_unrelated_data_rejected():
             chart.render(bad, 726, 724, 728)
     with pytest.raises(ValueError):
         chart.render(snapshot, 729, 724, 728)
-
-
-def _direction(snapshot, bias):
-    return SimpleNamespace(
-        bias=bias,
-        asof=snapshot.timestamp_et,
-        until=snapshot.timestamp_et + timedelta(minutes=5),
-        low=725.18,
-        high=727.20,
-    )
-
-
-@pytest.mark.parametrize(
-    "bias,color,tip",
-    [
-        ("偏多", chart._GREEN, (105, 300)),
-        ("偏空", chart._RED, (105, 330)),
-        ("中性", chart._NEUTRAL, (111, 315)),
-    ],
-)
-def test_direction_strip_preserves_close_and_gex(bias, color, tip):
-    snapshot = _snapshot({725: 2000, 726: 0, 727: -1000})
-    args = (snapshot, 726.7, 725.4, 728.0)
-    baseline = chart.render(*args)
-    png = chart.render(*args, direction=_direction(snapshot, bias))
-    with Image.open(BytesIO(baseline)) as base, Image.open(BytesIO(png)) as image:
-        gap = chart._DIRECTION_HEIGHT
-        assert image.size == (1200, 760 + gap)
-        assert image.getpixel(tip) == ImageColor.getrgb(color)
-        assert image.crop((0, 0, 1200, 257)).tobytes() == base.crop((0, 0, 1200, 257)).tobytes()
-        assert (
-            image.crop((0, 257 + gap, 1200, 760 + gap)).tobytes()
-            == base.crop((0, 257, 1200, 760)).tobytes()
-        )

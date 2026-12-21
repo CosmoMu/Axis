@@ -43,15 +43,15 @@ def _card(
     outlook = ""
     if direction:
         outlook = (
-            f"**未来 5 分钟 · {direction.bias}**　{direction.asof:%H:%M}–{direction.until:%H:%M} ET"
-            "（实验）\n"
+            f"\n{spy_close_delivery.DIRECTION_PREFIX}{direction.bias}**　"
+            f"{direction.asof:%H:%M}–{direction.until:%H:%M} ET（实验）"
         )
     if snapshot is None or result is None:
         if direction:
             return discord.Embed(
                 title=title,
                 color=0xEAC27B,
-                description=f"{top}\n\n{outlook}期权数据不足，本轮暂停 GEX 和收盘估计。",
+                description=f"{top}\n\n期权数据不足，本轮暂停 GEX 和收盘估计。{outlook}",
             ).set_footer(text="AXIS · 每 5 分钟 · 方向仅依据 SPY 分钟线")
         return discord.Embed(
             title=title,
@@ -73,13 +73,14 @@ def _card(
         title=title,
         color=0x5CD7AE,
         description=(
-            f"{top}\n\n{outlook}"
+            f"{top}\n\n"
             f"**预估收盘 ${result.center:.2f}**{change}\n"
             f"参考区间 **${result.lower:.2f} – ${result.upper:.2f}**\n"
             f"{snapshot.timestamp_et:%H:%M} 参考价 ${snapshot.spot:.2f}\n\n"
             f"**近价净 GEX　{exposure} / 1%**\n"
             + ("　·　".join(walls) + "\n" if walls else "")
             + result.reason
+            + outlook
         ),
     )
     return card.set_footer(
@@ -227,20 +228,11 @@ class SpyCloseBoard:
                     direction = forecast(bars, stamp, close)
                 except Exception as exc:
                     log.warning("event=spy_direction_failed error_type=%s", type(exc).__name__)
+            if result:
                 try:
-                    if result:
-                        image = await asyncio.to_thread(
-                            spy_close_chart.render,
-                            snapshot,
-                            result.center,
-                            result.lower,
-                            result.upper,
-                            direction,
-                        )
-                    elif direction:
-                        image = await asyncio.to_thread(
-                            spy_close_chart.render_direction, direction, bars[-1].close
-                        )
+                    image = await asyncio.to_thread(
+                        spy_close_chart.render, snapshot, result.center, result.lower, result.upper
+                    )
                 except Exception as exc:
                     log.warning("event=spy_close_chart_failed error_type=%s", type(exc).__name__)
             async with self._lock:
@@ -248,7 +240,9 @@ class SpyCloseBoard:
                 if cycle(updated, close) != slot or updated - stamp >= timedelta(seconds=90):
                     return
                 card = _card(updated, close, snapshot, result, previous.get("center"), direction)
-                message_id = await spy_close_delivery.upsert(self._channel(), card, image)
+                message_id = await spy_close_delivery.upsert(
+                    self._channel(), card, image, paused_at=None if result else updated
+                )
                 observation = {"updated": updated.isoformat(), "delivered": _now().isoformat()}
                 if direction:
                     observation["direction_5m"] = {

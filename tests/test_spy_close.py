@@ -203,7 +203,18 @@ async def test_one_update_per_slot_restart_and_stale_removal(desk):
     assert saved["message_id"] == 51 and set(saved["history"]) == {"10:00"}
     _, card, image = send.await_args.args
     assert "更新于 10:00:07 ET" in card.description and "GEX" in card.description
-    assert "未来 5 分钟 · 中性" in card.description and "10:00–10:05 ET" in card.description
+    assert "超短方向 · 中性" in card.description and "10:00–10:05 ET" in card.description
+    batch = board.forecasts(bars(), snapshot(bars()), END, None, {}, {})
+    baseline = board._card(now[0], END, snapshot(bars()), batch.estimates[saved["latest"]["model"]])
+    assert card.description.startswith(baseline.description + "\n")
+    assert card.description.count("\n") == baseline.description.count("\n") + 1
+    assert card.description.splitlines()[-1].startswith("**超短方向")
+    assert image == board.spy_close_chart.render(
+        snapshot(bars()),
+        saved["latest"]["center"],
+        saved["latest"]["lower"],
+        saved["latest"]["upper"],
+    )
     assert saved["history"]["10:00"]["direction_5m"] == saved["latest"]["direction_5m"]
     assert saved["latest"]["direction_5m"]["bias"] == "中性"
     assert saved["latest"]["direction_5m"]["until"] == (OPEN + 35 * MIN).isoformat()
@@ -224,7 +235,7 @@ async def test_one_update_per_slot_restart_and_stale_removal(desk):
     _, paused, image = send.await_args.args
     assert "暂停" in paused.description and "预估收盘" not in paused.description
     assert (
-        "未来 5 分钟" not in paused.description
+        "超短方向" not in paused.description
         and "direction_5m" not in (await read_saved(b))["latest"]
     )
     assert image is None and len((await read_saved(b))["history"]) == 3
@@ -238,8 +249,9 @@ async def test_direction_survives_only_options_data_gap(desk, code):
     b.schedule(bars(), now[0], END, {})
     await b._update
     _, card, image = board.spy_close_delivery.upsert.await_args.args
-    assert "未来 5 分钟" in card.description and "暂停 GEX 和收盘估计" in card.description
-    assert image.startswith(b"\x89PNG")
+    assert "超短方向" in card.description and "暂停 GEX 和收盘估计" in card.description
+    assert image is None
+    assert board.spy_close_delivery.upsert.await_args.kwargs["paused_at"] == now[0]
     latest = (await read_saved(b))["latest"]
     assert latest["direction_5m"]["reference"] == bars()[-1].close
     assert not set(latest).intersection({"center", "net_gex", "centers", "volumes"})
@@ -248,7 +260,7 @@ async def test_direction_survives_only_options_data_gap(desk, code):
     b.schedule(bars(35), now[0], END, await read_saved(b))
     await b._update
     _, paused, image = board.spy_close_delivery.upsert.await_args.args
-    assert "未来 5 分钟" not in paused.description and image is None
+    assert "超短方向" not in paused.description and image is None
     assert "direction_5m" not in (await read_saved(b))["latest"]
 
 
@@ -259,7 +271,7 @@ async def test_direction_failure_keeps_original_card_and_image(desk, monkeypatch
     b.schedule(bars(), now[0], END, {})
     await b._update
     _, card, image = board.spy_close_delivery.upsert.await_args.args
-    assert "未来 5 分钟" not in card.description and "预估收盘" in card.description
+    assert "超短方向" not in card.description and "预估收盘" in card.description
     assert image.startswith(b"\x89PNG")
     assert "direction_5m" not in (await read_saved(b))["latest"]
 
