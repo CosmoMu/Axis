@@ -18,6 +18,7 @@ from app.market_intelligence.gex_explorer.engine import build_gex_snapshot
 from app.market_intelligence.gex_explorer.models import GexOptionContract, OptionSide
 from app.services.flow_strategy import Bar
 from app.services.spy_close import cycle, estimate
+from app.services.spy_direction import forecast
 from app.services.trading_calendar import ET
 
 OPEN = datetime(2026, 12, 18, 9, 30, tzinfo=ET)
@@ -54,6 +55,43 @@ def test_open_half_day_and_holiday_clock():
     assert cycle(early, early) is None
     weekend = END + timedelta(days=1)
     assert cycle(weekend - 5 * MIN, weekend) is None
+
+
+@pytest.mark.parametrize("length", [15, 30])
+@pytest.mark.parametrize("step,bias", [(0.1, "偏多"), (-0.1, "偏空")])
+def test_direction_requires_short_pullback_against_15m(length, step, bias):
+    series = bars(length, step)
+    stamp = series[-1].ts
+    assert forecast(series, stamp, END).bias == "中性"
+    last = series[-1]
+    price = last.close - 7 * step
+    changed = (
+        *series[:-1],
+        replace(last, close=price, low=min(last.low, price), high=max(last.high, price)),
+    )
+    view = forecast(changed, stamp, END)
+    assert view.bias == bias
+    assert view.until == stamp + 5 * MIN and view.asof == stamp
+    assert (view.low, view.high) == (
+        min(b.low for b in changed[-5:]),
+        max(b.high for b in changed[-5:]),
+    )
+    assert (
+        forecast(changed[:-1] + (replace(changed[-1], close=series[-2].close),), stamp, END).bias
+        == "中性"
+    )
+
+
+def test_direction_needs_fresh_contiguous_minutes_and_a_full_horizon():
+    early = datetime(2026, 11, 27, 13, tzinfo=ET)
+    rows = bars(210, start=early - 210 * MIN)
+    stamp = early - 5 * MIN
+    assert forecast(rows[:-5], stamp, early).until == early
+    assert forecast(rows[:-4], stamp + MIN, early) is None
+    assert forecast(rows, stamp, early) is None
+    assert forecast(rows[:-12] + rows[-11:-5], stamp, early) is None
+    assert forecast(rows[:10], rows[9].ts, early) is None
+    assert forecast((*rows[:-6], replace(rows[-6], close=float("nan"))), stamp, early) is None
 
 
 def test_proximity_and_bounded_magnet_or_no_tilt():
@@ -165,6 +203,10 @@ async def test_one_update_per_slot_restart_and_stale_removal(desk):
     assert saved["message_id"] == 51 and set(saved["history"]) == {"10:00"}
     _, card, image = send.await_args.args
     assert "更新于 10:00:07 ET" in card.description and "GEX" in card.description
+    assert "未来 5 分钟 · 中性" in card.description and "10:00–10:05 ET" in card.description
+    assert saved["history"]["10:00"]["direction_5m"] == saved["latest"]["direction_5m"]
+    assert saved["latest"]["direction_5m"]["bias"] == "中性"
+    assert saved["latest"]["direction_5m"]["until"] == (OPEN + 35 * MIN).isoformat()
     assert image.startswith(b"\x89PNG")
     b._last = None
     b.schedule(bars(31), now[0] + MIN, END, saved)
@@ -181,7 +223,45 @@ async def test_one_update_per_slot_restart_and_stale_removal(desk):
     await b._update
     _, paused, image = send.await_args.args
     assert "暂停" in paused.description and "预估收盘" not in paused.description
+    assert (
+        "未来 5 分钟" not in paused.description
+        and "direction_5m" not in (await read_saved(b))["latest"]
+    )
     assert image is None and len((await read_saved(b))["history"]) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", ["SPY_0DTE_COVERAGE_INSUFFICIENT", "SPY_0DTE_EXPOSURE_INVALID"])
+async def test_direction_survives_only_options_data_gap(desk, code):
+    b, now = desk
+    b.quotes.fetch.side_effect = SpyCloseDataError(code)
+    b.schedule(bars(), now[0], END, {})
+    await b._update
+    _, card, image = board.spy_close_delivery.upsert.await_args.args
+    assert "未来 5 分钟" in card.description and "暂停 GEX 和收盘估计" in card.description
+    assert image.startswith(b"\x89PNG")
+    latest = (await read_saved(b))["latest"]
+    assert latest["direction_5m"]["reference"] == bars()[-1].close
+    assert not set(latest).intersection({"center", "net_gex", "centers", "volumes"})
+    now[0] += 5 * MIN
+    b.quotes.fetch.side_effect = SpyCloseDataError("SPY_SPOT_STALE_OR_INVALID")
+    b.schedule(bars(35), now[0], END, await read_saved(b))
+    await b._update
+    _, paused, image = board.spy_close_delivery.upsert.await_args.args
+    assert "未来 5 分钟" not in paused.description and image is None
+    assert "direction_5m" not in (await read_saved(b))["latest"]
+
+
+@pytest.mark.asyncio
+async def test_direction_failure_keeps_original_card_and_image(desk, monkeypatch):
+    b, now = desk
+    monkeypatch.setattr(board, "forecast", MagicMock(side_effect=ValueError))
+    b.schedule(bars(), now[0], END, {})
+    await b._update
+    _, card, image = board.spy_close_delivery.upsert.await_args.args
+    assert "未来 5 分钟" not in card.description and "预估收盘" in card.description
+    assert image.startswith(b"\x89PNG")
+    assert "direction_5m" not in (await read_saved(b))["latest"]
 
 
 @pytest.mark.asyncio

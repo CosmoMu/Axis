@@ -20,6 +20,7 @@ from app.services.flow_strategy import Bar, _close
 from app.services.spy_close import INTERVAL, Estimate, cycle
 from app.services.spy_close_models import MODELS, VERSION, forecasts
 from app.services.spy_close_score import CHECKS
+from app.services.spy_direction import Direction, forecast
 from app.services.trading_calendar import ET
 
 log = logging.getLogger(__name__)
@@ -35,10 +36,23 @@ def _card(
     snapshot: GexSnapshot | None = None,
     result: Estimate | None = None,
     previous: float | None = None,
+    direction: Direction | None = None,
 ) -> discord.Embed:
     title = f"{spy_close_delivery.TITLE_PREFIX}{updated:%Y-%m-%d}"
     top = f"**更新于 {updated:%H:%M:%S} ET**　·　收盘 {close:%H:%M} ET"
+    outlook = ""
+    if direction:
+        outlook = (
+            f"**未来 5 分钟 · {direction.bias}**　{direction.asof:%H:%M}–{direction.until:%H:%M} ET"
+            "（实验）\n"
+        )
     if snapshot is None or result is None:
+        if direction:
+            return discord.Embed(
+                title=title,
+                color=0xEAC27B,
+                description=f"{top}\n\n{outlook}期权数据不足，本轮暂停 GEX 和收盘估计。",
+            ).set_footer(text="AXIS · 每 5 分钟 · 方向仅依据 SPY 分钟线")
         return discord.Embed(
             title=title,
             color=0xEAC27B,
@@ -59,7 +73,7 @@ def _card(
         title=title,
         color=0x5CD7AE,
         description=(
-            f"{top}\n\n"
+            f"{top}\n\n{outlook}"
             f"**预估收盘 ${result.center:.2f}**{change}\n"
             f"参考区间 **${result.lower:.2f} – ${result.upper:.2f}**\n"
             f"{snapshot.timestamp_et:%H:%M} 参考价 ${snapshot.spot:.2f}\n\n"
@@ -184,7 +198,8 @@ class SpyCloseBoard:
             self._channel()
             if cycle(_now(), close) != slot:
                 return
-            image, result, snapshot = None, None, None
+            image, result, snapshot, direction = None, None, None, None
+            price_only = False
             try:
                 if not bars or bars[-1].ts != stamp:
                     raise ValueError("Missing SPY minute")
@@ -204,21 +219,46 @@ class SpyCloseBoard:
                 result = batch.estimates[choice["model"]]
             except Exception as exc:
                 code = exc.code if isinstance(exc, SpyCloseDataError) else type(exc).__name__
+                # These two failures occur after spot freshness has been verified.
+                price_only = code in {"SPY_0DTE_COVERAGE_INSUFFICIENT", "SPY_0DTE_EXPOSURE_INVALID"}
                 log.warning("event=spy_close_unavailable code=%s", code)
-            if result:
+            if result or price_only:
                 try:
-                    image = await asyncio.to_thread(
-                        spy_close_chart.render, snapshot, result.center, result.lower, result.upper
-                    )
+                    direction = forecast(bars, stamp, close)
+                except Exception as exc:
+                    log.warning("event=spy_direction_failed error_type=%s", type(exc).__name__)
+                try:
+                    if result:
+                        image = await asyncio.to_thread(
+                            spy_close_chart.render,
+                            snapshot,
+                            result.center,
+                            result.lower,
+                            result.upper,
+                            direction,
+                        )
+                    elif direction:
+                        image = await asyncio.to_thread(
+                            spy_close_chart.render_direction, direction, bars[-1].close
+                        )
                 except Exception as exc:
                     log.warning("event=spy_close_chart_failed error_type=%s", type(exc).__name__)
             async with self._lock:
                 updated = _now()
                 if cycle(updated, close) != slot or updated - stamp >= timedelta(seconds=90):
                     return
-                card = _card(updated, close, snapshot, result, previous.get("center"))
+                card = _card(updated, close, snapshot, result, previous.get("center"), direction)
                 message_id = await spy_close_delivery.upsert(self._channel(), card, image)
                 observation = {"updated": updated.isoformat(), "delivered": _now().isoformat()}
+                if direction:
+                    observation["direction_5m"] = {
+                        "asof": direction.asof.isoformat(),
+                        "until": direction.until.isoformat(),
+                        "bias": direction.bias,
+                        "reference": bars[-1].close,
+                        "low": direction.low,
+                        "high": direction.high,
+                    }
                 if result:
                     observation.update(
                         center=result.center,
