@@ -260,6 +260,7 @@ def observe_watch(
         if "reason" not in trade
         and "exit_at" not in trade
         and not trade.get("opening_shadow")
+        and not trade.get("etf_shadow")
         and not trade.get("missed_entry")
     }
     # A graded breakout already has a dedicated observation and confirmation path.
@@ -269,6 +270,15 @@ def observe_watch(
         for item in book.get("retests", ())
         if item["status"] in ("waiting", "armed", "sending")
         or item["checked"] == minute.isoformat()
+    )
+    occupied.update(
+        item["symbol"]
+        for item in state.get("etf_watch", {}).get("events", ())
+        if item.get("live")
+        and (
+            item["status"] in ("pending", "sending")
+            or item.get("resolved_at") == minute.isoformat()
+        )
     )
     candidates = [
         event

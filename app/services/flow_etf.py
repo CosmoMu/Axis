@@ -1,4 +1,4 @@
-"""QQQ and SPY breakout alerts using the existing channel ledger. No broker orders."""
+"""Multi-timeframe breakout alerts using the existing channel ledger. No orders."""
 
 from __future__ import annotations
 
@@ -6,13 +6,15 @@ import asyncio
 import logging
 from dataclasses import replace
 from datetime import datetime, timedelta
+from time import monotonic
 
 from app.integrations.flow_quotes import PollQuotes
-from app.services.flow import ETF_RULE, LIVE_ETFS, budget_trade, eligible
+from app.services.flow import EQUITY_RULE, ETF_RULE, LIVE_ETFS, budget_trade, eligible
 from app.services.flow_etf_quotes import follow_etf, pick_etf, reference, screen_etf
 from app.services.flow_opening_rules import entry_context
 from app.services.flow_plan import PremiumTargets
 from app.services.flow_strategy import Bar, Signal, _sessions
+from app.services.flow_universe import live_equities, valid_root
 from app.services.flow_weighted import (
     MIN_BREAKOUT_VOLUME,
     TREND,
@@ -71,13 +73,15 @@ def _signal(rows: list[Bar], d: int) -> Signal | None:
         b.close - d * risk,
         b.close + 1.5 * d * risk,
         TREND.hold,
-        "ETF 突破观察",
+        "多周期突破观察",
     )
 
 
-def warning(symbol: str, rows: list[Bar], close: datetime) -> dict | None:
+def warning(symbol: str, rows: list[Bar], close: datetime, *, equity: bool = False) -> dict | None:
     """Last bar of one validated RTH prefix. Never include the trigger bucket in its range."""
-    if symbol not in SYMBOLS or len(rows) < 22:
+    # Historical replays use the universe recorded that day. Production passes
+    # only names from this session's filtered list, never arbitrary input.
+    if len(rows) < 22 or (symbol not in SYMBOLS and not (equity and valid_root(symbol))):
         return None
     i = len(rows) - 1
     b = rows[i]
@@ -122,6 +126,16 @@ def warning(symbol: str, rows: list[Bar], close: datetime) -> dict | None:
         "low15": min(x.low for x in block),
         "status": "pending",
     }
+
+
+def confirmation(item: dict, rows: list[Bar]) -> Signal | None:
+    """Only the scheduled close may confirm the frozen breakout level."""
+    if not rows or rows[-1].ts != datetime.fromisoformat(item["due"]):
+        return None
+    d = 1 if item["side"] == "CALL" else -1
+    if d * (rows[-1].close - item["level"]) <= 0 or _direction(rows)[0] != d:
+        return None
+    return _signal(rows, d)
 
 
 async def _sample(item: dict, feed: PollQuotes, now: datetime) -> None:
@@ -184,7 +198,8 @@ async def _resolve(item, rows, feed, targets, now, close, state, opening):
     bar = rows[-1]
     item.update(close=bar.close, resolved_at=bar.ts.isoformat())
     d = 1 if item["side"] == "CALL" else -1
-    if d * (bar.close - item["level"]) <= 0 or _direction(rows)[0] != d:
+    signal = confirmation(item, rows)
+    if signal is None:
         item["status"] = "failed"
         return
     symbol = item["symbol"]
@@ -192,10 +207,7 @@ async def _resolve(item, rows, feed, targets, now, close, state, opening):
     if live and not _allowed(state, symbol, item["side"], bar.ts):
         item["status"] = "blocked"
         return
-    signal = _signal(rows, d)
     item["status"] = "unpriced"
-    if signal is None:
-        return
     try:
         async with asyncio.timeout(3):
             if not live:
@@ -217,7 +229,12 @@ async def _resolve(item, rows, feed, targets, now, close, state, opening):
         )
         context = entry_context(symbol, signal.direction, signal.ts, opening)
         trade = budget_trade(signal, quote, targets, rows, item["rvol"], context)
-        trade.update(entry_rule=ETF_RULE, etf_trigger=item["ts"], breakout_level=item["level"])
+        trade.update(
+            entry_rule=ETF_RULE if symbol in SYMBOLS else EQUITY_RULE,
+            etf_trigger=item["ts"],
+            breakout_level=item["level"],
+            breakout_score=item["score"],
+        )
         trades = state["trend"]["trades"]
         item.update(status="sending", entry_index=len(trades), option=reference(quote, targets))
         trades.append(trade)
@@ -235,9 +252,14 @@ async def advance_etf(
     *,
     live: bool = False,
     opening: dict | None = None,
+    started: float | None = None,
 ) -> None:
     """Validate on a closed-bar prefix. Only a delivered live warning can start a plan."""
     minute = now.replace(second=0, microsecond=0)
+    # All stocks may confirm on the same boundary. Protect already-priced
+    # entries from a queue of slow option chains sharing one OpenD connection.
+    start = monotonic() if started is None else started
+    screen_until = start + min(8, (minute + timedelta(seconds=26) - now).total_seconds())
     watch = state.setdefault("etf_watch", {})
     events = watch.setdefault("events", [])
     if live:
@@ -250,6 +272,7 @@ async def advance_etf(
         ):
             return
         watch.setdefault("live_since", minute.isoformat())
+        watch.setdefault("equity_since", minute.isoformat())
     receipts = state.get("receipts", {})
     active = {
         t["symbol"]
@@ -262,7 +285,10 @@ async def advance_etf(
             or t.get("missed_entry")
         )
     }
-    for symbol in SYMBOLS:
+    # Legacy observation-only sessions remain ETF-only. The approved live scope
+    # follows the same task-local universe as quote collection and the radar.
+    symbols = (*SYMBOLS, *live_equities()) if live else SYMBOLS
+    for symbol in symbols:
         history = [item for item in events if item["symbol"] == symbol]
         current = history[-1] if history else None
         rows = _sessions(bars.get(symbol, ()), complete=False).get(minute.date())
@@ -281,7 +307,18 @@ async def advance_etf(
             elif minute == due and fresh:
                 receipt = receipts.get(marker(current))
                 if type(receipt) is int and receipt > 0:
-                    await _resolve(current, rows, feed, targets, now, close, state, opening)
+                    if symbol in SYMBOLS:
+                        await _resolve(current, rows, feed, targets, now, close, state, opening)
+                        continue
+                    remaining = screen_until - monotonic()
+                    if remaining <= 0:
+                        current.update(status="expired", resolved_at=minute.isoformat())
+                        continue
+                    try:
+                        async with asyncio.timeout(remaining):
+                            await _resolve(current, rows, feed, targets, now, close, state, opening)
+                    except TimeoutError:
+                        current.update(status="expired", resolved_at=minute.isoformat())
                 else:
                     current.update(status="expired", resolved_at=minute.isoformat())
             continue
@@ -290,7 +327,7 @@ async def advance_etf(
             continue
         if relevant and minute < datetime.fromisoformat(relevant[-1]["ts"]) + 15 * MINUTE:
             continue
-        if item := warning(symbol, rows, close):
+        if item := warning(symbol, rows, close, equity=symbol not in SYMBOLS):
             if live:
                 if not _allowed(state, symbol, item["side"], minute):
                     continue

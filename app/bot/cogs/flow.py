@@ -44,6 +44,7 @@ from app.services import flow_lotto, flow_retest
 from app.services.flow import (
     DYNAMIC_HOLD,
     ETF_RULE,
+    MULTI_RULES,
     advance,
     finish,
     needs_quotes,
@@ -100,7 +101,7 @@ def _shared_entries(state: dict, trend: dict | None) -> dict[int, int]:
                 b.get("missed_entry")
                 or b.get("etf_shadow")
                 or b.get("opening_shadow")
-                or b.get("entry_rule") == ETF_RULE
+                or b.get("entry_rule") in MULTI_RULES
                 or not shared_signal(a, b)
             ):
                 continue
@@ -178,7 +179,10 @@ class FlowCog(commands.Cog):
             len(CONTROLS) + 1,
             DYNAMIC_HOLD,
         )
-        logger.info("event=flow_retests_ready mode=quotes_only scope=equities")
+        logger.info(
+            "event=flow_retests_ready mode=%s scope=equities",
+            "shadow" if self.etf_enabled else "quotes_only",
+        )
         logger.info("event=flow_alerts_started mode=quotes_only strategy=%s", ACTIVE.key)
 
     async def cog_unload(self):
@@ -231,6 +235,11 @@ class FlowCog(commands.Cog):
             if self.etf_enabled:
                 logger.info("event=flow_etf_ready symbols=QQQ,SPY mode=channel_alerts controls=2")
                 logger.info(
+                    "event=flow_equity_multi_ready fixed=%d hot_max=%d mode=quotes_only",
+                    len(live_equities()),
+                    HOT_LIMIT,
+                )
+                logger.info(
                     "event=flow_spy_lotto_ready before_close=15 mode=quotes_only confirmation=new"
                 )
                 logger.info("event=flow_spxw_ready mode=delta_reference room=%s", TRACKER)
@@ -252,8 +261,16 @@ class FlowCog(commands.Cog):
             return trend
         return None
 
+    @staticmethod
+    def _opening_daily(state: dict) -> bool:
+        """Old W1 trades keep their own report. Do not post empty control reports."""
+        return not state.get("etf_watch", {}).get("equity_since") or any(
+            not (t.get("opening_shadow") or t.get("etf_shadow") or t.get("missed_entry"))
+            for t in state.get("trades", ())
+        )
+
     def _needs_close(self, state: dict) -> bool:
-        if not state.get("receipts", {}).get("daily"):
+        if self._opening_daily(state) and not state.get("receipts", {}).get("daily"):
             return True
         trend = self._channel_trend(state)
         return bool(
@@ -346,7 +363,7 @@ class FlowCog(commands.Cog):
             raise failure
         state["opening_board"] = book
 
-    async def _advance_plans(self, state, bars, now, close):
+    async def _advance_plans(self, state, bars, now, close, *, started=None):
         enabled = self.trend_enabled and not state.get("finished")
         feed = PollQuotes(self.feed)
         snapshots = self._opening_context(bars, now)
@@ -367,7 +384,7 @@ class FlowCog(commands.Cog):
             targets=self.targets,
             opening=snapshots,
             shadow_first=shadow_first,
-            defer_etfs=self.etf_enabled,
+            defer_multi=self.etf_enabled,
         )
         self._count(state, bars, now, close)
         if not enabled:
@@ -389,7 +406,7 @@ class FlowCog(commands.Cog):
                 close,
                 weighted=True,
                 plan=TREND,
-                defer_etfs=self.etf_enabled,
+                defer_multi=self.etf_enabled,
                 quotes_only=True,
                 budgeted=True,
                 targets=self.targets,
@@ -408,7 +425,15 @@ class FlowCog(commands.Cog):
             if self.etf_enabled:
                 try:
                     await advance_etf(
-                        state, bars, feed, self.targets, now, close, live=True, opening=snapshots
+                        state,
+                        bars,
+                        feed,
+                        self.targets,
+                        now,
+                        close,
+                        live=True,
+                        opening=snapshots,
+                        started=started,
                     )
                 except Exception as exc:
                     logger.warning("event=flow_etf_failed error_type=%s", type(exc).__name__)
@@ -562,7 +587,7 @@ class FlowCog(commands.Cog):
             state = deepcopy(row.payload)
             if self._hot:
                 state["hot_list"] = self._hot
-            poll = await self._advance_plans(state, bars, now, close)
+            poll = await self._advance_plans(state, bars, now, close, started=started)
             channel_etfs = self.etf_enabled and self._channel_trend(state) is not None
             if channel_etfs and now >= close - timedelta(minutes=15):
                 try:
@@ -718,11 +743,11 @@ class FlowCog(commands.Cog):
                     marker = f"entry{i}"
                     deadline = signal.ts + timedelta(minutes=1)
                     retest = trade.get("entry_rule") == flow_retest.RULE
-                    if retest:
-                        deadline = signal.ts + timedelta(seconds=26)
-                    if retest or trade.get("entry_rule") == ETF_RULE:
+                    confirmed = retest or trade.get("entry_rule") in MULTI_RULES
+                    if confirmed:
                         deadline = min(
-                            deadline, datetime.fromisoformat(trade["entry_at"]) + MAX_SNAPSHOT_AGE
+                            signal.ts + timedelta(seconds=26),
+                            datetime.fromisoformat(trade["entry_at"]) + MAX_SNAPSHOT_AGE,
                         )
                     elapsed = monotonic() - started if started is not None else 0
                     if marker not in sent and (
@@ -781,7 +806,7 @@ class FlowCog(commands.Cog):
                             card.url = (
                                 f"https://discord.com/channels/{guild.id}/{channel_id}/{tracker_id}"
                             )
-                        if retest or trade.get("entry_rule") == ETF_RULE:
+                        if confirmed:
                             elapsed = monotonic() - started if started is not None else 0
                             if now + timedelta(seconds=elapsed) >= deadline:
                                 trade["missed_entry"] = True
@@ -795,7 +820,8 @@ class FlowCog(commands.Cog):
                 try:
                     await publish_trades(trend)
                     if trend.get("finished") and TREND.key not in failures:
-                        await send(TRACKER, "daily", trend_daily_card(day, trend), book=trend)
+                        card = trend_daily_card(day, trend, watch=state.get("etf_watch"))
+                        await send(TRACKER, "daily", card, book=trend)
                 except Exception as exc:
                     failures.add(TREND.key)
                     logger.warning(
@@ -806,7 +832,7 @@ class FlowCog(commands.Cog):
                 elapsed = monotonic() - started if started is not None else 0
                 return now + timedelta(seconds=elapsed)
 
-            # Acknowledge an ETF confirmation only after the actual entry receipt.
+            # Acknowledge a confirmation only after the actual entry receipt.
             # The former strategies run afterwards, reusing books from the same poll.
             if self.etf_enabled and trend:
 
@@ -875,7 +901,7 @@ class FlowCog(commands.Cog):
                         tracking_card(day, state, {}, now, self.ids),
                         slot="closed",
                     )
-                if ACTIVE.key not in failures:
+                if ACTIVE.key not in failures and self._opening_daily(state):
                     await send(TRACKER, "daily", daily_card(day, state))
             elif dashboard:
                 slot = now.hour * 60 + now.minute

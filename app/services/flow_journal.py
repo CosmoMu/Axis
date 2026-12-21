@@ -240,6 +240,26 @@ class FlowJournal:
                 self._observed[book.code] = book.timestamp
 
     @_isolated
+    def multi(
+        self,
+        now: datetime,
+        symbol: str,
+        signal: Signal,
+        books: list[OptionQuote],
+        selected: OptionQuote | None,
+    ) -> None:
+        """Record the confirmation screen without adding watches to the old scoring pool."""
+        if symbol in live_symbols():
+            self._enqueue(
+                now,
+                "multi",
+                symbol=symbol,
+                signal=signal,
+                books=tuple(book for book in books if book.symbol == symbol),
+                selected=selected.code if selected else None,
+            )
+
+    @_isolated
     def held(
         self, now: datetime, plan: Plan, signal: Signal, bars: list[Bar], quote: OptionQuote
     ) -> None:

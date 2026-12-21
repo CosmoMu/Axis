@@ -1,4 +1,4 @@
-"""Private SPY/QQQ breakout warnings, rendered from frozen event data."""
+"""Private ETF and equity breakout warnings, rendered from frozen event data."""
 
 from datetime import datetime, timedelta
 
@@ -6,6 +6,7 @@ import discord
 
 from app.integrations.flow_quotes import MAX_SNAPSHOT_AGE
 from app.services.flow_etf import MINUTE, marker
+from app.services.flow_universe import ACTIVE_ETFS
 from app.services.trading_calendar import ET
 
 _STATES = {
@@ -107,7 +108,8 @@ def etf_card(item: dict) -> discord.Embed:
         )
     if live:
         note = "预警不代表入场，以「交易信号」为准" if status == "pending" else "仅行情提醒"
-        card.set_footer(text=f"AXIS · 多周期突破 · {note}")
+        strategy = "多周期突破" if item["symbol"] in ACTIVE_ETFS else "个股多周期突破"
+        card.set_footer(text=f"AXIS · {strategy} · {note}")
     else:
         card.set_footer(text="AXIS · 仅供观察 · 非正式入场 · 不计战绩")
     return card
@@ -117,6 +119,8 @@ async def publish_etf(state: dict, send, clock) -> None:
     """Edit live warnings in place. Only legacy observations can post a second card."""
     receipts = state.get("receipts", {})
     for item in state.get("etf_watch", {}).get("events", []):
+        # Edits must return to the original room even after the daily ranking changes.
+        room = "flow_market" if item["symbol"] in ACTIVE_ETFS else "flow_radar"
         key = marker(item)
         stamp = datetime.fromisoformat(item["ts"])
         due = datetime.fromisoformat(item["due"])
@@ -129,7 +133,7 @@ async def publish_etf(state: dict, send, clock) -> None:
             status = item["status"] = "expired"
         if status == "pending":
             if key not in receipts and stamp <= clock() < stamp + MINUTE:
-                await send("flow_market", key, etf_card(item), slot=status)
+                await send(room, key, etf_card(item), slot=status)
             continue
         if type(receipts.get(key)) is not int or receipts[key] <= 0:
             continue
@@ -145,7 +149,7 @@ async def publish_etf(state: dict, send, clock) -> None:
                 ):
                     status = item["status"] = "expired"
                 elif due <= clock():
-                    await send("flow_market", second, etf_card(item))
+                    await send(room, second, etf_card(item))
                     if second not in receipts:
                         continue
                 else:
@@ -154,4 +158,4 @@ async def publish_etf(state: dict, send, clock) -> None:
                 status = "updated"
         if receipts.get(key + "_slot") != status:
             card = etf_card(dict(item, status=status))
-            await send("flow_market", key, card, slot=status, silent=True)
+            await send(room, key, card, slot=status, silent=True)

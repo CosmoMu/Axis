@@ -1,4 +1,4 @@
-"""Read-only option references for confirmed SPY/QQQ breakouts."""
+"""Read-only option references for confirmed multi-timeframe breakouts."""
 
 from __future__ import annotations
 
@@ -16,8 +16,7 @@ from app.integrations.flow_quotes import (
 from app.services.flow import MINUTE, _book_ok, option_hurdle
 from app.services.flow_plan import PremiumTargets, start_plan
 from app.services.flow_strategy import Signal
-
-_ETFS = {"SPY", "QQQ"}
+from app.services.flow_universe import ACTIVE_ETFS, live_symbols
 
 
 async def pick_etf(
@@ -31,7 +30,7 @@ async def pick_etf(
     """Select a fresh, sized book at confirmation. Never project a stock fill."""
     minute = now.replace(second=0, microsecond=0)
     if (
-        symbol not in _ETFS
+        symbol not in live_symbols()
         or signal.direction not in {"CALL", "PUT"}
         or not minute <= signal.ts <= now < close
         or not 0 < signal.reference < math.inf
@@ -54,6 +53,23 @@ async def pick_etf(
         quality=True,
         observed=observed,
     )
+    pick = rank_snapshot(observed, targets, symbol, signal, now, close)
+    if feed.journal:
+        feed.journal.multi(now, symbol, signal, observed, pick)
+    return pick
+
+
+def rank_snapshot(
+    observed: list[OptionQuote],
+    targets: PremiumTargets,
+    symbol: str,
+    signal: Signal,
+    now: datetime,
+    close: datetime,
+) -> OptionQuote | None:
+    """Share one strict option screen between the bot and the timestamped replay."""
+    if now.replace(second=0, microsecond=0) != signal.ts or now.second >= 26 or now >= close:
+        return None
     # The general ranking tolerates missing Greeks and size. Re-rank the same
     # snapshot so an incomplete top pick cannot mask a complete second choice.
     ranked: list[tuple[float, OptionQuote]] = []
@@ -79,12 +95,12 @@ async def pick_etf(
         )
         if score is not None:
             ranked.append((score, book))
-    if not ranked:
-        return None
-    return min(ranked, key=lambda pair: pair[0])[1]
+    return min(ranked, key=lambda pair: pair[0])[1] if ranked else None
 
 
 async def screen_etf(feed, targets, symbol, signal, now, close) -> dict | None:
+    if symbol not in ACTIVE_ETFS:
+        return None
     pick = await pick_etf(feed, targets, symbol, signal, now, close)
     if pick is None:
         return None
@@ -108,7 +124,7 @@ async def follow_etf(feed: PollQuotes, option: dict, now: datetime) -> float | N
     """Observe the original contract's fresh bid, never a replacement or stale mark."""
     code = option.get("code")
     contract = _parse_contract(code, now.date()) if isinstance(code, str) else None
-    if not contract or contract[0] not in _ETFS:
+    if not contract or contract[0] not in live_symbols():
         return None
     book = (await feed.quotes([code], now)).get(code)
     minute = now.replace(second=0, microsecond=0)

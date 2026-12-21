@@ -63,6 +63,8 @@ logger = logging.getLogger(__name__)
 RULE = "trend"
 LIVE_ETFS = ("QQQ", "SPY")
 ETF_RULE = "etf_531_v1"
+EQUITY_RULE = "equity_531_v1"
+MULTI_RULES = (ETF_RULE, EQUITY_RULE)
 DYNAMIC_HOLD = "dynamic_v1"
 MINUTE = timedelta(minutes=1)
 PROXY_MINUTES = 15
@@ -178,9 +180,10 @@ def comparison_legs(trade: dict) -> dict[str, dict]:
 
 
 def finish(state: dict) -> None:
-    for item in state.get("retests", ()):
-        if item["status"] in flow_retest.WAITING:
-            item["status"] = "expired"
+    for book in (state, state.get("shadow_setups", {})):
+        for item in book.get("retests", ()):
+            if item["status"] in flow_retest.WAITING:
+                item["status"] = "expired"
     for trade in state["trades"]:
         for leg in comparison_legs(trade).values():
             if _open(leg):
@@ -500,7 +503,7 @@ async def advance(
     targets: PremiumTargets | None = None,
     opening: dict | None = None,
     shadow_first: bool = False,
-    defer_etfs: bool = False,
+    defer_multi: bool = False,
 ) -> None:
     """In quote-only mode both plans require fresh option books and record no fills or P&L."""
     if state.get("finished"):
@@ -604,6 +607,13 @@ async def advance(
                         _observe(leg, trade, quote, confirmed, True)
                     except Exception as exc:
                         _comparison_failed(leg, exc)
+    if defer_multi:
+        # Continue managing every existing plan, but a pre-cutover retest must
+        # never become either a live entry or a retrospective shadow trade.
+        for setup in state.get("retests", ()):
+            if setup["status"] in flow_retest.WAITING:
+                setup["status"] = "expired"
+        return
     await scan_entries(
         state,
         fresh,
@@ -617,7 +627,6 @@ async def advance(
         targets=targets,
         opening=opening,
         shadow_first=shadow_first,
-        defer_etfs=defer_etfs,
     )
 
 
@@ -635,24 +644,23 @@ async def scan_entries(
     targets=None,
     opening=None,
     shadow_first=False,
-    defer_etfs=False,
     etf_shadow=False,
 ) -> None:
-    """Run candidates once. Deferred ETF controls run only after channel alerts."""
+    """Run legacy candidates once. Hidden controls run only after channel alerts."""
     minute = now.replace(second=0, microsecond=0)
-    live = weighted and budgeted and not etf_shadow
-    pending = flow_retest.pending(state, now, fresh) if live else {}
+    # Keep old stock scoring and retests in a separate, non-published namespace.
+    # etf_shadow remains the persisted exclusion flag for both asset classes.
+    setups = state.setdefault("shadow_setups", {}) if etf_shadow else state
+    pending = flow_retest.pending(setups, now, fresh) if weighted and budgeted else {}
     if state.get("finished") or minute >= close - 5 * MINUTE or now.second > 25:
         return
     trend = plan == TREND
     strict_book = trend or quotes_only
     trades = state["trades"]
-    seen = state.setdefault("seen", {})
+    seen = setups.setdefault("seen", {})
     journal = feed.journal if budgeted and weighted else None
     for symbol, series in fresh.items():
         if budgeted and symbol not in live_symbols():
-            continue
-        if (defer_etfs and symbol in LIVE_ETFS) or (etf_shadow and symbol not in LIVE_ETFS):
             continue
         if not series or series[-1].ts != minute:
             continue
@@ -660,7 +668,7 @@ async def scan_entries(
             continue
         seen[symbol] = minute.isoformat()
         shadow = shadow_first and not trend and symbol in ETFS and minute.time() <= END
-        graded = live and not shadow and symbol not in LIVE_ETFS
+        graded = weighted and budgeted and not shadow and symbol not in LIVE_ETFS
         watch = pending.get(symbol) if graded else None
         history = [
             t
@@ -706,7 +714,7 @@ async def scan_entries(
                 _skip(skip_log, "可用额度低于首笔门槛")
                 continue
             if graded and not watch and score < flow_retest.DIRECT:
-                flow_retest.start(state, symbol, series, signal, score, rvol, close)
+                flow_retest.start(setups, symbol, series, signal, score, rvol, close)
                 continue
             if (
                 watch
@@ -805,7 +813,7 @@ async def scan_entries(
                     breakout_score=score,
                     retest_at=watch["retest_at"],
                 )
-                watch.update(status="sending", entry_index=len(trades))
+                watch.update(status="shadow" if etf_shadow else "sending", entry_index=len(trades))
         else:
             trade = _entry(signal, quote)
             if quotes_only:

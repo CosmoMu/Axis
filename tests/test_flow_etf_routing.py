@@ -10,7 +10,7 @@ from app.bot.cogs import flow
 from app.db.models import FlowSession, GuildConfig
 from app.db.session import Database
 from app.integrations.flow_quotes import OptionQuote, PollQuotes
-from app.services.flow import ETF_RULE
+from app.services.flow import EQUITY_RULE, ETF_RULE, LIVE_ETFS
 from app.services.flow_etf import advance_etf, marker, reconcile_entries
 from app.services.flow_plan import CONTROLS, premium_targets
 from app.services.flow_strategy import Bar
@@ -60,7 +60,7 @@ def snapshot(n, symbol="QQQ", d=1):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("symbol,d", [("QQQ", 1), ("SPY", -1)])
+@pytest.mark.parametrize("symbol,d", [("QQQ", 1), ("SPY", -1), ("NVDA", 1), ("ANT", -1)])
 async def test_full_switch_restart_adjustment_exit_and_close(monkeypatch, symbol, d):
     db = Database("sqlite+aiosqlite:///:memory:")
     async with db.engine.begin() as conn:
@@ -78,6 +78,10 @@ async def test_full_switch_restart_adjustment_exit_and_close(monkeypatch, symbol
 
     monkeypatch.setattr(flow, "private_room", lambda g, ids, key: key)
     monkeypatch.setattr(flow, "deliver", send)
+    monkeypatch.setattr(flow.FlowCog, "_daily_radar", AsyncMock(return_value=("ANT",)))
+    stock = symbol not in LIVE_ETFS
+    room = "flow_radar" if stock else "flow_market"
+    rule = EQUITY_RULE if stock else ETF_RULE
 
     def cog():
         return flow.FlowCog(
@@ -102,7 +106,7 @@ async def test_full_switch_restart_adjustment_exit_and_close(monkeypatch, symbol
         state = await tick(70)
         (item,) = state["etf_watch"]["events"]
         assert item["live"] and item["status"] == "pending"
-        assert posts[0][0] == "flow_market" and "待确认" in posts[0][1].title
+        assert posts[0][0] == room and "待确认" in posts[0][1].title
         assert not any(p[1].title.startswith("入场") for p in posts)
         for book in (state, state["trend"]):
             (hidden,) = book["trades"]
@@ -113,7 +117,7 @@ async def test_full_switch_restart_adjustment_exit_and_close(monkeypatch, symbol
         (item,) = state["etf_watch"]["events"]
         assert item["status"] == "official" and item["entry_index"] == 1
         trade = state["trend"]["trades"][1]
-        assert trade["entry_rule"] == ETF_RULE
+        assert trade["entry_rule"] == rule
         assert trade["entry"] == 1.50 and trade["signal"]["reference"] == bars(72, d)[-1].close
         assert trade["breakout_level"] == item["level"]
         assert trade["plan"]["policy"] == "risk30" and trade["plan"]["sl"] == 1.05
@@ -123,7 +127,7 @@ async def test_full_switch_restart_adjustment_exit_and_close(monkeypatch, symbol
         assert [(ch, old) for ch, c, old in posts if c.title.startswith("入场")] == [
             (flow.TRACKER, None)
         ]
-        assert [(ch, old) for ch, c, old in posts if "已确认" in c.title] == [("flow_market", 1)]
+        assert [(ch, old) for ch, c, old in posts if "已确认" in c.title] == [(room, 1)]
         for n in (73, 73, 74, 74, 77, 87):
             state = await tick(n)
         trade = state["trend"]["trades"][1]
@@ -136,9 +140,15 @@ async def test_full_switch_restart_adjustment_exit_and_close(monkeypatch, symbol
         await cog().tick(CLOSE + MIN)
         async with db.session() as session:
             state = (await session.get(FlowSession, (1, OPEN.date()))).payload
-        groups = state["etf_watch"]["review"]["groups"]
-        assert set(groups) == {ETF_RULE, "first_shadow", "trend_shadow"}
+        review = state["etf_watch"]["review"]
+        groups = review["equities" if stock else "groups"]
+        assert not any(g["samples"] for g in review["groups" if stock else "equities"].values())
+        assert set(groups) == {rule, "first_shadow", "trend_shadow"}
         assert all(g["samples"] == 1 and g["fees_usd"] > 0 for g in groups.values())
+        assert groups[rule]["net_win_pct"] == 0
+        assert not cog()._needs_close(state)
+        assert not state["receipts"].get("daily")
+        assert state["trend"]["receipts"]["daily"]
         assert not any("黑盒" in str(card.to_dict()) for _, card, _ in posts)
     finally:
         await db.dispose()

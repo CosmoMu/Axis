@@ -14,7 +14,7 @@ import discord
 from app.bot.flow_cards import _et, _price
 from app.integrations.flow_quotes import ETF_FUTURES
 from app.integrations.flow_spxw import MAX_DELTA_DIFFERENCE
-from app.services.flow import DYNAMIC_HOLD, ETF_RULE, EXIT_LABELS, restore_signal
+from app.services.flow import DYNAMIC_HOLD, EQUITY_RULE, EXIT_LABELS, MULTI_RULES, restore_signal
 from app.services.flow_plan import POLICIES
 from app.services.flow_strategy import Signal, _close
 from app.services.flow_universe import live_symbols
@@ -22,6 +22,7 @@ from app.services.flow_universe import live_symbols
 # Channel strategies share the existing tracker ID and underlying minute bars.
 TRACKER = "flow_futures"
 _MULTI = "多周期突破"
+_EQUITY_MULTI = "个股多周期突破"
 _MOMENTUM = "区间突破动量"
 _SHARED = "开盘首破 + 区间突破动量 · 同一信号"
 ROOMS = {
@@ -32,8 +33,8 @@ ROOMS = {
 
 
 def _multi(trade: dict) -> bool:
-    # Older QQQ/SPY alerts keep their original strategy, even after a restart.
-    return trade.get("entry_rule") == ETF_RULE
+    # Classify by the frozen rule, never by today's universe or activation time.
+    return trade.get("entry_rule") in MULTI_RULES
 
 
 def _shadow(trade: dict) -> bool:
@@ -47,7 +48,7 @@ def _require_visible(trade: dict) -> None:
 
 def _strategy(trade: dict, default: str, shared: bool = False) -> str:
     if _multi(trade):
-        return _MULTI
+        return _EQUITY_MULTI if trade["entry_rule"] == EQUITY_RULE else _MULTI
     return _SHARED if shared else default
 
 
@@ -450,9 +451,13 @@ def tracking_card(day: date, state: dict, bars: dict, now: datetime, ids: dict) 
         books.append((_MOMENTUM, trend))
     live = []
     active = Counter()
-    if state.get("etf_watch", {}).get("live_since"):
+    watch = state.get("etf_watch", {})
+    if watch.get("live_since"):
         active[_MULTI] = 0
-    active.update({name: 0 for name, _ in books})
+    if watch.get("equity_since"):
+        active[_EQUITY_MULTI] = 0
+    else:
+        active.update({name: 0 for name, _ in books})
     ended = Counter()
     for default, book in books:
         receipts = book.get("receipts", {})
@@ -469,8 +474,9 @@ def tracking_card(day: date, state: dict, bars: dict, now: datetime, ids: dict) 
             elif not finished and not book.get("finished"):
                 active[strategy] += 1
                 live.append((strategy, receipt, trade))
+    labels = {_MULTI: f"ETF {_MULTI}"} if _EQUITY_MULTI in active else {}
     summary = [
-        f"**{name}**　跟踪中 **{count}**　已结束 **{ended[name]}**"
+        f"**{labels.get(name, name)}**　跟踪中 **{count}**　已结束 **{ended[name]}**"
         for name, count in active.items()
     ]
     moment = f"{day:%Y-%m-%d} 收盘" if finished else f"{minute:%Y-%m-%d %H:%M} ET"
@@ -491,11 +497,13 @@ def tracking_card(day: date, state: dict, bars: dict, now: datetime, ids: dict) 
         card.description += "\n今日跟踪结束，收盘复盘见本频道。"
     compact: dict[str, list[str]] = {}
     cutoff = _last_exit(day) if live else None
+    legacy_receipts = Counter(receipt for _, receipt, trade in live if not _multi(trade))
     for strategy, receipt, trade in live:
-        if strategy != _MULTI and sum(other == receipt for _, other, _ in live) > 1:
+        if not _multi(trade) and legacy_receipts[receipt] > 1:
             if strategy == _MOMENTUM:
                 continue
             strategy = _SHARED
+        strategy = labels.get(strategy, strategy)
         symbol = trade["symbol"]
         signal = restore_signal(trade)
         side = "看涨" if signal.direction == "CALL" else "看跌"
@@ -530,7 +538,7 @@ def tracking_card(day: date, state: dict, bars: dict, now: datetime, ids: dict) 
         )
         compact.setdefault(strategy, []).append(f"{label} · {side} · 标的 {price} · {status}")
     card.set_footer(text="AXIS · 标的价格取最近已收盘的 1 分钟线 · 未向券商提交委托")
-    # In a broad move, both strategies can have open entries for the whole universe.
+    # A broad move can trigger entries across the whole universe.
     if len(card.fields) > 25 or len(card) > 5950:
         card.clear_fields()
         card.description += "\n跟踪项目较多，目标与风控详见各自入场卡。"
@@ -540,20 +548,50 @@ def tracking_card(day: date, state: dict, bars: dict, now: datetime, ids: dict) 
     return card
 
 
+def _daily_rows(card: discord.Embed, groups: dict[str, list[tuple[str, str]]]) -> None:
+    """Include all contracts on a busy day, reserving room for the coverage fields."""
+    for column, size, separator in ((0, 6, "\n\n"), (1, 10, "\n")):
+        pages = []
+        for name, rows in groups.items():
+            for start in range(0, len(rows), size):
+                page = f" · 第 {start // size + 1} 页" if len(rows) > size else ""
+                value = separator.join(row[column] for row in rows[start : start + size])
+                pages.append((name + page, value))
+        if (
+            len(card.fields) + len(pages) <= 25
+            and len(card) + sum(len(k) + len(v) for k, v in pages) <= 5950
+            and all(len(value) <= 1024 for _, value in pages)
+        ):
+            for index, (name, value) in enumerate(pages):
+                card.insert_field_at(index, name=name, value=value, inline=False)
+            return
+    # A restored ledger may exceed the current universe or per-symbol limits.
+    for name, rows in reversed(groups.items()):
+        if rows:
+            card.insert_field_at(
+                0, name=name, value=f"已计 {len(rows)} 笔，明细见离场卡", inline=False
+            )
+
+
 def _quote_daily_card(
-    day: date, state: dict, strategy: str, *, include_proxy: bool = False
+    day: date, state: dict, strategy: str, *, include_proxy: bool = False, watch: dict | None = None
 ) -> discord.Embed:
     """Use only delivered, fully priced signals from this strategy's own ledger."""
     receipts = state.get("receipts", {})
-    multi_group = f"🧭 {_MULTI}"
-    by_asset: dict[str, list[str]] = {multi_group: [], "🧭 ETF 期权": [], "🎯 个股期权": []}
+    by_asset: dict[str, list[tuple[str, str]]] = {
+        _MULTI: [],
+        _EQUITY_MULTI: [],
+        "🧭 ETF 期权": [],
+        "🎯 个股期权": [],
+    }
     strategies = set()
     outcomes = Counter()
     missed = missing = up = down = flat = 0
     for index, trade in enumerate(state.get("trades", [])):
         if _shadow(trade):
             continue
-        strategies.add(_strategy(trade, strategy))
+        name = _strategy(trade, strategy)
+        strategies.add(name)
         receipt = receipts.get(f"entry{index}")
         delivered = not trade.get("missed_entry") and type(receipt) is int and receipt > 0
         if trade.get("proxy"):
@@ -586,18 +624,34 @@ def _quote_daily_card(
             flat += 1
         times = f"{opened:%H:%M}–{ended:%H:%M}" if opened else f"{ended:%H:%M} 离场"
         percent = f"{change:+.2%}" if change else "0.00%"
-        group = "🧭 ETF 期权" if trade["symbol"] in ETF_FUTURES else "🎯 个股期权"
         if _multi(trade):
-            group = multi_group
+            group = name
+        else:
+            group = "🧭 ETF 期权" if trade["symbol"] in ETF_FUTURES else "🎯 个股期权"
         by_asset[group].append(
-            f"**{trade['contract']}** · {times}\n"
-            f"${trade['entry']:.2f} → ${trade['exit']:.2f} · {percent}"
+            (
+                f"**{trade['contract']}** · {times}\n"
+                f"${trade['entry']:.2f} → ${trade['exit']:.2f} · {percent}",
+                f"{trade['contract']} · {times} · {percent}",
+            )
         )
 
     count = up + down + flat
     rate = f"{up / count:.1%}" if count else "—"
-    if _MULTI in strategies:
-        strategy = f"{strategy} + {_MULTI}" if strategy in strategies else _MULTI
+    # Match historical field names when recovering a pre-switch daily receipt.
+    expanded = _EQUITY_MULTI in strategies or bool(watch and watch.get("equity_since"))
+    labels = {
+        _MULTI: f"🧭 ETF {_MULTI}" if expanded else f"🧭 {_MULTI}",
+        _EQUITY_MULTI: f"🎯 {_EQUITY_MULTI}",
+    }
+    legacy = ""
+    if not strategies and expanded:
+        strategy = _MULTI
+    elif _MULTI in strategies or _EQUITY_MULTI in strategies:
+        multi = _MULTI if _MULTI in strategies else _EQUITY_MULTI
+        if expanded and strategy in strategies:
+            legacy = f" · {strategy}"
+        strategy = f"{strategy} + {multi}" if strategy in strategies else multi
     card = discord.Embed(
         title=f"{strategy} · 收盘",
         description=(
@@ -607,12 +661,6 @@ def _quote_daily_card(
         ),
         colour=0x70D5B6,
     )
-    for group, rows in by_asset.items():
-        for start in range(0, len(rows), 6):
-            page = f" · 第 {start // 6 + 1} 页" if len(rows) > 6 else ""
-            card.add_field(
-                name=group + page, value="\n\n".join(rows[start : start + 6]), inline=False
-            )
     details = (
         f"未投递入场 {missed} 笔 · 未定价 {missing} 笔 · 报价筛除 {state.get('skipped', 0)} 次\n"
         f"已检查 {state.get('observed', '—')}/{state.get('expected', '—')} 分钟"
@@ -636,6 +684,7 @@ def _quote_daily_card(
             inline=False,
         )
     card.set_footer(text="AXIS · 仅记录期权报价变化 · 未向券商下单")
+    _daily_rows(card, {labels.get(group, group + legacy): rows for group, rows in by_asset.items()})
     return card
 
 
@@ -643,8 +692,8 @@ def daily_card(day: date, state: dict) -> discord.Embed:
     return _quote_daily_card(day, state, "开盘首破", include_proxy=True)
 
 
-def trend_daily_card(day: date, state: dict) -> discord.Embed:
-    return _quote_daily_card(day, state, _MOMENTUM)
+def trend_daily_card(day: date, state: dict, *, watch: dict | None = None) -> discord.Embed:
+    return _quote_daily_card(day, state, _MOMENTUM, watch=watch)
 
 
 def _guild_sender(channel: discord.TextChannel) -> discord.Member:
