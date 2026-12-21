@@ -134,7 +134,7 @@ def receipt_key(state: dict) -> str:
 def pending_close(state: dict) -> bool:
     """Retry an interrupted final edit independently of the daily reports."""
     item = state.get(KEY)
-    if not item or item["phase"] not in ("closed", "skip"):
+    if not item or item.get("shadow") or item["phase"] not in ("closed", "skip"):
         return False
     receipts = state.get("receipts", {})
     marker = receipt_key(state)
@@ -186,27 +186,40 @@ async def _track(item: dict, feed: PollQuotes, now: datetime, minute: datetime) 
 
 
 async def advance_lotto(
-    state: dict, bars: dict[str, list[Bar]], feed: PollQuotes, now: datetime, close: datetime
+    state: dict,
+    bars: dict[str, list[Bar]],
+    feed: PollQuotes,
+    now: datetime,
+    close: datetime,
+    *,
+    shadow: bool = False,
 ) -> None:
-    """Run within the regular FLOW session. Starting late never creates an old signal."""
+    """Choose delivery mode only when starting a watch. Restarts keep the saved mode."""
     minute = now.replace(second=0, microsecond=0)
     start, cutoff, end = close - 15 * MIN, close - 6 * MIN, close - 2 * MIN
     if not start <= minute < close or state.get("finished"):
         return
     item = state.get(KEY)
-    receipt = state.get("receipts", {}).get(receipt_key(state) if item else KEY)
-    if receipt == "deleted" or (item and item["phase"] in ("closed", "skip")):
-        return
     initial = item is None
+    if not initial:
+        if item["phase"] in ("closed", "skip"):
+            return
+        shadow = item.get("shadow", False)
+    if not shadow:
+        receipt = state.get("receipts", {}).get(KEY if initial else receipt_key(state))
+        if receipt == "deleted":
+            return
+        if not initial and not receipt:
+            # Never follow an unacknowledged confirmation. Publication can recover its ID.
+            if item["phase"] == "watch" and minute > start:
+                item.update(phase="skip", reason="起始提醒未送达，取消跟踪")
+            return
     if initial:
         if minute != start:
             return
         item = dict(start=start.isoformat(), cutoff=cutoff.isoformat(), finish=end.isoformat())
-    elif not receipt:
-        # Never follow an unacknowledged confirmation. Publication can recover its ID.
-        if item["phase"] == "watch" and minute > start:
-            item.update(phase="skip", reason="起始提醒未送达，取消跟踪")
-        return
+        if shadow:
+            item["shadow"] = True
     elif item["phase"] == "active":
         await _track(item, feed, now, minute)
         return
@@ -274,5 +287,5 @@ def needs_poll(state: dict) -> bool:
     return bool(
         item
         and item["phase"] == "active"
-        and state.get("receipts", {}).get(receipt_key(state)) != "deleted"
+        and (item.get("shadow") or state.get("receipts", {}).get(receipt_key(state)) != "deleted")
     )

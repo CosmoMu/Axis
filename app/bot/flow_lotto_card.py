@@ -112,7 +112,7 @@ def lotto_card(item: dict) -> discord.Embed:
 async def publish_lotto(state: dict, send, now: datetime, *, recover=None) -> None:
     """Notify once on confirmation, then edit only that message during tracking."""
     item = state.get(KEY)
-    if not item:
+    if not item or item.get("shadow"):
         return
     receipts = state.setdefault("receipts", {})
     marker = receipt_key(state)

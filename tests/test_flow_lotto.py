@@ -69,8 +69,9 @@ def session():
 
 
 @pytest.mark.parametrize("close,sign", [(CLOSE, 1), (EARLY, -1)])
+@pytest.mark.parametrize("multi_only", [True, False])
 async def test_new_confirmation_through_restarts_price_change_and_trailing_stop(
-    monkeypatch, close, sign
+    monkeypatch, close, sign, multi_only
 ):
     assert TradingCalendarService().session_close(close.date()).astimezone(ET) == close
     db = Database("sqlite+aiosqlite:///:memory:")
@@ -96,7 +97,13 @@ async def test_new_confirmation_through_restarts_price_change_and_trailing_stop(
         source.bars.return_value = bars(n, sign=sign, close=close)
         source.lotto_quotes.return_value = {q.code: q}
         cog = flow.FlowCog(
-            bot, db, {"guild_id": 1}, source, trend_enabled=True, etf_enabled=enabled
+            bot,
+            db,
+            {"guild_id": 1},
+            source,
+            trend_enabled=True,
+            etf_enabled=enabled,
+            multi_only=multi_only,
         )
         await cog.tick(q.timestamp)
         async with db.session() as sess:
@@ -108,6 +115,18 @@ async def test_new_confirmation_through_restarts_price_change_and_trailing_stop(
         assert posts == []
         state = await tick(0, 0.49)
         assert state[KEY]["phase"] == "watch"
+        if multi_only:
+            assert state[KEY]["shadow"]
+            await tick(0, 0.49)
+            active = await tick(1, 0.59)
+            assert active[KEY]["entry"] == 0.60 and needs_poll(active)
+            assert (await tick(2, 0.73))[KEY]["tp1"]
+            closed = await tick(3, 0.55)
+            assert closed[KEY]["phase"] == "closed" and closed[KEY]["bid"] == 0.55
+            assert not needs_poll(closed) and not posts
+            assert KEY not in closed["receipts"] and CONFIRM_KEY not in closed["receipts"]
+            source.spxw_reference.assert_not_called()
+            return
         assert state["receipts"][KEY] == 888
         assert "待确认" in posts[0][1].title
         await tick(0, 0.49)

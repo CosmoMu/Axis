@@ -144,6 +144,7 @@ class AxisBot(commands.Bot):
                 trend_enabled=settings.flow_trend_enabled,
                 opening_enabled=True,
                 etf_enabled=settings.flow_trend_enabled,
+                multi_only=True,
                 reference_equity_usd=settings.flow_reference_equity_usd,
             )
         self._legacy_alerts = all(

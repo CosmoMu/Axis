@@ -132,6 +132,7 @@ class FlowCog(commands.Cog):
         trend_enabled: bool = False,
         opening_enabled: bool = False,
         etf_enabled: bool = False,
+        multi_only: bool = False,
         reference_equity_usd: Decimal | None = None,
     ):
         self.bot = bot
@@ -150,6 +151,8 @@ class FlowCog(commands.Cog):
         self.trend_enabled = trend_enabled
         self.opening_enabled = opening_enabled
         self.etf_enabled = etf_enabled and trend_enabled
+        # An explicit release choice. No leaderboard or model can change this.
+        self.multi_only = multi_only
         self._cut: datetime | None = None
         self._opening: dict[str, dict] = {}
         if opening_enabled:
@@ -181,8 +184,13 @@ class FlowCog(commands.Cog):
         )
         logger.info(
             "event=flow_retests_ready mode=%s scope=equities",
-            "shadow" if self.etf_enabled else "quotes_only",
+            "shadow" if self.etf_enabled or self.multi_only else "quotes_only",
         )
+        if self.multi_only:
+            logger.info(
+                "event=flow_front_policy primary=%s auto_switch=false",
+                "multi_531" if self.etf_enabled else "disabled",
+            )
         logger.info("event=flow_alerts_started mode=quotes_only strategy=%s", ACTIVE.key)
 
     async def cog_unload(self):
@@ -240,7 +248,8 @@ class FlowCog(commands.Cog):
                     HOT_LIMIT,
                 )
                 logger.info(
-                    "event=flow_spy_lotto_ready before_close=15 mode=quotes_only confirmation=new"
+                    "event=flow_spy_lotto_ready before_close=15 mode=%s",
+                    "shadow" if self.multi_only else "quotes_only",
                 )
                 logger.info("event=flow_spxw_ready mode=delta_reference room=%s", TRACKER)
             if self.trend_enabled:
@@ -384,7 +393,7 @@ class FlowCog(commands.Cog):
             targets=self.targets,
             opening=snapshots,
             shadow_first=shadow_first,
-            defer_multi=self.etf_enabled,
+            defer_multi=self.etf_enabled or self.multi_only,
         )
         self._count(state, bars, now, close)
         if not enabled:
@@ -406,7 +415,7 @@ class FlowCog(commands.Cog):
                 close,
                 weighted=True,
                 plan=TREND,
-                defer_multi=self.etf_enabled,
+                defer_multi=self.etf_enabled or self.multi_only,
                 quotes_only=True,
                 budgeted=True,
                 targets=self.targets,
@@ -472,6 +481,7 @@ class FlowCog(commands.Cog):
         item = state.get(flow_lotto.KEY)
         if (
             item
+            and not item.get("shadow")
             and item["phase"] in ("watch", "active")
             and item["phase"] != before.get(flow_lotto.KEY, {}).get("phase")
         ):
@@ -592,7 +602,12 @@ class FlowCog(commands.Cog):
             if channel_etfs and now >= close - timedelta(minutes=15):
                 try:
                     await flow_lotto.advance_lotto(
-                        state, bars, poll or PollQuotes(self.feed), now, close
+                        state,
+                        bars,
+                        poll or PollQuotes(self.feed),
+                        now,
+                        close,
+                        shadow=self.multi_only,
                     )
                 except Exception as exc:
                     logger.warning("event=flow_spy_lotto_failed error_type=%s", type(exc).__name__)
