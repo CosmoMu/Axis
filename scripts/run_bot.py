@@ -538,7 +538,7 @@ async def run() -> None:
                     port=settings.moomoo_port,
                     environment=settings.personal_broker_environment,
                     execution_mode=settings.personal_execution_mode,
-                    account_id=settings.personal_moomoo_account_id,
+                    account_id=settings.personal_broker_account_id,
                     security_firm=settings.personal_moomoo_security_firm,
                     live_write_validated=settings.personal_dry_run_validated,
                 ),
@@ -547,6 +547,7 @@ async def run() -> None:
                 execution_mode=settings.personal_execution_mode,
                 broker_environment=settings.personal_broker_environment,
                 policy=settings.personal_policy,
+                flow_only=settings.personal_flow_enabled,
                 production_start_date=settings.production_data_start_date,
             )
         moomoo_activity_service = None

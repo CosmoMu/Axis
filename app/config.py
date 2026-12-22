@@ -283,11 +283,13 @@ class Settings:
     stripe_live_webhook_relay_secret: str = ""
     stripe_live_webhook_relay_poll_seconds: int = 5
     personal_execution_enabled: bool = False
+    personal_flow_enabled: bool = False
     personal_execution_mode: PersonalExecutionMode = PersonalExecutionMode.DRY_RUN
     personal_broker_environment: PersonalBrokerEnvironment = PersonalBrokerEnvironment.SIMULATE
     personal_auto_trading_enabled: bool = False
     personal_dry_run_validated: bool = False
     personal_moomoo_account_id: str | None = None
+    personal_simulate_account_id: str | None = None
     personal_moomoo_security_firm: str | None = None
     personal_reconcile_seconds: int = 15
     personal_policy: PersonalExecutionPolicy = PersonalExecutionPolicy()
@@ -398,20 +400,16 @@ class Settings:
                 "SIGNAL_AUTO_PUBLISH_MAX_PRICE_DEVIATION_PCT", "25"
             ),
             stock_market_data_provider=(
-                os.getenv("STOCK_MARKET_DATA_PROVIDER", "massive").strip().lower()
-                or "massive"
+                os.getenv("STOCK_MARKET_DATA_PROVIDER", "massive").strip().lower() or "massive"
             ),
             gex_market_data_provider=(
-                os.getenv("GEX_MARKET_DATA_PROVIDER", "massive").strip().lower()
-                or "massive"
+                os.getenv("GEX_MARKET_DATA_PROVIDER", "massive").strip().lower() or "massive"
             ),
             gex_intraday_provider=(
-                os.getenv("GEX_INTRADAY_PROVIDER", "massive").strip().lower()
-                or "massive"
+                os.getenv("GEX_INTRADAY_PROVIDER", "massive").strip().lower() or "massive"
             ),
             option_tracking_provider=(
-                os.getenv("OPTION_TRACKING_PROVIDER", "massive").strip().lower()
-                or "massive"
+                os.getenv("OPTION_TRACKING_PROVIDER", "massive").strip().lower() or "massive"
             ),
             gex_explorer_enabled=_parse_bool("GEX_EXPLORER_ENABLED", False),
             gex_explorer_mode=(os.getenv("GEX_EXPLORER_MODE", "TEST").strip().upper() or "TEST"),
@@ -419,8 +417,7 @@ class Settings:
             research_enabled=_parse_bool("AXIS_RESEARCH_ENABLED", False),
             research_mode=(os.getenv("AXIS_RESEARCH_MODE", "TEST").strip().upper() or "TEST"),
             research_aux_data_provider=(
-                os.getenv("RESEARCH_AUX_DATA_PROVIDER", "moomoo").strip().lower()
-                or "moomoo"
+                os.getenv("RESEARCH_AUX_DATA_PROVIDER", "moomoo").strip().lower() or "moomoo"
             ),
             standalone_research_tools_enabled=_parse_bool(
                 "STANDALONE_RESEARCH_TOOLS_ENABLED", False
@@ -567,6 +564,7 @@ class Settings:
                 "STRIPE_LIVE_WEBHOOK_RELAY_POLL_SECONDS", 5
             ),
             personal_execution_enabled=_parse_bool("FEATURE_PERSONAL_EXECUTION_ENABLED", False),
+            personal_flow_enabled=_parse_bool("FEATURE_PERSONAL_FLOW_531_ENABLED", False),
             personal_execution_mode=_parse_choice(
                 "PERSONAL_EXECUTION_MODE",
                 PersonalExecutionMode.DRY_RUN.value,
@@ -580,6 +578,7 @@ class Settings:
             personal_auto_trading_enabled=_parse_bool("PERSONAL_AUTO_TRADING_ENABLED", False),
             personal_dry_run_validated=_parse_bool("PERSONAL_DRY_RUN_VALIDATED", False),
             personal_moomoo_account_id=(os.getenv("MOOMOO_ACC_ID", "").strip() or None),
+            personal_simulate_account_id=os.getenv("MOOMOO_SIMULATE_ACC_ID", "").strip() or None,
             personal_moomoo_security_firm=(
                 os.getenv("MOOMOO_SECURITY_FIRM", "").strip().upper() or None
             ),
@@ -612,12 +611,10 @@ class Settings:
                 PersonalBrokerEnvironment,
             ),
             moomoo_activity_security_firm=(
-                os.getenv("MOOMOO_ACTIVITY_SECURITY_FIRM", "FUTUCA").strip().upper()
-                or "FUTUCA"
+                os.getenv("MOOMOO_ACTIVITY_SECURITY_FIRM", "FUTUCA").strip().upper() or "FUTUCA"
             ),
             moomoo_activity_account_type=(
-                os.getenv("MOOMOO_ACTIVITY_ACCOUNT_TYPE", "MARGIN").strip().upper()
-                or "MARGIN"
+                os.getenv("MOOMOO_ACTIVITY_ACCOUNT_TYPE", "MARGIN").strip().upper() or "MARGIN"
             ),
             moomoo_activity_account_ids=tuple(
                 item.strip()
@@ -759,7 +756,37 @@ class Settings:
         if not self.research_policy_path.is_file():
             raise ConfigurationError("AXIS_RESEARCH_POLICY 文件不存在。")
 
+    @property
+    def personal_broker_account_id(self) -> str | None:
+        if self.personal_broker_environment is PersonalBrokerEnvironment.SIMULATE:
+            return self.personal_simulate_account_id
+        return self.personal_moomoo_account_id
+
     def assert_personal_execution_safety(self) -> None:
+        if self.personal_flow_enabled and (
+            not self.personal_execution_enabled
+            or not self.flow_trend_enabled
+            or not self.flow_simulation_enabled
+            or not self.personal_broker_account_id
+            or not self.personal_moomoo_security_firm
+            or not self.moomoo_activity_mirror_enabled
+        ):
+            raise ConfigurationError("5/3/1 执行需要启用主策略、私密成交同步并锁定账户。")
+        if (
+            self.personal_flow_enabled
+            and self.personal_execution_mode is PersonalExecutionMode.LIVE
+            and (
+                self.moomoo_activity_environment.value != "REAL"
+                or self.moomoo_activity_security_firm != self.personal_moomoo_security_firm
+                or self.moomoo_activity_account_ids != (self.personal_moomoo_account_id,)
+            )
+        ):
+            raise ConfigurationError("5/3/1 实盘必须和私密成交同步锁定同一个真实账户。")
+        if (
+            self.personal_simulate_account_id
+            and self.personal_simulate_account_id == self.personal_moomoo_account_id
+        ):
+            raise ConfigurationError("模拟与实盘账户不能相同。")
         policy = self.personal_policy
         if not Decimal("0") < policy.position_equity_pct <= Decimal("1"):
             raise ConfigurationError("PERSONAL_POSITION_EQUITY_PCT 必须在 0 和 1 之间。")

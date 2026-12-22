@@ -203,22 +203,32 @@ def _strategy_event_embed(event: MoomooActivityEvent) -> discord.Embed:
     return embed
 
 
+def _fill_progress(event: MoomooActivityEvent, unit: str) -> str:
+    filled = _number(event.quantity)
+    if event.order_quantity is None or event.quantity > event.order_quantity:
+        return f"**{filled} {unit}**"
+    if event.quantity == event.order_quantity:
+        return f"**{filled} {unit}** · 全部成交"
+    return f"**{filled} / {_number(event.order_quantity)} {unit}** · 部分成交"
+
+
 def activity_event_embed(event: MoomooActivityEvent) -> discord.Embed:
     if event.strategy_type in {"BUTTERFLY", "VERTICAL_SPREAD"}:
         return _strategy_event_embed(event)
     instrument, is_option = _instrument(event.instrument_code)
     unit = "张" if is_option else "股"
+    progress = _fill_progress(event, unit)
     positive = (event.return_percent or event.total_return_percent or Decimal("0")) >= 0
     if event.action in {"BUY", "ADD"}:
         is_add = event.action == "ADD"
         embed = discord.Embed(
             title=f"{'加仓' if is_add else '买入'} · {instrument}",
-            description=f"### {_number(event.price, money=True)}",
+            description=f"### 成交均价 {_number(event.price, money=True)}",
             color=GREEN,
         )
         embed.add_field(
-            name="本次加仓" if is_add else "数量",
-            value=f"**{_number(event.quantity)} {unit}**",
+            name="本次加仓" if is_add else "累计成交",
+            value=progress,
         )
         if is_add:
             embed.add_field(
@@ -239,19 +249,20 @@ def activity_event_embed(event: MoomooActivityEvent) -> discord.Embed:
             ),
             color=GREEN if positive else RED,
         )
-        embed.add_field(name="清仓价格", value=f"**{_number(event.price, money=True)}**")
+        embed.add_field(name="成交均价", value=f"**{_number(event.price, money=True)}**")
+        embed.add_field(name="累计成交", value=progress)
     else:
         fraction = _position_fraction(event.position_fraction)
         embed = discord.Embed(
             title=f"卖出 · {instrument}",
             description=(
                 f"## {_signed_percent(event.return_percent)}\n"
-                f"{_number(event.entry_price, money=True)}  →  "
-                f"**{_number(event.price, money=True)}**"
+                f"成本 {_number(event.entry_price, money=True)}  →  "
+                f"成交均价 **{_number(event.price, money=True)}**"
             ),
             color=YELLOW if positive else RED,
         )
-        embed.add_field(name="本次卖出", value=f"**{_number(event.quantity)} {unit}**")
+        embed.add_field(name="本次卖出", value=progress)
         if fraction:
             embed.add_field(name="仓位", value=f"**{fraction}**")
     if event.occurred_at is not None:
@@ -262,6 +273,17 @@ def activity_event_embed(event: MoomooActivityEvent) -> discord.Embed:
 
 
 def activity_event_text(event: MoomooActivityEvent) -> str:
+    text = _activity_text(event)
+    if not event.strategy_type and (event.order_quantity is not None or len(event.record_ids) > 1):
+        unit = "张" if _instrument(event.instrument_code)[1] else "股"
+        text += (
+            f"\n累计成交 {_fill_progress(event, unit)}"
+            f" · 成交均价 {_number(event.price, money=True)}"
+        )
+    return text
+
+
+def _activity_text(event: MoomooActivityEvent) -> str:
     if event.strategy_type in {"BUTTERFLY", "VERTICAL_SPREAD"}:
         heading, contracts = _strategy_identity(event)
         action_label = {
@@ -271,9 +293,7 @@ def activity_event_text(event: MoomooActivityEvent) -> str:
             "CLOSE": "清仓",
         }.get(event.action, event.action)
         price_label = "净成本" if event.strategy_price_kind == "DEBIT" else "净收款"
-        strategy_label = (
-            "蝶式策略" if event.strategy_type == "BUTTERFLY" else "垂直价差"
-        )
+        strategy_label = "蝶式策略" if event.strategy_type == "BUTTERFLY" else "垂直价差"
         return (
             f"**{action_label} · {heading} {strategy_label}**\n"
             f"{contracts}\n"
@@ -381,7 +401,9 @@ def daily_summary_embeds(snapshot: dict[str, Any]) -> list[discord.Embed]:
                     f"　**{_signed_percent(item['post_fee_return_percent'])}**"
                 )
             lines.append(line)
-        name = "账户状态 · USD" if all(a.get("currency") == "USD" for a in accounts) else "账户状态"
+        name = (
+            "账户状态 · 美元" if all(a.get("currency") == "USD" for a in accounts) else "账户状态"
+        )
         first.add_field(name=name, value="\n".join(lines)[:1024], inline=False)
     first.add_field(
         name="胜率",
@@ -448,7 +470,7 @@ def daily_summary_messages(snapshot: dict[str, Any]) -> list[str]:
     if accounts:
         sections.append(
             (
-                "**账户状态 · USD**\n"
+                "**账户状态 · 美元**\n"
                 if all(a.get("currency") == "USD" for a in accounts)
                 else "**账户状态**\n"
             )

@@ -11,15 +11,19 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from app.config import Settings  # noqa: E402
-from app.domain.personal_execution import PersonalExecutionMode  # noqa: E402
+from app.domain.personal_execution import (  # noqa: E402
+    PersonalBrokerEnvironment,
+    PersonalExecutionMode,
+)
 from app.integrations.moomoo_personal_execution import (  # noqa: E402
     MoomooPersonalBroker,
     PersonalBrokerError,
 )
+from app.services.paper_reconciliation import PaperReconciler  # noqa: E402
 
 
-async def verify() -> int:
-    settings = Settings.load(PROJECT_ROOT)
+async def verify(settings: Settings | None = None) -> int:
+    settings = settings or Settings.load(PROJECT_ROOT)
     settings.assert_personal_execution_safety()
     if settings.personal_execution_mode is not PersonalExecutionMode.DRY_RUN:
         print("result=BLOCKED reason=MODE_IS_NOT_DRY_RUN")
@@ -44,12 +48,23 @@ async def verify() -> int:
         port=settings.moomoo_port,
         environment=settings.personal_broker_environment,
         execution_mode=settings.personal_execution_mode,
-        account_id=settings.personal_moomoo_account_id,
+        account_id=settings.personal_broker_account_id,
         security_firm=settings.personal_moomoo_security_firm,
         live_write_validated=False,
     )
     try:
-        account = await broker.read_account()
+        if settings.personal_broker_environment is PersonalBrokerEnvironment.SIMULATE:
+            paper = await PaperReconciler().sample(broker)
+            print(
+                f"broker_read=PASS positions={len(paper.positions)} orders={len(paper.orders)} "
+                "source=ORDER_TOTALS_AND_POSITIONS individual_fills=UNSUPPORTED"
+            )
+            print(
+                "result=READ_ONLY_PASS simulation_lifecycle=PENDING "
+                "sample=BASELINE_ONLY live_switch=NOT_AUTHORIZED"
+            )
+            return 0
+        await broker.read_account()
         positions, orders, fills = await asyncio.gather(
             broker.read_positions(),
             broker.read_orders(),
@@ -58,12 +73,8 @@ async def verify() -> int:
     except PersonalBrokerError as exc:
         print(f"broker_read=BLOCKED reason={exc.code}")
         return 3
-    print(
-        "broker_read=PASS "
-        f"account_ref={account.account_ref} positions={len(positions)} "
-        f"orders={len(orders)} fills={len(fills)}"
-    )
-    print("result=PASS live_switch=NOT_AUTHORIZED")
+    print(f"broker_read=PASS positions={len(positions)} orders={len(orders)} fills={len(fills)}")
+    print("result=READ_ONLY_PASS source=INDIVIDUAL_FILLS live_switch=NOT_AUTHORIZED")
     return 0
 
 

@@ -58,6 +58,15 @@ class BrokerOrder:
 
 
 @dataclass(frozen=True, slots=True)
+class PaperSnapshot:
+    """Order totals and inventory from one simulation account. No individual fills."""
+
+    account: BrokerAccount
+    positions: tuple[BrokerPosition, ...]
+    orders: tuple[BrokerOrder, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class BrokerFill:
     broker_fill_id: str
     broker_order_id: str | None
@@ -156,19 +165,71 @@ def _rows(frame: object) -> tuple[dict[str, Any], ...]:
     return tuple(row.to_dict() for _, row in frame.iterrows())
 
 
+def _trade_rows(frame: object, required: set[str], *, paper: bool) -> tuple[dict[str, Any], ...]:
+    # An empty, schema-valid response is a flat snapshot; a missing response is not.
+    if not hasattr(frame, "iterrows") or not required.issubset(getattr(frame, "columns", ())):
+        raise PersonalBrokerError(
+            "PAPER_INCOMPLETE_RESPONSE" if paper else "MOOMOO_INCOMPLETE_RESPONSE"
+        )
+    return _rows(frame)
+
+
+def _whole_qty(value: object, *, paper: bool) -> int:
+    number = _decimal(value)
+    if number is None or number != number.to_integral_value():
+        raise PersonalBrokerError("PAPER_INVALID_QUANTITY" if paper else "MOOMOO_INVALID_QUANTITY")
+    return int(number)
+
+
 def _status(value: object) -> str:
     name = _enum_name(value)
-    if name in {"SUBMITTED", "SUBMITTING", "WAITING_SUBMIT"}:
+    # Pending cancellations still reserve their unfilled quantity. A reversed
+    # execution (FILL_CANCELLED) is not evidence of an order cancellation.
+    if name in {"SUBMITTED", "SUBMITTING", "WAITING_SUBMIT", "CANCELLING_ALL"}:
         return "SUBMITTED"
-    if name in {"FILLED_PART", "PARTIALLY_FILLED"}:
+    if name in {"FILLED_PART", "PARTIALLY_FILLED", "CANCELLING_PART"}:
         return "PARTIALLY_FILLED"
     if name in {"FILLED_ALL", "FILLED"}:
         return "FILLED"
-    if "CANCEL" in name or name in {"DELETED", "DISABLED"}:
+    if name in {"CANCELLED", "CANCELLED_ALL", "CANCELLED_PART", "DELETED", "DISABLED"}:
         return "CANCELLED"
-    if "FAIL" in name or "REJECT" in name:
+    if name in {"SUBMIT_FAILED", "FAILED", "REJECTED"}:
         return "REJECTED"
     return "PENDING"
+
+
+def _valid_id(value: str) -> bool:
+    return bool(value and value.strip().upper() not in {"", "N/A", "NAN", "NONE", "<NA>"})
+
+
+def validate_broker_order(order: BrokerOrder, *, paper: bool) -> None:
+    source = "PAPER" if paper else "MOOMOO"
+    qty, done = order.quantity, order.filled_quantity
+    if (
+        not _valid_id(order.broker_order_id)
+        or not _valid_id(order.contract_code)
+        or order.side not in {"BUY", "SELL"}
+        or type(qty) is not int
+        or type(done) is not int
+        or qty <= 0
+        or not 0 <= done <= qty
+        or order.updated_at is None
+        or order.updated_at.tzinfo is None
+    ):
+        raise PersonalBrokerError(f"{source}_INVALID_ORDER")
+    if not {
+        "SUBMITTED": done == 0,
+        "PARTIALLY_FILLED": 0 < done < qty,
+        "FILLED": done == qty,
+        "CANCELLED": done < qty,
+        "REJECTED": done == 0,
+    }.get(order.status, False):
+        raise PersonalBrokerError(f"{source}_INCONSISTENT_ORDER_STATUS")
+    avg = order.average_fill_price
+    if done and (avg is None or not avg.is_finite() or avg <= 0):
+        raise PersonalBrokerError(f"{source}_INVALID_AVERAGE_FILL_PRICE")
+    if not done and avg is not None and avg != 0:
+        raise PersonalBrokerError(f"{source}_AVERAGE_WITHOUT_QUANTITY")
 
 
 class MoomooPersonalBroker:
@@ -204,10 +265,20 @@ class MoomooPersonalBroker:
         return await asyncio.to_thread(self._read_orders_sync)
 
     async def read_fills(self) -> tuple[BrokerFill, ...]:
+        if self.environment is not PersonalBrokerEnvironment.REAL:
+            raise PersonalBrokerError("PAPER_INDIVIDUAL_FILLS_UNAVAILABLE")
         return await asyncio.to_thread(self._read_fills_sync)
 
     async def read_quote(self, contract_code: str) -> PersonalQuote:
         return await asyncio.to_thread(self._read_quote_sync, contract_code)
+
+    def _require_live_write(self) -> None:
+        if self.execution_mode is not PersonalExecutionMode.LIVE:
+            raise PersonalBrokerError("BROKER_WRITE_BLOCKED_DRY_RUN")
+        if self.environment is not PersonalBrokerEnvironment.REAL:
+            raise PersonalBrokerError("BROKER_WRITE_BLOCKED_ENVIRONMENT")
+        if not self.live_write_validated:
+            raise PersonalBrokerError("BROKER_WRITE_BLOCKED_LIVE_NOT_VALIDATED")
 
     async def place_limit_order(
         self,
@@ -219,10 +290,7 @@ class MoomooPersonalBroker:
         purpose: str,
         idempotency_key: str,
     ) -> BrokerOrderAck:
-        if self.execution_mode is not PersonalExecutionMode.LIVE:
-            raise PersonalBrokerError("BROKER_WRITE_BLOCKED_DRY_RUN")
-        if not self.live_write_validated:
-            raise PersonalBrokerError("BROKER_WRITE_BLOCKED_LIVE_NOT_VALIDATED")
+        self._require_live_write()
         return await asyncio.to_thread(
             self._place_limit_order_sync,
             contract_code,
@@ -234,16 +302,14 @@ class MoomooPersonalBroker:
         )
 
     async def cancel_order(self, broker_order_id: str) -> None:
-        if self.execution_mode is not PersonalExecutionMode.LIVE:
-            raise PersonalBrokerError("BROKER_WRITE_BLOCKED_DRY_RUN")
-        if not self.live_write_validated:
-            raise PersonalBrokerError("BROKER_WRITE_BLOCKED_LIVE_NOT_VALIDATED")
+        self._require_live_write()
         await asyncio.to_thread(self._cancel_order_sync, broker_order_id)
 
     def _sdk(self) -> dict[str, Any]:
         try:
             from moomoo import (
                 RET_OK,
+                Currency,
                 ModifyOrderOp,
                 OpenQuoteContext,
                 OpenSecTradeContext,
@@ -259,6 +325,7 @@ class MoomooPersonalBroker:
         SysConfig.enable_console_log(False)
         return {
             "RET_OK": RET_OK,
+            "Currency": Currency,
             "ModifyOrderOp": ModifyOrderOp,
             "OpenQuoteContext": OpenQuoteContext,
             "OpenSecTradeContext": OpenSecTradeContext,
@@ -284,8 +351,13 @@ class MoomooPersonalBroker:
         return getattr(sdk["TrdEnv"], self.environment.value)
 
     def _select_account(self, context: Any, sdk: dict[str, Any]) -> int:
-        if self._resolved_account_id is not None:
-            return self._resolved_account_id
+        # Re-read permissions even after the first successful connection. A cached
+        # ID pins the observer to one account, never authorizes a stale selection.
+        real = self.environment is PersonalBrokerEnvironment.REAL
+        if real and (
+            not self.account_id or not self.security_firm or self.security_firm in {"NONE", "N/A"}
+        ):
+            raise PersonalBrokerError("MOOMOO_REAL_ACCOUNT_AND_FIRM_REQUIRED")
         ret, frame = context.get_acc_list()
         if ret != sdk["RET_OK"]:
             raise PersonalBrokerError("MOOMOO_ACCOUNT_LIST_FAILED")
@@ -295,7 +367,15 @@ class MoomooPersonalBroker:
             account_id = row.get("acc_id")
             if account_id is None or _enum_name(row.get("trd_env")) != expected_environment:
                 continue
+            if _enum_name(row.get("acc_status")) != "ACTIVE":
+                continue
             if _enum_name(row.get("acc_role")) == "MASTER":
+                continue
+            firm = _enum_name(row.get("security_firm"))
+            # US simulator accounts can report N/A even with a Canadian securities context.
+            if not firm or (firm != self.security_firm and (real or firm != "N/A")):
+                continue
+            if not str(account_id).isdecimal() or int(account_id) <= 0:
                 continue
             raw_markets = row.get("trdmarket_auth") or []
             markets = (
@@ -311,6 +391,8 @@ class MoomooPersonalBroker:
         if len(candidates) != 1:
             code = "MOOMOO_ACCOUNT_REQUIRED" if candidates else "MOOMOO_ACCOUNT_UNAVAILABLE"
             raise PersonalBrokerError(code)
+        if self._resolved_account_id is not None and self._resolved_account_id != candidates[0]:
+            raise PersonalBrokerError("MOOMOO_ACCOUNT_CHANGED")
         self._resolved_account_id = candidates[0]
         return candidates[0]
 
@@ -330,95 +412,187 @@ class MoomooPersonalBroker:
                 with suppress(Exception):
                     context.close()
 
+    def paper_snapshot(self, context: Any = None) -> PaperSnapshot:
+        """Read one SIMULATE snapshot. An optional caller-owned SDK context stays open."""
+        if (
+            self.environment is not PersonalBrokerEnvironment.SIMULATE
+            or self.execution_mode is not PersonalExecutionMode.DRY_RUN
+        ):
+            raise PersonalBrokerError("PAPER_REQUIRES_SIMULATE_DRY_RUN")
+
+        def capture(ctx: Any, account_id: int, sdk: dict[str, Any]) -> PaperSnapshot:
+            account = self._query_account(ctx, account_id, sdk)
+            orders = self._query_orders(ctx, account_id, sdk)
+            positions = self._query_positions(ctx, account_id, sdk)
+            return PaperSnapshot(account, positions, orders)
+
+        if context is None:
+            return self._with_trade(capture)
+        sdk = self._sdk()
+        try:
+            return capture(context, self._select_account(context, sdk), sdk)
+        except PersonalBrokerError:
+            raise
+        except Exception as exc:
+            raise PersonalBrokerError("MOOMOO_TRADE_CONNECTION_FAILED") from exc
+
     def _read_account_sync(self) -> BrokerAccount:
-        def query(context: Any, account_id: int, sdk: dict[str, Any]) -> BrokerAccount:
-            ret, frame = context.accinfo_query(
-                trd_env=self._trd_env(sdk),
-                acc_id=account_id,
-                refresh_cache=True,
-            )
-            rows = _rows(frame)
-            if ret != sdk["RET_OK"] or not rows:
-                raise PersonalBrokerError("MOOMOO_ACCOUNT_READ_FAILED")
-            row = rows[0]
-            equity = _decimal(row.get("total_assets"))
-            buying_power = _decimal(row.get("power"))
-            if buying_power is None:
-                buying_power = _decimal(row.get("buying_power"))
-            cash = _decimal(row.get("cash"))
-            if buying_power is None:
-                initial_margin = _decimal(row.get("initial_margin"))
-                if equity is not None and initial_margin is not None:
-                    buying_power = max(Decimal("0"), equity - initial_margin)
+        return self._with_trade(self._query_account)
+
+    def _query_account(self, context: Any, account_id: int, sdk: dict[str, Any]) -> BrokerAccount:
+        ret, frame = context.accinfo_query(
+            currency=sdk["Currency"].USD,
+            trd_env=self._trd_env(sdk),
+            acc_id=account_id,
+            refresh_cache=True,
+        )
+        rows = _rows(frame)
+        if ret != sdk["RET_OK"] or len(rows) != 1:
+            raise PersonalBrokerError("MOOMOO_ACCOUNT_READ_FAILED")
+        row = rows[0]
+        currency = _enum_name(row.get("currency"))
+        if self.environment is PersonalBrokerEnvironment.SIMULATE and currency == "N/A":
+            # Some simulators omit the requested account currency. Keep unknown
+            # amounts unavailable. Inventory checks need no currency conversion.
             return BrokerAccount(
                 account_ref=mask_account_id(account_id),
-                equity=equity,
-                buying_power=buying_power,
-                cash=cash,
+                equity=_decimal(row.get("usd_assets")),
+                buying_power=_decimal(row.get("usd_net_cash_power")),
+                cash=_decimal(row.get("us_cash")),
                 observed_at=datetime.now(UTC),
             )
-
-        return self._with_trade(query)
+        if currency != "USD":
+            raise PersonalBrokerError("MOOMOO_ACCOUNT_CURRENCY_NOT_USD")
+        equity = _decimal(row.get("total_assets"))
+        buying_power = _decimal(row.get("power"))
+        if buying_power is None:
+            buying_power = _decimal(row.get("buying_power"))
+        cash = _decimal(row.get("cash"))
+        if buying_power is None:
+            initial_margin = _decimal(row.get("initial_margin"))
+            if equity is not None and initial_margin is not None:
+                buying_power = max(Decimal("0"), equity - initial_margin)
+        return BrokerAccount(
+            account_ref=mask_account_id(account_id),
+            equity=equity,
+            buying_power=buying_power,
+            cash=cash,
+            observed_at=datetime.now(UTC),
+        )
 
     def _read_positions_sync(self) -> tuple[BrokerPosition, ...]:
-        def query(context: Any, account_id: int, sdk: dict[str, Any]) -> tuple[BrokerPosition, ...]:
-            ret, frame = context.position_list_query(
-                trd_env=self._trd_env(sdk),
-                acc_id=account_id,
-                refresh_cache=True,
-            )
-            if ret != sdk["RET_OK"]:
-                raise PersonalBrokerError("MOOMOO_POSITION_LIST_FAILED")
-            output = []
-            for row in _rows(frame):
-                quantity = _integer(row.get("qty"))
-                average_cost = _decimal(row.get("average_cost"), allow_zero=False)
-                code = str(row.get("code") or "").strip().upper()
-                if not code or quantity <= 0 or average_cost is None:
-                    continue
-                output.append(
-                    BrokerPosition(
-                        contract_code=code,
-                        quantity=quantity,
-                        sellable_quantity=_integer(row.get("can_sell_qty")),
-                        average_cost=average_cost,
-                        current_price=_decimal(row.get("nominal_price"), allow_zero=False),
-                        realized_pnl=_signed_decimal(row.get("realized_pl")),
-                    )
-                )
-            return tuple(output)
+        return self._with_trade(self._query_positions)
 
-        return self._with_trade(query)
+    def _query_positions(
+        self, context: Any, account_id: int, sdk: dict[str, Any]
+    ) -> tuple[BrokerPosition, ...]:
+        ret, frame = context.position_list_query(
+            trd_env=self._trd_env(sdk),
+            acc_id=account_id,
+            refresh_cache=True,
+        )
+        if ret != sdk["RET_OK"]:
+            raise PersonalBrokerError("MOOMOO_POSITION_LIST_FAILED")
+        paper = self.environment is PersonalBrokerEnvironment.SIMULATE
+        source = "PAPER" if paper else "MOOMOO"
+        rows = _trade_rows(frame, {"code", "qty", "can_sell_qty"}, paper=paper)
+        output = []
+        seen = set()
+        for row in rows:
+            quantity = _whole_qty(row.get("qty"), paper=paper)
+            sellable = _whole_qty(row.get("can_sell_qty"), paper=paper)
+            code = str(row.get("code") or "").strip().upper()
+            if not _valid_id(code) or sellable > quantity or code in seen:
+                raise PersonalBrokerError(f"{source}_INVALID_POSITION")
+            seen.add(code)
+            if quantity == 0:
+                continue
+            if _enum_name(row.get("position_side")) == "SHORT":
+                raise PersonalBrokerError(f"{source}_SHORT_POSITION")
+            average_cost = _decimal(row.get("average_cost"), allow_zero=False)
+            if average_cost is None and row.get("cost_price_valid") is True:
+                average_cost = _decimal(row.get("cost_price"), allow_zero=False)
+            if average_cost is None:
+                # Dropping a live position would look like a broker-confirmed exit.
+                raise PersonalBrokerError(f"{source}_INVALID_POSITION")
+            output.append(
+                BrokerPosition(
+                    contract_code=code,
+                    quantity=quantity,
+                    sellable_quantity=sellable,
+                    average_cost=average_cost,
+                    current_price=_decimal(row.get("nominal_price"), allow_zero=False),
+                    realized_pnl=_signed_decimal(row.get("realized_pl")),
+                )
+            )
+        return tuple(output)
 
     def _read_orders_sync(self) -> tuple[BrokerOrder, ...]:
-        def query(context: Any, account_id: int, sdk: dict[str, Any]) -> tuple[BrokerOrder, ...]:
-            ret, frame = context.order_list_query(
-                trd_env=self._trd_env(sdk),
-                acc_id=account_id,
-                refresh_cache=True,
-            )
-            if ret != sdk["RET_OK"]:
-                raise PersonalBrokerError("MOOMOO_ORDER_LIST_FAILED")
-            return tuple(
-                BrokerOrder(
-                    broker_order_id=str(row.get("order_id") or ""),
-                    contract_code=str(row.get("code") or "").strip().upper(),
-                    side=_enum_name(row.get("trd_side")),
-                    quantity=_integer(row.get("qty")),
-                    filled_quantity=_integer(row.get("dealt_qty")),
-                    limit_price=_decimal(row.get("price"), allow_zero=False),
-                    average_fill_price=_decimal(row.get("dealt_avg_price"), allow_zero=False),
-                    status=_status(row.get("order_status")),
-                    remark=str(row.get("remark") or "") or None,
-                    updated_at=_timestamp(row.get("updated_time") or row.get("create_time")),
-                )
-                for row in _rows(frame)
-                if row.get("order_id") is not None
-            )
+        return self._with_trade(self._query_orders)
 
-        return self._with_trade(query)
+    def _query_orders(
+        self, context: Any, account_id: int, sdk: dict[str, Any]
+    ) -> tuple[BrokerOrder, ...]:
+        ret, frame = context.order_list_query(
+            trd_env=self._trd_env(sdk),
+            acc_id=account_id,
+            refresh_cache=True,
+        )
+        if ret != sdk["RET_OK"]:
+            raise PersonalBrokerError("MOOMOO_ORDER_LIST_FAILED")
+        paper = self.environment is PersonalBrokerEnvironment.SIMULATE
+        source = "PAPER" if paper else "MOOMOO"
+        rows = _trade_rows(
+            frame,
+            {
+                "order_id",
+                "code",
+                "trd_side",
+                "qty",
+                "dealt_qty",
+                "dealt_avg_price",
+                "order_status",
+                "updated_time",
+            },
+            paper=paper,
+        )
+        output = []
+        seen = set()
+        for row in rows:
+            oid = str(row.get("order_id") or "").strip()
+            if not _valid_id(oid):
+                raise PersonalBrokerError(f"{source}_MISSING_ORDER_ID")
+            if oid in seen:
+                raise PersonalBrokerError(f"{source}_DUPLICATE_ORDER_ID")
+            seen.add(oid)
+            raw_status = _enum_name(row.get("order_status"))
+            if raw_status == "FILL_CANCELLED":
+                raise PersonalBrokerError(f"{source}_FILL_REVERSED")
+            done = _whole_qty(row.get("dealt_qty"), paper=paper)
+            if (raw_status == "CANCELLED_ALL" and done) or (
+                raw_status == "CANCELLED_PART" and not done
+            ):
+                raise PersonalBrokerError(f"{source}_INCONSISTENT_ORDER_STATUS")
+            order = BrokerOrder(
+                broker_order_id=oid,
+                contract_code=str(row.get("code") or "").strip().upper(),
+                side=_enum_name(row.get("trd_side")),
+                quantity=_whole_qty(row.get("qty"), paper=paper),
+                filled_quantity=done,
+                limit_price=_decimal(row.get("price"), allow_zero=False),
+                average_fill_price=_decimal(row.get("dealt_avg_price"), allow_zero=False),
+                status=_status(row.get("order_status")),
+                remark=str(row.get("remark") or "") or None,
+                updated_at=_timestamp(row.get("updated_time")),
+            )
+            validate_broker_order(order, paper=paper)
+            output.append(order)
+        return tuple(output)
 
     def _read_fills_sync(self) -> tuple[BrokerFill, ...]:
+        if self.environment is not PersonalBrokerEnvironment.REAL:
+            raise PersonalBrokerError("PAPER_INDIVIDUAL_FILLS_UNAVAILABLE")
+
         def query(context: Any, account_id: int, sdk: dict[str, Any]) -> tuple[BrokerFill, ...]:
             ret, frame = context.deal_list_query(
                 trd_env=self._trd_env(sdk),
@@ -427,20 +601,36 @@ class MoomooPersonalBroker:
             )
             if ret != sdk["RET_OK"]:
                 raise PersonalBrokerError("MOOMOO_FILL_LIST_FAILED")
+            rows = _trade_rows(
+                frame, {"deal_id", "code", "qty", "price", "create_time", "trd_side"}, paper=False
+            )
             output = []
-            for row in _rows(frame):
+            seen = set()
+            for row in rows:
                 fill_id = str(row.get("deal_id") or "").strip()
-                quantity = _integer(row.get("qty"))
+                quantity = _whole_qty(row.get("qty"), paper=False)
                 price = _decimal(row.get("price"), allow_zero=False)
                 executed = _timestamp(row.get("create_time"))
-                if not fill_id or quantity <= 0 or price is None or executed is None:
-                    continue
+                code = str(row.get("code") or "").strip().upper()
+                side = _enum_name(row.get("trd_side"))
+                if (
+                    not _valid_id(fill_id)
+                    or fill_id in seen
+                    or not _valid_id(code)
+                    or quantity <= 0
+                    or price is None
+                    or executed is None
+                    or side not in {"BUY", "SELL"}
+                    or _enum_name(row.get("status")) not in {"", "N/A", "OK"}
+                ):
+                    raise PersonalBrokerError("MOOMOO_INVALID_FILL")
+                seen.add(fill_id)
                 output.append(
                     BrokerFill(
                         broker_fill_id=fill_id,
                         broker_order_id=str(row.get("order_id") or "") or None,
-                        contract_code=str(row.get("code") or "").strip().upper(),
-                        side=_enum_name(row.get("trd_side")),
+                        contract_code=code,
+                        side=side,
                         quantity=quantity,
                         fill_price=price,
                         executed_at=executed,
@@ -473,6 +663,7 @@ class MoomooPersonalBroker:
                 observed_at=observed_at,
                 volume=_integer(row.get("volume")) or None,
                 open_interest=_integer(row.get("option_open_interest")) or None,
+                ask_size=_integer(row.get("ask_vol")) if "ask_vol" in row else None,
             )
         except PersonalBrokerError:
             raise
@@ -492,7 +683,10 @@ class MoomooPersonalBroker:
         purpose: str,
         idempotency_key: str,
     ) -> BrokerOrderAck:
+        self._require_live_write()
+
         def submit(context: Any, account_id: int, sdk: dict[str, Any]) -> BrokerOrderAck:
+            self._require_live_write()
             trading_side = getattr(sdk["TrdSide"], side)
             ret, frame = context.place_order(
                 price=float(limit_price),
@@ -520,7 +714,10 @@ class MoomooPersonalBroker:
         return self._with_trade(submit)
 
     def _cancel_order_sync(self, broker_order_id: str) -> None:
+        self._require_live_write()
+
         def cancel(context: Any, account_id: int, sdk: dict[str, Any]) -> None:
+            self._require_live_write()
             ret, _ = context.modify_order(
                 modify_order_op=sdk["ModifyOrderOp"].CANCEL,
                 order_id=broker_order_id,

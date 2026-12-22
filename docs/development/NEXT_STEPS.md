@@ -51,23 +51,11 @@ wipe、truncate、重新编号或用 Production 频道生成 Fake 数据。Synth
 - 记录真实会员请求的 latency、Massive entitlement 与移动端可读性；异常时使用独立 kill switch
   回退为 TEST，不影响 Signal / Tracking / Membership。
 
-## Priority 0 — Owner Personal Moomoo Execution DRY_RUN E2E
+## 优先事项 · 个人交易只读验收
 
-Work:
-
-- 启动并登录本机 OpenD，明确选择唯一 US securities account 和 security firm；先运行只读 verifier。
-- 在 SIMULATE 完成 Owner-authored Short-Term / Swing Entry、broker ACK/fill reconciliation、TTL、
-  duplicate/chase/liquidity blocks、manual add/partial/full close 与 linked Swing Close。
-- 验证 +30 breakeven、+50 TP/trailing、runner、09:30–09:35 opening guard、restart idempotency、
-  System Alert recovery、private daily summary 和 Desktop/Mobile control UX。
-- 记录 blocker 清单。只有全部解除并由 Owner 单独决定后，才允许设置 DRY_RUN accepted gate；本轮
-  不切 LIVE。
-
-Exit criteria:
-
-- verifier 对 account / positions / orders / fills 为 PASS，且输出只包含 masked account reference。
-- DRY_RUN 没有任何 broker write 或 fake fill；SIMULATE lifecycle 与数据库/Discord 审计一致。
-- kill switches、public-signal independence 与 member-account isolation 有实际证据。
+1. 保持只读。已有手动持仓由本人管理，等待账户自然空仓且没有在途委托。
+2. 核对首个符合条件的前台信号。检查只读计划的时间、合约、价格、数量、预算和私密通知。不得补发旧信号或伪造成交。
+3. 对照[维护手册](../operations/trading/MOOMOO_PERSONAL_EXECUTION.md)完成验收记录。须由所有者另行决定是否启用实盘，交易解锁由本人操作。
 
 ## Priority 0A — Simple Tracked Swing Live E2E
 

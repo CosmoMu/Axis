@@ -1837,6 +1837,10 @@ class PersonalExecutionSetting(TimestampMixin, Base):
             name="personal_budget_range",
         ),
         CheckConstraint(
+            "flow_size_mode IN ('USD_200','USD_500','PCT_5','PCT_10','PCT_20')",
+            name="flow_size_mode",
+        ),
+        CheckConstraint(
             "trailing_stop_pct > 0 AND trailing_stop_pct < 1",
             name="personal_trailing_pct",
         ),
@@ -1869,6 +1873,9 @@ class PersonalExecutionSetting(TimestampMixin, Base):
     )
     position_budget_max: Mapped[Decimal] = mapped_column(
         Numeric(18, 2), default=Decimal("500"), nullable=False
+    )
+    flow_size_mode: Mapped[str] = mapped_column(
+        String(12), server_default="USD_200", nullable=False
     )
     trailing_stop_pct: Mapped[Decimal] = mapped_column(
         Numeric(8, 4), default=Decimal("0.30"), nullable=False
@@ -1979,7 +1986,8 @@ class PersonalOrder(UuidPrimaryKeyMixin, TimestampMixin, Base):
         UniqueConstraint("idempotency_key", name="personal_order_idempotency"),
         UniqueConstraint("account_ref", "broker_order_id", name="personal_broker_order"),
         CheckConstraint(
-            "purpose IN ('ENTRY','TP50','TP100','STOP_EXIT','TRAILING_EXIT','SWING_CLOSE_EXIT')",
+            "purpose IN ('ENTRY','TP50','TP100','STOP_EXIT','TRAILING_EXIT','SWING_CLOSE_EXIT',"
+            "'FLOW_ENTRY','FLOW_ADD','FLOW_TP1','FLOW_TP2','FLOW_EXIT')",
             name="personal_order_purpose",
         ),
         CheckConstraint("side IN ('BUY','SELL')", name="personal_order_side"),
@@ -2016,6 +2024,9 @@ class PersonalOrder(UuidPrimaryKeyMixin, TimestampMixin, Base):
     broker_environment: Mapped[str] = mapped_column(String(16), nullable=False)
     idempotency_key: Mapped[str] = mapped_column(String(64), nullable=False)
     broker_order_id: Mapped[str | None] = mapped_column(String(128))
+    # Freeze the personal budget at reservation. Later panel edits apply to new chains only.
+    flow_size_mode: Mapped[str | None] = mapped_column(String(12))
+    flow_entry_equity: Mapped[Decimal | None] = mapped_column(Numeric(20, 2))
     quantity: Mapped[int] = mapped_column(Integer, nullable=False)
     limit_price: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False)

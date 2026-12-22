@@ -1,10 +1,18 @@
 # AXIS Current Development Status
 
-**更新日期** 2026-12-21
+**更新日期** 2026-12-22
 
 **Current stage:** MOOMOO MARKET DATA PRODUCTION / CORE PRODUCTION STABILIZATION
 
-**数据库版本** 20261212_0035
+**数据库版本** 20261222_0037
+
+## 个人交易控制 · 只读验收中
+
+- 已绑定本人指定的美股保证金账户。券商按美元读取，实盘下单关闭。面板的跟随和风控开关不能解除只读模式。
+- 个人交易面板自动移到末尾。五档仓位为 200 美元、500 美元、净值 5%、10%、20%。默认首笔目标 200 美元，最多 300 美元，加仓最多 200 美元。所有档位均最多加一次，张数上限为首笔实成交的一半向上取整。
+- 5/3/1 前台信号在发卡前执行个人校验。遇到已持仓、成交不明、过期或权限异常时跳过操作。公开策略报价和私密成交分开保存。
+- 模拟账户以累计成交和持仓独立核对，真实账户仍要求逐笔记录。桌面端、手机端刷新及桌面暂停演练通过。
+- [个人使用说明](../operations/trading/AXIS_PERSONAL_TRADING_GUIDE.md) · [维护手册](../operations/trading/MOOMOO_PERSONAL_EXECUTION.md)
 
 ## 唯一前台入场策略与盘后提醒
 
@@ -238,11 +246,7 @@ Results 与 Legacy isolation 验收，再完成 Newcomer 和 Short-Term 真实�
 failure、payment-method update、cancel 与重复/乱序事件。AXIS LAB 继续 Deferred，Signal /
 Analysis / Tracking 业务逻辑保持冻结。
 
-Owner-only Personal Moomoo Execution 已吸收最终规格并复用现有 publication / Trade / Discord /
-database / system-alert architecture。代码、forward-only migration、Owner-only channel/control card、
-配置 fail-closed 和 synthetic DRY_RUN 测试已完成；当前没有启用 LIVE broker writes。OpenD 行情连接
-已验证，但个人执行的真实账户 fill-list 只读检查仍返回 `MOOMOO_FILL_LIST_FAILED`；真实账户对账与
-SIMULATE E2E 仍是该独立模块的发布阻塞项，不阻塞市场数据迁移。
+个人交易的原始兼容逻辑和当前 5/3/1 执行分支见[当前规格](../current/09_OWNER_PERSONAL_MOOMOO_EXECUTION_SPEC.md)。实盘写入保持关闭。
 
 ## AXIS Multi-Agent Research — MEMBER LOUNGE LIVE
 
@@ -390,37 +394,13 @@ Member Lounge launch evidence (2026-09-05): deployed runtime reports
 running；Discord runtime verifier PASS。真实会员并发、交易时段 freshness 与 Desktop/Mobile
 可读性继续作为 post-launch monitoring，不阻止当前只读查询入口。
 
-## Owner-only Personal Moomoo Execution — CODE COMPLETE / DRY_RUN E2E BLOCKED
+## 个人交易验收范围
 
-Implemented:
-
-- `💹・交易控制` Owner + Bot only；Manager、Member、Newcomer 与 `@everyone` 显式不可见。
-- 复用 TradeDraft / TradePublication / Trade；在 member card 发送前执行个人 entry 决策，LIVE 时要求
-  broker ACK 优先，但个人执行失败不阻止公共信号。
-- Owner-only source + publisher eligibility、production boundary、Short-Term / Swing ENTRY、Swing Close、
-  AUTO / FOLLOW / SKIP per-signal override、duplicate-contract block 与完整 idempotency。
-- Equity 10% 且 clamp `$200–$500`、buying-power cap、1.05 max chase、LIMIT-only、quote age / spread /
-  optional volume / OI、Short-Term 5m 与 Swing 30m TTL。
-- Broker source of truth；orders / fills / positions / account snapshots 对账；manual option import、manual
-  add / partial / full close、risk epoch 与 lifetime high；非期权持仓安全忽略。
-- `<+30% => -30%`、`+30% => breakeven`、`>=+50% => 30% high-watermark trailing`；多合约
-  TP50 / TP100 / runner allocation；trailing priority；09:30–09:35 ET 禁止自动退出和 risk-high 更新。
-- 持久 control card、kill switches、positions / orders / history、事件通知、System Alert + Recovery 与
-  私人 Daily Summary。
-- migration `20260903_0030`；所有 broker/account 标识只保存 one-way masked reference。
-- `DRY_RUN` 不调用 place/cancel，不生成 production fill 或虚假 broker position；AXIS 不调用
-  `unlock_trade`。
-
-Remaining / blockers:
-
-- 本机 `127.0.0.1:11111` 尚无 OpenD 监听，因此账户、持仓、订单、成交的真实只读验证未完成。
-- Owner 仍需启动并登录 OpenD，明确选择唯一 US securities account / security firm，完成
-  SIMULATE Entry → Fill → TP / trailing → manual add/close → restart 与 Discord Desktop/Mobile 验收。
-- DRY_RUN 验收前 `PERSONAL_DRY_RUN_VALIDATED`、LIVE mode、REAL broker environment 和 broker write
-  toggle 必须保持关闭。LIVE 切换需要单独 Owner 决策。
-
-Production status: **LIVE broker writes DISABLED.** 当前代码和迁移可部署，但 feature 默认关闭；
-OpenD 外部 E2E 完成前不得标记 LIVE READY。
+- 从当前前台策略接入开仓、一次加仓、两档分批止盈与离场。旧审核入口、手动持仓、后台策略和历史重放隔离。
+- 真实账户委托、成交、持仓只读核对通过。模拟账户完成一次期权买入和卖出，持仓从零到一再归零。完整五动作在隔离测试环境验证。
+- 私密面板以中文展示，内置「使用说明」。新通知后面板移到最后，旧控件立即失效。持仓、委托和查询回复仅本人可见。
+- 独立数据库恢复、升级、回退和再次升级通过。实际暂停开仓、暂停管理、重启保持、恢复初始状态及系统告警恢复均已验证。
+- 正式信号遇到已有持仓时被拦截。实盘验收仍需确认空仓下有效信号的只读计划、未决委托和资金条件，再由所有者独立决定。没有真实下单。
 
 ## Soft Open Boundary — COMPLETE
 

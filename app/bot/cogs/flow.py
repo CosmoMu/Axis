@@ -1,4 +1,4 @@
-"""Read-only intraday quote alerts using the existing restricted channels."""
+"""Intraday strategy cards and the separately gated Owner execution hook."""
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ from app.bot.flow_delivery import (
     find_delivery,
     option_room,
     plan_card,
+    private_channel,
     private_room,
     tracking_card,
     trade_card,
@@ -53,6 +54,7 @@ from app.services.flow import (
 )
 from app.services.flow_etf import advance_etf, reconcile_entries, sample_delivered
 from app.services.flow_etf_review import etf_review
+from app.services.flow_execution import FlowExecution
 from app.services.flow_opening import opening_snapshot, previous_session
 from app.services.flow_opening_rules import LIVE_MODE, board_active, cut_time, update_board
 from app.services.flow_plan import CONTROLS, PRIMARY, premium_targets
@@ -133,6 +135,7 @@ class FlowCog(commands.Cog):
         opening_enabled: bool = False,
         etf_enabled: bool = False,
         multi_only: bool = False,
+        personal_flow: FlowExecution | None = None,
         reference_equity_usd: Decimal | None = None,
     ):
         self.bot = bot
@@ -153,6 +156,7 @@ class FlowCog(commands.Cog):
         self.etf_enabled = etf_enabled and trend_enabled
         # An explicit release choice. No leaderboard or model can change this.
         self.multi_only = multi_only
+        self.personal_flow = personal_flow
         self._cut: datetime | None = None
         self._opening: dict[str, dict] = {}
         if opening_enabled:
@@ -660,6 +664,38 @@ class FlowCog(commands.Cog):
         with session_symbols(state.get("hot_list", {}).get("symbols", [])):
             await self.publish(day, {}, datetime.now(ET), dashboard=False)
 
+    async def _before_flow_card(self, guild, trade, action):
+        bridge = getattr(self, "personal_flow", None)
+        if bridge is None or trade.get("entry_rule") not in MULTI_RULES:
+            return
+
+        def check():
+            if (
+                not self.bot.is_ready()
+                or guild.unavailable
+                or guild.id != bridge.service.guild_id
+                or guild.owner_id != bridge.service.owner_user_id
+            ):
+                raise PermissionError("Owner unavailable")
+            private_channel(guild, self.ids, "moomoo_trading", "💹・交易控制", require_files=False)
+            private_channel(
+                guild, self.ids, "one_k_challenge", "💰・真实账户记录", require_files=False
+            )
+            private_room(guild, self.ids, TRACKER)
+
+        try:
+            result = await bridge.prepare(trade, action, private_access=check)
+            logger.info("event=flow_execution_checked result=%s", result)
+        except Exception as exc:
+            # A private failure must not leak to the strategy card or suppress its delivery.
+            reason = getattr(exc, "code", type(exc).__name__)
+            logger.warning("event=flow_execution_skipped reason=%s", reason)
+            if reason not in {"FLOW_NO_ENTRY", "FLOW_LEVEL_ONLY"}:
+                try:
+                    await bridge.report(trade, action, reason)
+                except Exception:
+                    logger.warning("event=flow_execution_report_failed")
+
     async def publish(self, day, bars, now, *, dashboard, started=None, poll=None):
         guild = self.bot.get_guild(self.ids["guild_id"])
         if not guild:
@@ -756,6 +792,11 @@ class FlowCog(commands.Cog):
                     key = option_room(symbol)
                     signal = restore_signal(trade)
                     marker = f"entry{i}"
+                    personal = (
+                        book is trend
+                        and trade.get("entry_rule") in MULTI_RULES
+                        and getattr(self, "personal_flow", None) is not None
+                    )
                     deadline = signal.ts + timedelta(minutes=1)
                     retest = trade.get("entry_rule") == flow_retest.RULE
                     confirmed = retest or trade.get("entry_rule") in MULTI_RULES
@@ -778,8 +819,12 @@ class FlowCog(commands.Cog):
                                 if channel_id := self.ids.get("channels", {}).get(key):
                                     trade["entry_channel_id"] = channel_id
                         if marker not in sent:
-                            trade["missed_entry"] = True
-                            continue
+                            if personal and await self.personal_flow.has_live_entry(trade):
+                                # Preserve quote/risk tracking, never publish an orphan exit.
+                                sent[marker] = "undelivered"
+                            else:
+                                trade["missed_entry"] = True
+                                continue
                     for n, event in enumerate(trade.get("plan", {}).get("events", [])):
                         event_key = f"plan{i}_{n}"
                         if event_key in sent:
@@ -787,6 +832,13 @@ class FlowCog(commands.Cog):
                         stamp = datetime.fromisoformat(event["at"])
                         if "reason" in trade or now - stamp >= timedelta(minutes=1):
                             sent[event_key] = "expired"
+                            continue
+                        if personal and (
+                            event.get("qty", 0) > 0 or event["action"] in {"TP1", "TP2"}
+                        ):
+                            await self._before_flow_card(guild, trade, event["action"])
+                        if sent.get(marker) == "undelivered":
+                            sent[event_key] = "undelivered"
                             continue
                         await send(
                             key,
@@ -796,6 +848,11 @@ class FlowCog(commands.Cog):
                         )
                     if "reason" in trade:
                         settled = "exit_at" in trade or trade.get("unpriced", False)
+                        if personal and settled and sent.get(f"exit{i}_slot") != 1:
+                            await self._before_flow_card(guild, trade, "EXIT")
+                        if sent.get(marker) == "undelivered":
+                            sent[f"exit{i}_slot"] = int(settled)
+                            continue
                         await send(
                             key,
                             f"exit{i}",
@@ -826,6 +883,8 @@ class FlowCog(commands.Cog):
                             if now + timedelta(seconds=elapsed) >= deadline:
                                 trade["missed_entry"] = True
                                 continue
+                        if personal:
+                            await self._before_flow_card(guild, trade, "ENTRY")
                         await send(key, marker, card, image, book=book)
                         if channel_id and isinstance(sent.get(marker), int):
                             trade["entry_channel_id"] = channel_id

@@ -1,83 +1,68 @@
-# AXIS Owner-only Personal Moomoo Execution — Current Specification
+# AXIS 所有者个人交易执行规格
 
-**Source of truth:** `AXIS_Moomoo_Personal_Execution_Final_Spec.md` supplied by Owner
+**2026 年 12 月 22 日 · 当前部署为 `DRY_RUN + REAL`。已接通真实账户只读对账，尚未启用实盘交易。**
 
-**Adopted:** 2026-09-04
+本规格优先描述当前使用的 5/3/1 多周期突破策略。2026 年 9 月 4 日采纳的 `AXIS_Moomoo_Personal_Execution_Final_Spec.md` 中，短线和波段跟随规则保留在末节，供维护历史记录使用。两套逻辑共用个人执行服务，当前只接入前者。
 
-**Status:** CODE COMPLETE / DRY_RUN EXTERNAL E2E PENDING / LIVE BLOCKED
+[个人交易控制使用说明](../operations/trading/AXIS_PERSONAL_TRADING_GUIDE.md) · [部署、验收与故障处理](../operations/trading/MOOMOO_PERSONAL_EXECUTION.md)
 
-This document records the current repository interpretation of the final Owner specification. It
-supersedes only earlier statements that prohibited all Moomoo account, position, order, or execution
-access. Model A/B, model scanning, member auto-trading, and every other AXIS LAB feature remain
-deferred.
+## 当前范围与权限
 
-## Scope and isolation
+- 仅访问服务器所有者明确指定的一个 Moomoo 美股证券账户。严禁接入会员账户、替会员交易或向管理员和会员展示个人账户数据。模型 A、模型 B、模型扫描及其他 AXIS LAB 功能仍暂缓开发。
+- `💹・交易控制` 和 `💰・真实账户记录` 仅服务器所有者与 AXIS BOT 可访问。每次执行前复核所有者身份、频道权限和信号来源。无法确认时跳过个人操作，不转私信。个人检查失败不改变或阻断策略卡片发布。
+- `REAL` 表示读取真实账户，`DRY_RUN` 表示只做决策校验和本地记录。机器人不向券商提交、修改或撤销委托，不创建模拟持仓或成交。独立的 `SIMULATE` 验收脚本与运行中的机器人分开。
+- 账户数据以券商为准。数据库和界面只用不可逆脱敏引用标识账户。个人交易结果与 AXIS 官方战绩分开，手动持仓可以查看，5/3/1 不接管手动仓位。
 
-- The layer trades only the Owner's explicitly selected Moomoo account.
-- It never reads, links, or trades a member account and never exposes controls to Manager or Member.
-- `💹・交易控制` is visible only to Owner and AXIS BOT.
-- It reuses TradeDraft, TradePublication, Trade, Discord, database, and System Alert architecture.
-- Public signal delivery remains independent: personal execution failure alerts Owner but does not
-  block or alter the member card.
+## 5/3/1 信号如何进入执行层
 
-## Safety modes
+`app/services/flow.py` 负责筛选前台信号，`flow_plan.py` 生成策略动作，`app/bot/cogs/flow.py` 在发卡前调用 `app/services/flow_execution.py` 执行个人校验。`FEATURE_PERSONAL_FLOW_531_ENABLED=true` 时停用旧审核跟随入口与手动仓自动导入。
 
-- Default is `DRY_RUN + SIMULATE + PERSONAL_AUTO_TRADING_ENABLED=false`.
-- DRY_RUN executes the complete decision and persistence path but makes no broker write and creates
-  no fake production fill or position.
-- LIVE requires explicit feature enablement, `PERSONAL_EXECUTION_MODE=LIVE`, a REAL broker
-  environment, a uniquely selected account and security firm, auto-trading enabled, and a separately
-  recorded DRY_RUN acceptance gate.
-- The AXIS process never calls or generates `unlock_trade`; any live unlock occurs manually in OpenD.
-- All orders are LIMIT orders. Only AXIS-owned orders may be cancelled by AXIS.
+1. 5 分钟看方向，1 分钟观察放量，3 分钟收盘确认。仅接收前台 SPY、QQQ 的 `etf_531_v1` 和当日监控个股的 `equity_531_v1`，管理策略为 `risk30`。排除预警、代理标的、漏单补录、回放、演示、测试、后台对照和尾盘特殊策略。
+2. 只认美东当日有效交易时段内的事件。核对 `US.` 期权代码、标的、行权价、到期日、方向和卡片合约。新开仓要求原信号不足 26 秒，所有动作要求事件不足 15 秒。过期信号不追补，缺少有效离场价格时不生成委托。
+3. 校验账户、持仓、未完成委托、本地待核对订单和最新双边报价。买入限价取卖一，卖出限价取买一。默认报价时限 15 秒，价差除以中间价不得超过 20%，买价不得超过策略参考价的 105%。配置了成交量或未平仓量下限时，买入还须满足对应条件。
+4. 首次入场要求整个账户空仓。任何未完成委托均阻止新买入。后续动作须验证同一策略的委托和逐笔成交，依时间顺序重建持仓，核对累计成交量、均价、持仓量与可卖量。同合约出现外部操作、记录不全或数量不符时停止自动处理。
 
-## Entry eligibility and sizing
+### 五个动作与个人额度
 
-- Eligible automatic entries are approved, production Short-Term or Swing `NEW_TRADE / ENTRY`
-  publications. Raw input, test cards, replay, pre-production history, LEAPS, and non-entry actions are
-  excluded.
-- OWNER_ONLY requires both source submitter and publisher/reviewer to be Owner. The control panel can
-  switch to all eligible signals. Each eligible review also has an Owner-only AUTO/FOLLOW/SKIP
-  override.
-- Existing position in the same broker contract blocks automatic duplicate entry.
-- Budget is 10% of account equity, clamped to $200–$500 and further capped by buying power. A contract
-  that does not fit is skipped; AXIS never forces one contract over budget.
-- Maximum entry is published price × 1.05. Stale quote, excessive spread, and configured volume/OI
-  failures block entry.
-- Entry TTL is 5 minutes for Short-Term and 30 minutes for Swing.
-- Broker acknowledgement precedes the member publication attempt in LIVE mode. A rejected personal
-  order does not prevent the public signal.
+| 技术字段 | 触发条件和数量上限 |
+| --- | --- |
+| `FLOW_ENTRY` 开仓 | 默认档首笔目标为 200 美元，初始上限 300 美元。受可用现金、购买力和净值约束，不足一张即跳过。 |
+| `FLOW_ADD` 加仓 | 默认档最多再加一次，加仓金额上限 200 美元。要求已核实首笔成交、仅持有该仓、未减仓，买一高于实际均价。 |
+| `FLOW_TP1` 首次止盈 | 卖出实际剩余张数的一半，向下取整。 |
+| `FLOW_TP2` 第二次止盈 | 再卖一张，至少留一张。直接跳过第一档时合并计算两档。 |
+| `FLOW_EXIT` 离场 | 仅处理有有效离场依据、已核明归属且可卖的全部剩余张数。 |
 
-## Broker reconciliation and risk
+默认档按实际买入权利金累计，首笔与加仓合计最多 500 美元，手续费另计。另有 500 美元、5%、10%、20% 可选档。比例是每次额度，所有档位加仓张数最多为首笔实际成交的一半向上取整。已有仓位使用开仓时的档位，比例档加仓按开仓与加仓时的净值取低。信号卡仅提供策略参考，个人止盈按实际持有数计算。详见[个人交易控制使用说明](../operations/trading/AXIS_PERSONAL_TRADING_GUIDE.md)。
 
-- Broker position, order, and fill state is authoritative. Reconciliation imports opted-in manual
-  option positions and detects manual adds, partial exits, and full exits.
-- Manual adds start a new risk epoch using the new average cost; lifetime high and prior TP execution
-  flags remain preserved.
-- Before +30%, protection reference is -30% from average cost. At +30% it advances to breakeven. At
-  +50% and above it uses a 30% drawdown from the risk high watermark.
-- For one contract there is no TP50/TP100 partial. For more than one contract, TP50 receives floor(n/2),
-  one runner is reserved, and the remainder is eligible at TP100. Trailing exit has priority.
-- From 09:30 through 09:35 ET, entry and reconciliation continue but automated exits, milestones, and
-  risk-high updates are frozen. At guard exit the risk high resets to the live broker quote.
-- An approved linked Swing Close exits the unambiguous personal position in full. Ambiguous or missing
-  mapping fails closed and alerts Owner.
+迁移 `20261222_0037` 新增面板档位与开仓时的档位、净值快照。旧订单无快照时禁止追加买入，退出仍按持仓归属校验。仓位上限不能保证最大亏损。
 
-## Persistence and operations
+### 当前保护线
 
-- Forward-only migration `20260903_0030` adds settings, position/risk epochs, orders, fills, events,
-  account snapshots, and daily summaries without changing existing signal/tracking history.
-- Idempotency keys protect publication entry, risk actions, broker fills, events, and daily summaries
-  across retries and restarts.
-- The persistent control card exposes connection/equity status, follow scope, manual sync, auto risk,
-  kill switches, refresh, positions, orders, and history.
-- Personal results remain separate from public AXIS Results. Account identifiers are stored and shown
-  only as one-way masked references.
+- 初始保护线为权利金成本下方 30%。按策略成本计算，浮盈达到 10% 后可提前按最高买一回撤 15% 收紧保护线。
+- 趋势再确认且买一相对初始卖一上涨至少 8%、不足 15%，卖一不超过初始卖一的 115% 时，策略还会检查价差和额度。加仓后保护线至少为新均价的 90%，不得下调原保护线。
+- 达到 +20% 时将保护线至少提到成本，达到 +40% 时至少锁定 +20%，并继续按买一回撤 15% 跟踪。一次跳过两档时仅生成达到的最高档动作。张数不足时可只更新保护线，返回 `FLOW_LEVEL_ONLY` 或 `FLOW_RUNNER_ONLY`。
+- 以上为本机策略根据行情计算的触发条件。券商端没有预埋保护单，网络中断、流动性不足和价格跳变均可能影响执行，不能保证按触发价成交。
 
-## Current release gate
+## 订单、对账与控制面板
 
-Automated and synthetic DRY_RUN validation may pass before OpenD is available, but LIVE remains
-blocked until local OpenD is running, the Owner has logged in, the target account/security firm is
-explicitly selected, read-only account/position/order/fill reconciliation passes, Discord desktop and
-mobile controls are accepted, and a controlled SIMULATE lifecycle is recorded. Switching LIVE is a
-separate Owner decision after blockers are reported.
+- 通过只读开仓校验后，本地 `PersonalOrder.status` 为 `DRY_RUN_VALIDATED`，产生 `FLOW_DRY_RUN` 事件。此状态仅代表该笔校验通过。后续没有真实成交时返回 `DRY_RUN_NO_FILL` 或 `FLOW_NO_ENTRY`，不凭空补齐另外四个动作。
+- 实盘路径只支持限价委托。按服务器、账户引用、模式、环境、合约、信号时间和动作去重，先持久化 `PENDING` 再提交。`SUBMITTED` 只表示收到委托回执。超时或回执不明需对账，禁止直接重发。
+- 5/3/1 买入委托有效期从动作时间起算 15 秒。到期后对账流程只可撤销已确认归属 AXIS 的未完成买单。撤单请求仍占用预留数量，直到券商确认终态。卖单未成交须核实剩余仓位。
+- `💹・交易控制` 面板保持在频道最后。已有面板位于末尾时原地更新，出现后续消息时先发新面板并保存 `GuildConfig.moomoo_panel_message_id`，再清理已验证的机器人旧面板。仅当前面板的所有者操作有效。
+- 暂停开仓阻止开仓、加仓，暂停管理还会阻止止盈和离场。暂停状态跨重启保存，暂停不清仓，也不批量撤单。真实成交与收盘记录由账户镜像独立发送，避免重复个人汇总。
+- 迁移 `20260903_0030` 仅支持向前升级，新增设置、持仓与风控周期、订单、逐笔成交、事件、账户快照和日汇总。`20261222_0036` 扩展订单用途约束，允许上述五种动作。已有新用途记录时禁止强行回退约束。原信号和追踪历史保留。
+
+## 验收边界
+
+已验证真实账户只读对账、有手动仓时真实信号被拦截、独立模拟账户一张期权从空仓到持有再回到空仓，以及离线替身的五动作流程。**仍待空仓时一条自然触发、满足全部条件的前台信号完整通过生产只读流程。** 切换实盘须先完成验收、报告剩余风险并获得所有者单独授权。详细证据见[维护手册](../operations/trading/MOOMOO_PERSONAL_EXECUTION.md)。
+
+## 历史规格 · 短线与波段跟随
+
+以下为旧版 `TradeDraft`、`TradePublication`、`Trade` 审核发布流程，勿用于解释当前 5/3/1 卡片。
+
+- 仅已批准的正式短线或波段 `NEW_TRADE / ENTRY` 可进入。原始输入、测试、回放、上线前历史、长期和其他非入场动作不跟随。已审批且唯一关联的波段平仓可按原规则全部退出，映射缺失或歧义时拦截并告警。
+- `OWNER_ONLY` 要求来源提交者和发布或审核者均为所有者。旧面板可选 `ALL_ELIGIBLE_SIGNALS`，所有者可逐单覆盖 `AUTO / FOLLOW / SKIP`。同一券商合约已有持仓时拒绝重复开仓。
+- 旧版首次预算为净值 10%，限制在 200 至 500 美元，并受购买力约束。此规则只适用于历史跟随流程。整张向下取整，最高买价为发布价的 105%，应用时效、价差和流动性检查。短线买单有效 5 分钟，波段 30 分钟。旧实盘路径先等券商回执再尝试发会员卡，个人拒单不阻止发卡。
+- 主动开启手动同步后只导入期权，识别手动加仓、部分卖出和清仓。加仓按新均价重启风控周期，保留历史最高价和已执行止盈标记。
+- 浮盈未到 30% 时参考均价下方 30%，达到 +30% 后保本，达到 +50% 后按本周期最高价回撤 30% 跟踪。单张不分批，多张在 +50% 卖出原张数的一半并向下取整，+100% 卖出除一张尾仓外的余额。移动止损优先。
+- 美东 09:30 至 09:35 前仍可开仓和对账，冻结自动离场、里程碑与风控高点更新。保护期结束时用当时券商报价重置风控高点。旧面板另有跟随范围、手动同步和历史查询，旧版日汇总独立去重。

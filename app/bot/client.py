@@ -41,6 +41,7 @@ from app.services.card_review import CardReviewService
 from app.services.daily_results_review import DailyResultsReviewService
 from app.services.daily_summary import DailySummaryService
 from app.services.draft_generation import DraftGenerationService
+from app.services.flow_execution import FlowExecution
 from app.services.gex_explorer import GexExplorerService
 from app.services.membership_access import (
     MembershipAccessService,
@@ -145,6 +146,11 @@ class AxisBot(commands.Bot):
                 opening_enabled=True,
                 etf_enabled=settings.flow_trend_enabled,
                 multi_only=True,
+                personal_flow=(
+                    FlowExecution(personal_execution_service)
+                    if personal_execution_service is not None and settings.personal_flow_enabled
+                    else None
+                ),
                 reference_equity_usd=settings.flow_reference_equity_usd,
             )
         self._legacy_alerts = all(
@@ -171,7 +177,9 @@ class AxisBot(commands.Bot):
             tracking_service=short_term_tracking_service,
             swing_tracking_service=swing_tracking_service,
             trade_plan_service=swing_leaps_trade_plan_service,
-            personal_execution_service=personal_execution_service,
+            personal_execution_service=(
+                None if settings.personal_flow_enabled else personal_execution_service
+            ),
             guild_id=settings.discord_guild_id,
             channel_id=_required_snowflake(channels, "card_review"),
             manager_role_id=_required_snowflake(roles, "manager"),
@@ -380,6 +388,7 @@ class AxisBot(commands.Bot):
         self._personal_execution_cog = (
             PersonalExecutionCog(
                 self,
+                discord_ids=discord_ids,
                 service=personal_execution_service,
                 guild_id=settings.discord_guild_id,
                 channel_id=_required_snowflake(channels, "moomoo_trading"),
@@ -403,7 +412,9 @@ class AxisBot(commands.Bot):
                     discord_ids,
                     settings.moomoo_host,
                     settings.moomoo_port,
-                ) if settings.moomoo_activity_environment.value == "REAL" else None,
+                )
+                if settings.moomoo_activity_environment.value == "REAL"
+                else None,
             )
             if moomoo_activity_service is not None
             else None

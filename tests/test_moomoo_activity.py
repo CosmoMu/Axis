@@ -973,7 +973,7 @@ def test_reconciled_deposit_excluded_from_both_returns_exactly_once() -> None:
     assert item["post_fee_profit"] == "22.99"
     assert item["post_fee_equity"] == "622.99"
     field = daily_summary_embeds(report)[0].fields[0]
-    assert "USD" in field.name and "入金后起算净值（反推）" in field.value
+    assert "美元" in field.name and "入金后起算净值（反推）" in field.value
     for line in (field.value, daily_summary_messages(report)[0]):
         assert "+3.83%" in line and "+$22.99" in line and "$600" in line
     flat = rebase_after_deposit(original, opening_usd=Decimal("625.00"))

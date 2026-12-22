@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import uuid
 from dataclasses import dataclass
@@ -59,6 +61,9 @@ class MoomooActivityEvent:
     strategy_display: str | None = None
     strategy_price_kind: str | None = None
     strategy_legs: tuple[MoomooActivityStrategyLeg, ...] = ()
+    order_quantity: Decimal | None = None
+    delivery_key: str | None = None
+    message_id: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,6 +158,20 @@ def _order_signature(order: Any) -> str:
     )
 
 
+def _delivery_key(guild_id: int, item: dict[str, Any]) -> str:
+    """Stable across fills and restarts. No account or order identifier goes to Discord."""
+    identity = (
+        guild_id,
+        item["account_ref"],
+        item["broker_order_id"],
+        item["instrument_code"],
+        item["side"],
+        sorted((leg.instrument_code, leg.side) for leg in item.get("strategy_legs", ())),
+    )
+    # Discord nonces are limited to 25 characters.
+    return hashlib.blake2s(json.dumps(identity).encode(), digest_size=12).hexdigest()
+
+
 def _group_fills(
     fills: tuple[MoomooActivityFill, ...],
 ) -> tuple[dict[str, Any], ...]:
@@ -160,7 +179,12 @@ def _group_fills(
 
     grouped: dict[tuple[str, str, str, str], dict[str, Any]] = {}
     for fill in fills:
-        broker_key = fill.broker_order_id or f"fill:{fill.broker_fill_id}"
+        order_id = (fill.broker_order_id or "").strip()
+        # Missing/placeholder order IDs must never merge two independent executions.
+        if order_id.upper() in {"", "0", "N/A", "NAN", "NONE", "NULL", "--"}:
+            broker_key = f"fill:{fill.broker_fill_id}"
+        else:
+            broker_key = f"order:{order_id}"
         key = (
             fill.account_ref,
             broker_key,
@@ -480,7 +504,8 @@ class MoomooActivityService:
         snapshot = await self.reader.read_snapshot()
         now = utc_now()
         async with self.database.session() as session:
-            state = await session.get(MoomooActivityState, self.guild_id)
+            # The daily summary may reconcile while a fill notification is being saved.
+            state = await session.get(MoomooActivityState, self.guild_id, with_for_update=True)
             if state is None:
                 state = MoomooActivityState(guild_id=self.guild_id, latest_snapshot={})
                 session.add(state)
@@ -568,6 +593,7 @@ class MoomooActivityService:
                 )
 
             serialized = self._serialize_snapshot(snapshot)
+            serialized["fill_messages"] = previous_snapshot.get("fill_messages", {})
             serialized["baseline_order_ids"] = sorted(baseline_order_ids)
             serialized["baseline_fill_ids"] = sorted(baseline_fill_ids)
             serialized["baseline_started_at"] = previous_snapshot.get(
@@ -596,6 +622,18 @@ class MoomooActivityService:
             )
             if not pending:
                 return ()
+            state = await session.get(MoomooActivityState, self.guild_id)
+            messages = state.latest_snapshot.get("fill_messages", {}) if state else {}
+            order_ids = {f.broker_order_id for f in pending if f.broker_order_id}
+            orders = {
+                (o.account_ref, f"order:{o.broker_order_id}", o.instrument_code, o.side): o
+                for o in await session.scalars(
+                    select(MoomooActivityOrder).where(
+                        MoomooActivityOrder.guild_id == self.guild_id,
+                        MoomooActivityOrder.broker_order_id.in_(order_ids),
+                    )
+                )
+            }
             all_fills = tuple(
                 (
                     await session.scalars(
@@ -683,6 +721,20 @@ class MoomooActivityService:
                         ledger["realized"] = Decimal("0")
                 if pending_ids.isdisjoint(item["record_ids"]):
                     continue
+                delivery_key = _delivery_key(self.guild_id, item)
+                order = orders.get(
+                    (
+                        item["account_ref"],
+                        item["broker_order_id"],
+                        item["instrument_code"],
+                        item["side"],
+                    )
+                )
+                # Orders may arrive before deals. Only deal rows contribute quantity or price.
+                requested = order.quantity if order and order.quantity >= item["quantity"] else None
+                status = None
+                if requested is not None:
+                    status = "FILLED" if requested == item["quantity"] else "PARTIALLY_FILLED"
                 events.append(
                     MoomooActivityEvent(
                         kind="FILL",
@@ -693,8 +745,11 @@ class MoomooActivityService:
                         side=item["side"],
                         quantity=item["quantity"],
                         price=item["fill_price"],
-                        status=None,
+                        status=status,
                         occurred_at=item["executed_at"],
+                        order_quantity=requested,
+                        delivery_key=delivery_key,
+                        message_id=messages.get(delivery_key),
                         action=action,
                         entry_price=entry_price,
                         return_percent=return_percent,
@@ -712,13 +767,31 @@ class MoomooActivityService:
                 )
             return tuple(events)
 
-    async def mark_notified(self, event: MoomooActivityEvent) -> None:
+    async def mark_notified(
+        self, event: MoomooActivityEvent, *, message_id: int | None = None
+    ) -> None:
         async with self.database.session() as session:
             if event.kind == "FILL":
+                if message_id is not None and event.delivery_key:
+                    state = await session.get(
+                        MoomooActivityState, self.guild_id, with_for_update=True
+                    )
+                    if state is None:
+                        raise RuntimeError("Missing mirror state")
+                    latest = state.latest_snapshot
+                    messages = dict(latest.get("fill_messages", {}))
+                    if event.quantity == event.order_quantity:
+                        messages.pop(event.delivery_key, None)
+                    else:
+                        messages[event.delivery_key] = message_id
+                    state.latest_snapshot = {**latest, "fill_messages": messages}
                 record_ids = event.record_ids or (event.record_id,)
                 rows = list(
                     await session.scalars(
-                        select(MoomooActivityFill).where(MoomooActivityFill.id.in_(record_ids))
+                        select(MoomooActivityFill).where(
+                            MoomooActivityFill.guild_id == self.guild_id,
+                            MoomooActivityFill.id.in_(record_ids),
+                        )
                     )
                 )
                 notified_at = utc_now()

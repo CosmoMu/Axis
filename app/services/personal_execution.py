@@ -29,6 +29,7 @@ from app.db.models import (
 from app.db.session import Database
 from app.domain.enums import TradeCategory
 from app.domain.personal_execution import (
+    FlowSizeMode,
     PersonalBrokerEnvironment,
     PersonalExecutionMode,
     PersonalExecutionPolicy,
@@ -44,10 +45,13 @@ from app.domain.personal_execution import (
 from app.integrations.moomoo_market_data import moomoo_option_code
 from app.integrations.moomoo_personal_execution import (
     BrokerAccount,
+    BrokerFill,
+    BrokerOrder,
     BrokerPosition,
     PersonalBroker,
     PersonalBrokerError,
 )
+from app.services.paper_reconciliation import PaperReconciler
 
 ET = ZoneInfo("America/New_York")
 ACTIVE_POSITION_STATUSES = {
@@ -100,6 +104,8 @@ class PersonalExecutionStatus:
     active_orders: int
     last_reconciled_at: datetime | None
     error_code: str | None = None
+    flow_only: bool = False
+    flow_size_mode: str = FlowSizeMode.USD_200.value
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,11 +131,84 @@ class OrderView:
     limit_price: Decimal
     status: str
     created_at: datetime
+    filled: int = 0
+    average: Decimal | None = None
 
 
 def _hash_key(*parts: object) -> str:
     encoded = "|".join(str(part) for part in parts).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def _utc(value: datetime) -> datetime:
+    # SQLite drops the timezone on UTC timestamps.
+    return value.astimezone(UTC) if value.tzinfo else value.replace(tzinfo=UTC)
+
+
+def _matches_order(order: PersonalOrder, remote: BrokerOrder) -> bool:
+    """Broker IDs alone do not prove that this is the AXIS order we submitted."""
+    return bool(
+        order.broker_order_id
+        and order.idempotency_key
+        and remote.updated_at is not None
+        and remote.updated_at.tzinfo is not None
+        and order.broker_order_id == remote.broker_order_id
+        and order.broker_contract_code == remote.contract_code
+        and order.side == remote.side
+        and order.quantity == remote.quantity
+        and order.limit_price == remote.limit_price
+        and remote.remark == f"AXIS-{order.purpose}-{order.idempotency_key[:12]}"
+        and order.filled_quantity <= remote.filled_quantity <= order.quantity
+        and {
+            "SUBMITTED": remote.filled_quantity == 0,
+            "PARTIALLY_FILLED": 0 < remote.filled_quantity < order.quantity,
+            "FILLED": remote.filled_quantity == order.quantity,
+            "CANCELLED": remote.filled_quantity < order.quantity,
+            "REJECTED": remote.filled_quantity == 0,
+        }.get(remote.status, False)
+    )
+
+
+def _entry_matches(
+    order: PersonalOrder,
+    position: BrokerPosition,
+    fills: tuple[BrokerFill, ...],
+    now: datetime,
+    *,
+    allow_reductions: bool = False,
+) -> bool:
+    """Require the current position to be explained by the exact opening fills."""
+    if (
+        order.broker_contract_code != position.contract_code
+        or order.submitted_at is None
+        or not order.linked_publication_id
+        or not order.linked_trade_id
+        or order.filled_quantity < position.quantity
+        or position.quantity <= 0
+    ):
+        return False
+    start = _utc(order.created_at)
+    if start.astimezone(ET).date() != now.astimezone(ET).date():
+        return False
+    events = [
+        f
+        for f in fills
+        if f.contract_code == position.contract_code and _utc(f.executed_at) >= start
+    ]
+    if len({f.broker_fill_id for f in events}) != len(events):
+        return False
+    bought = held = 0
+    for fill in sorted(events, key=lambda f: _utc(f.executed_at)):
+        if not fill.broker_fill_id or fill.quantity <= 0 or _utc(fill.executed_at) > now:
+            return False
+        if fill.side == "BUY" and fill.broker_order_id == order.broker_order_id:
+            bought += fill.quantity
+            held += fill.quantity
+        elif allow_reductions and fill.side == "SELL" and held > fill.quantity:
+            held -= fill.quantity
+        else:
+            return False
+    return bought == order.filled_quantity and held == position.quantity
 
 
 def _parse_contract(code: str) -> tuple[str, date, Decimal, str]:
@@ -160,6 +239,7 @@ class PersonalExecutionService:
         broker_environment: PersonalBrokerEnvironment,
         policy: PersonalExecutionPolicy,
         production_start_date: date,
+        flow_only: bool = False,
     ) -> None:
         self.database = database
         self.broker = broker
@@ -169,6 +249,37 @@ class PersonalExecutionService:
         self.broker_environment = broker_environment
         self.policy = policy
         self.production_start_date = production_start_date
+        self.flow_only = flow_only
+        self._display_account: BrokerAccount | None = None
+        self._paper = PaperReconciler()
+
+    def _order_scope(self, account_ref: str) -> tuple[Any, ...]:
+        return (
+            PersonalOrder.guild_id == self.guild_id,
+            PersonalOrder.account_ref == account_ref,
+            PersonalOrder.execution_mode == self.execution_mode.value,
+            PersonalOrder.broker_environment == self.broker_environment.value,
+            PersonalOrder.axis_owned.is_(True),
+        )
+
+    def _check_account(
+        self, setting: PersonalExecutionSetting, account: BrokerAccount, *, binding: bool = False
+    ) -> None:
+        live = self.execution_mode is PersonalExecutionMode.LIVE
+        if (
+            not account.account_ref
+            or setting.guild_id != self.guild_id
+            or setting.execution_mode != self.execution_mode.value
+            or setting.broker_environment != self.broker_environment.value
+            or (setting.account_ref and setting.account_ref != account.account_ref)
+            or (live and not binding and not setting.account_ref)
+            or (live and self.broker_environment is not PersonalBrokerEnvironment.REAL)
+            or getattr(self.broker, "execution_mode", None if live else self.execution_mode)
+            is not self.execution_mode
+            or getattr(self.broker, "environment", None if live else self.broker_environment)
+            is not self.broker_environment
+        ):
+            raise PersonalExecutionError("PERSONAL_EXECUTION_SCOPE_MISMATCH")
 
     async def ensure_settings(self) -> PersonalExecutionSetting:
         async with self.database.session() as session:
@@ -199,14 +310,27 @@ class PersonalExecutionService:
                     market_open_guard_minutes=self.policy.market_open_guard_minutes,
                 )
                 session.add(setting)
-            else:
-                # Environment and safety policy come from deployment configuration.
+            elif (
+                setting.execution_mode != self.execution_mode.value
+                or setting.broker_environment != self.broker_environment.value
+            ):
+                # A rehearsal cannot arm a different execution environment.
                 setting.execution_mode = self.execution_mode.value
                 setting.broker_environment = self.broker_environment.value
+                setting.account_ref = None
+                setting.last_reconciled_at = None
+                setting.auto_follow_enabled = False
+                setting.manual_position_sync_enabled = False
+                setting.auto_risk_management_enabled = False
+                setting.follow_scope = PersonalFollowScope.OWNER_ONLY.value
+                setting.pause_new_entries = True
+                setting.pause_auto_management = True
             await session.commit()
             return setting
 
     async def update_toggle(self, name: str, *, actor_user_id: int) -> None:
+        if self.flow_only and name == "manual_position_sync_enabled":
+            raise PersonalExecutionError("FLOW_MANUAL_POSITION_DISABLED")
         allowed = {
             "auto_follow_enabled",
             "manual_position_sync_enabled",
@@ -233,7 +357,32 @@ class PersonalExecutionService:
             )
             await session.commit()
 
+    async def set_flow_size(self, value: str, *, actor_user_id: int) -> None:
+        if actor_user_id != self.owner_user_id:
+            raise PersonalExecutionError("OWNER_ONLY")
+        if not self.flow_only or value not in {m.value for m in FlowSizeMode}:
+            raise PersonalExecutionError("FLOW_SIZE_INVALID")
+        async with self.database.session() as session:
+            setting = await session.get(
+                PersonalExecutionSetting, self.guild_id, with_for_update=True
+            )
+            if setting is None:
+                raise PersonalExecutionError("PERSONAL_SETTINGS_MISSING")
+            if setting.flow_size_mode == value:
+                return
+            setting.flow_size_mode = value
+            setting.updated_by = actor_user_id
+            await self._event(
+                session,
+                event_key=_hash_key("flow-size", self.guild_id, setting.updated_at, value),
+                event_type="FLOW_SIZE_CHANGED",
+                payload={"size": value},
+            )
+            await session.commit()
+
     async def cycle_follow_scope(self, *, actor_user_id: int) -> None:
+        if self.flow_only:
+            raise PersonalExecutionError("FLOW_FIXED_SCOPE")
         if actor_user_id != self.owner_user_id:
             raise PersonalExecutionError("OWNER_ONLY")
         async with self.database.session() as session:
@@ -267,6 +416,8 @@ class PersonalExecutionService:
         actor_user_id: int | None,
         force_follow: bool | None = None,
     ) -> ExecutionOutcome:
+        if self.flow_only:
+            raise PersonalExecutionError("FLOW_LEGACY_DISABLED")
         setting = await self.ensure_settings()
         if force_follow is False:
             return await self._record_skip(publication_id, "SIGNAL_OVERRIDE_SKIP")
@@ -282,7 +433,13 @@ class PersonalExecutionService:
                     .join(TradeDraft, TradeDraft.id == TradePublication.draft_id)
                     .join(Trade, Trade.id == TradePublication.trade_id)
                     .join(SourceMessage, SourceMessage.id == TradeDraft.source_message_id)
-                    .where(TradePublication.id == publication_id)
+                    .where(
+                        TradePublication.id == publication_id,
+                        TradePublication.guild_id == self.guild_id,
+                        TradeDraft.guild_id == self.guild_id,
+                        Trade.guild_id == self.guild_id,
+                        SourceMessage.guild_id == self.guild_id,
+                    )
                 )
             ).one_or_none()
             if row is None:
@@ -300,6 +457,14 @@ class PersonalExecutionService:
                 TradeCategory.SWING.value,
             }:
                 return await self._skip(session, publication_id, "CATEGORY_NOT_ELIGIBLE")
+            if self.execution_mode is PersonalExecutionMode.LIVE:
+                age = utc_now() - _utc(source.received_at)
+                if (
+                    not timedelta(0)
+                    <= age
+                    <= timedelta(minutes=self.policy.entry_ttl_minutes(trade.category))
+                ):
+                    return await self._skip(session, publication_id, "STALE_SIGNAL")
             if draft.action == "CLOSE" and trade.category == TradeCategory.SWING.value:
                 return await self._prepare_swing_close(session, publication, trade)
             if draft.action != "ENTRY" or draft.intent != "NEW_TRADE":
@@ -309,32 +474,29 @@ class PersonalExecutionService:
             contract_code = self._contract_code(trade)
 
         account = await self.broker.read_account()
+        self._check_account(setting, account)
         quote = await self.broker.read_quote(contract_code)
         broker_positions = await self.broker.read_positions()
         if any(
-            item.contract_code == contract_code and item.quantity > 0
-            for item in broker_positions
+            item.contract_code == contract_code and item.quantity > 0 for item in broker_positions
         ):
             return await self._record_skip(publication_id, "DUPLICATE_BROKER_CONTRACT")
         now = utc_now()
         quote_age = now - (
             quote.observed_at if quote.observed_at.tzinfo else quote.observed_at.replace(tzinfo=UTC)
         )
-        if quote_age > timedelta(seconds=self.policy.max_quote_age_seconds):
+        if quote.contract_code != contract_code or not timedelta(0) <= quote_age <= timedelta(
+            seconds=self.policy.max_quote_age_seconds
+        ):
             return await self._record_skip(publication_id, "QUOTE_STALE")
         if quote.spread_pct > self.policy.max_bid_ask_spread_pct:
             return await self._record_skip(publication_id, "SPREAD_TOO_WIDE")
-        if (
-            self.policy.minimum_option_volume is not None
-            and (quote.volume is None or quote.volume < self.policy.minimum_option_volume)
+        if self.policy.minimum_option_volume is not None and (
+            quote.volume is None or quote.volume < self.policy.minimum_option_volume
         ):
             return await self._record_skip(publication_id, "OPTION_VOLUME_TOO_LOW")
-        if (
-            self.policy.minimum_open_interest is not None
-            and (
-                quote.open_interest is None
-                or quote.open_interest < self.policy.minimum_open_interest
-            )
+        if self.policy.minimum_open_interest is not None and (
+            quote.open_interest is None or quote.open_interest < self.policy.minimum_open_interest
         ):
             return await self._record_skip(publication_id, "OPEN_INTEREST_TOO_LOW")
         if account.equity is None or account.buying_power is None:
@@ -397,8 +559,7 @@ class PersonalExecutionService:
                     else PersonalOrderStatus.PENDING.value
                 ),
                 filled_quantity=0,
-                expires_at=now
-                + timedelta(minutes=self.policy.entry_ttl_minutes(trade.category)),
+                expires_at=now + timedelta(minutes=self.policy.entry_ttl_minutes(trade.category)),
                 axis_owned=True,
             )
             session.add(order)
@@ -449,47 +610,63 @@ class PersonalExecutionService:
         return ExecutionOutcome("BROKER_ACKNOWLEDGED", order_id, ack.broker_order_id, False)
 
     async def reconcile(self) -> None:
+        self._display_account = None
         setting = await self.ensure_settings()
-        await self._expire_axis_orders()
-        account = await self.broker.read_account()
-        positions = await self.broker.read_positions()
-        orders = await self.broker.read_orders()
-        fills = await self.broker.read_fills()
+        paper = self.broker_environment is PersonalBrokerEnvironment.SIMULATE
+        if paper:
+            if self.execution_mode is not PersonalExecutionMode.DRY_RUN:
+                raise PersonalExecutionError("PERSONAL_EXECUTION_SCOPE_MISMATCH")
+            report = await self._paper.sample(self.broker)
+            account, positions, orders = report.account, report.positions, report.orders
+            # OpenD paper accounts expose cumulative order state, not individual fills.
+            fills = ()
+        else:
+            account = await self.broker.read_account()
+            self._check_account(setting, account, binding=True)
+            positions = await self.broker.read_positions()
+            orders = await self.broker.read_orders()
+            fills = await self.broker.read_fills()
+        if len({o.broker_order_id for o in orders}) != len(orders):
+            raise PersonalExecutionError("BROKER_ORDER_AMBIGUOUS")
+        if len({p.contract_code for p in positions}) != len(positions):
+            raise PersonalExecutionError("BROKER_POSITION_AMBIGUOUS")
         now = utc_now()
         async with self.database.session() as session:
             setting = await session.get(PersonalExecutionSetting, self.guild_id)
             if setting is None:
                 raise PersonalExecutionError("PERSONAL_SETTINGS_MISSING")
+            self._check_account(setting, account, binding=True)
             setting.account_ref = account.account_ref
             setting.last_reconciled_at = now
             await self._snapshot(session, account, "RECONCILIATION")
-            known_positions = {
-                item.broker_contract_code: item
-                for item in (
-                    await session.scalars(
-                        select(PersonalPosition).where(
-                            PersonalPosition.guild_id == self.guild_id,
-                            PersonalPosition.account_ref == account.account_ref,
-                            PersonalPosition.status.in_(ACTIVE_POSITION_STATUSES),
-                        )
+            active = (
+                await session.scalars(
+                    select(PersonalPosition).where(
+                        PersonalPosition.guild_id == self.guild_id,
+                        PersonalPosition.account_ref == account.account_ref,
+                        PersonalPosition.status.in_(ACTIVE_POSITION_STATUSES),
                     )
-                ).all()
-            }
+                )
+            ).all()
+            known_positions = {item.broker_contract_code: item for item in active}
+            if len(known_positions) != len(active):
+                raise PersonalExecutionError("PERSONAL_POSITION_AMBIGUOUS")
             broker_positions = {item.contract_code: item for item in positions if item.quantity > 0}
-            await self._sync_orders(session, account.account_ref, orders, now)
+            entries, flow_contracts = await self._sync_orders(
+                session, account.account_ref, orders, now
+            )
             for contract_code, broker_position in broker_positions.items():
+                # A FLOW acknowledgement, partial execution or prior close never
+                # grants this coordinator ownership of inventory at that strike.
+                if contract_code in flow_contracts:
+                    continue
                 personal = known_positions.get(contract_code)
-                entry_order = None
                 if personal is None:
-                    entry_order = await session.scalar(
-                        select(PersonalOrder).where(
-                            PersonalOrder.guild_id == self.guild_id,
-                            PersonalOrder.account_ref == account.account_ref,
-                            PersonalOrder.broker_contract_code == contract_code,
-                            PersonalOrder.purpose == PersonalOrderPurpose.ENTRY.value,
-                            PersonalOrder.broker_order_id.is_not(None),
-                        ).order_by(PersonalOrder.created_at.desc())
-                    )
+                    # Do not attribute a manually reopened contract to an old AXIS entry.
+                    matching = [
+                        o for o in entries if _entry_matches(o, broker_position, fills, now)
+                    ]
+                    entry_order = matching[0] if len(matching) == 1 else None
                     if entry_order is not None:
                         personal = self._new_axis_position(
                             account,
@@ -497,7 +674,7 @@ class PersonalExecutionService:
                             entry_order,
                             now,
                         )
-                    elif setting.manual_position_sync_enabled:
+                    elif setting.manual_position_sync_enabled and not self.flow_only:
                         try:
                             personal = self._new_manual_position(account, broker_position, now)
                         except PersonalExecutionError:
@@ -536,9 +713,17 @@ class PersonalExecutionService:
                         position_id=personal.id,
                     )
                     known_positions[contract_code] = personal
-                else:
+                elif (
+                    personal.source == PersonalPositionSource.AXIS_AUTO.value
+                    or setting.manual_position_sync_enabled
+                ):
                     await self._sync_position(session, personal, broker_position, now)
             for contract_code, personal in known_positions.items():
+                if (
+                    personal.source != PersonalPositionSource.AXIS_AUTO.value
+                    and not setting.manual_position_sync_enabled
+                ):
+                    continue
                 if contract_code not in broker_positions and personal.quantity > 0:
                     personal.quantity = 0
                     personal.status = PersonalPositionStatus.CLOSED_MANUAL.value
@@ -551,15 +736,32 @@ class PersonalExecutionService:
                         payload={"position_id": str(personal.id), "source": "BROKER"},
                         position_id=personal.id,
                     )
-            await self._sync_fills(session, account, fills)
+            if not paper:
+                await self._sync_fills(
+                    session,
+                    account,
+                    fills,
+                    manual=setting.manual_position_sync_enabled and not self.flow_only,
+                )
             await session.commit()
+        await self._expire_axis_orders(account.account_ref, orders)
         if setting.auto_risk_management_enabled and not setting.pause_auto_management:
             await self.evaluate_positions()
+        # Only the panel may reuse the last *successful* reconciliation.
+        # Execution decisions still acquire their own fresh account and book.
+        self._display_account = account
 
     async def evaluate_positions(self) -> None:
+        if self.flow_only:
+            return
         async with self.database.session() as session:
             setting = await session.get(PersonalExecutionSetting, self.guild_id)
-            if setting is None or not setting.account_ref:
+            if (
+                setting is None
+                or not setting.account_ref
+                or not setting.auto_risk_management_enabled
+                or setting.pause_auto_management
+            ):
                 return
             positions = (
                 await session.scalars(
@@ -578,11 +780,20 @@ class PersonalExecutionService:
     async def status(self) -> PersonalExecutionStatus:
         setting = await self.ensure_settings()
         error_code = None
-        account = None
-        try:
-            account = await self.broker.read_account()
-        except PersonalBrokerError as exc:
-            error_code = exc.code
+        account = self._display_account
+        if self.flow_only:
+            if (
+                not account
+                or account.account_ref != setting.account_ref
+                or not timedelta(0) <= utc_now() - _utc(account.observed_at) < timedelta(seconds=45)
+            ):
+                account = None
+                error_code = "WAITING_FOR_RECONCILIATION"
+        else:
+            try:
+                account = await self.broker.read_account()
+            except PersonalBrokerError as exc:
+                error_code = exc.code
         async with self.database.session() as session:
             active_positions = len(
                 (
@@ -620,9 +831,30 @@ class PersonalExecutionService:
             active_orders=active_orders,
             last_reconciled_at=setting.last_reconciled_at,
             error_code=error_code,
+            flow_only=self.flow_only,
+            flow_size_mode=setting.flow_size_mode,
         )
 
     async def positions(self) -> tuple[PositionView, ...]:
+        if self.flow_only:
+            # Read-only inventory, independent of the legacy trade manager.
+            self._check_account(await self.ensure_settings(), await self.broker.read_account())
+            return tuple(
+                PositionView(
+                    id=uuid.uuid5(uuid.NAMESPACE_URL, p.contract_code),
+                    contract_code=p.contract_code,
+                    quantity=p.quantity,
+                    average_cost=p.average_cost,
+                    current_price=p.current_price,
+                    return_pct=return_pct(p.average_cost, p.current_price)
+                    if p.current_price
+                    else None,
+                    status="券商持仓",
+                    source="只读",
+                    risk_stage="不代表策略已接管",
+                )
+                for p in await self.broker.read_positions()
+            )
         async with self.database.session() as session:
             rows = (
                 await session.scalars(
@@ -667,6 +899,8 @@ class PersonalExecutionService:
                     item.limit_price,
                     item.status,
                     item.created_at,
+                    item.filled_quantity,
+                    item.average_fill_price,
                 )
                 for item in rows
             )
@@ -762,16 +996,134 @@ class PersonalExecutionService:
                 event.notified_at = utc_now()
                 await session.commit()
 
+    async def _sale_block(
+        self, session: Any, position: PersonalPosition, quantity: int
+    ) -> str | None:
+        """A sell needs a current, unambiguous holding and no competing reservations."""
+        setting = await session.get(PersonalExecutionSetting, self.guild_id)
+        if (
+            not setting
+            or setting.pause_auto_management
+            or setting.account_ref != position.account_ref
+            or position.guild_id != self.guild_id
+            or position.status not in ACTIVE_POSITION_STATUSES
+            or position.status == PersonalPositionStatus.PAUSED.value
+            or position.risk_stage == PersonalRiskStage.PAUSED.value
+            or position.closed_at is not None
+            or (
+                position.source != PersonalPositionSource.AXIS_AUTO.value
+                and not setting.manual_position_sync_enabled
+            )
+            or not 0 < quantity <= position.quantity
+        ):
+            return "POSITION_NOT_MANAGEABLE"
+        self._check_account(setting, await self.broker.read_account())
+        code = position.broker_contract_code
+        matches = [p for p in await self.broker.read_positions() if p.contract_code == code]
+        if (
+            len(matches) != 1
+            or matches[0].quantity != position.quantity
+            or not quantity <= matches[0].sellable_quantity <= position.quantity
+        ):
+            return "POSITION_NOT_SELLABLE"
+        remote = [o for o in await self.broker.read_orders() if o.contract_code == code]
+        if any(o.status not in {"FILLED", "CANCELLED", "REJECTED"} for o in remote):
+            return "BROKER_ORDER_UNRESOLVED"
+        reserved = await session.scalar(
+            select(PersonalOrder.id).where(
+                PersonalOrder.account_ref == position.account_ref,
+                PersonalOrder.broker_environment == self.broker_environment.value,
+                PersonalOrder.broker_contract_code == code,
+                PersonalOrder.side == "SELL",
+                PersonalOrder.status.in_(ACTIVE_ORDER_STATUSES | {"FAILED"}),
+            )
+        )
+        if reserved:
+            return "PERSONAL_SELL_UNRESOLVED"
+        if self.execution_mode is PersonalExecutionMode.LIVE:
+            # PersonalPosition has no environment column. An explicit, verified
+            # opening order and a continuous fill chain must establish ownership.
+            entries = (
+                await session.scalars(
+                    select(PersonalOrder).where(
+                        *self._order_scope(position.account_ref),
+                        PersonalOrder.personal_position_id == position.id,
+                        PersonalOrder.purpose == PersonalOrderPurpose.ENTRY.value,
+                        PersonalOrder.side == "BUY",
+                        PersonalOrder.status == PersonalOrderStatus.FILLED.value,
+                    )
+                )
+            ).all()
+            if (
+                position.source != PersonalPositionSource.AXIS_AUTO.value
+                or len(entries) != 1
+                or not position.linked_publication_id
+                or entries[0].linked_publication_id != position.linked_publication_id
+                or entries[0].linked_trade_id != position.linked_trade_id
+                or not any(_matches_order(entries[0], o) for o in remote)
+                or not _entry_matches(
+                    entries[0],
+                    matches[0],
+                    await self.broker.read_fills(),
+                    utc_now(),
+                    allow_reductions=True,
+                )
+            ):
+                return "POSITION_OWNERSHIP_UNCONFIRMED"
+        return None
+
     async def _evaluate_position(self, position_id: uuid.UUID) -> None:
         async with self.database.session() as session:
             position = await session.get(PersonalPosition, position_id)
-            if position is None or position.average_cost is None or position.quantity <= 0:
+            setting = await session.get(PersonalExecutionSetting, self.guild_id)
+            if (
+                setting is None
+                or position is None
+                or position.average_cost is None
+                or position.quantity <= 0
+                or position.guild_id != self.guild_id
+                or position.account_ref != setting.account_ref
+                or not setting.auto_risk_management_enabled
+                or setting.pause_auto_management
+                or (
+                    position.source != PersonalPositionSource.AXIS_AUTO.value
+                    and (
+                        not setting.manual_position_sync_enabled
+                        or self.execution_mode is PersonalExecutionMode.LIVE
+                    )
+                )
+            ):
                 return
             contract_code = position.broker_contract_code
         quote = await self.broker.read_quote(contract_code)
         async with self.database.session() as session:
-            position = await session.get(PersonalPosition, position_id)
-            if position is None or position.average_cost is None or position.quantity <= 0:
+            position = await session.get(PersonalPosition, position_id, with_for_update=True)
+            setting = await session.get(PersonalExecutionSetting, self.guild_id)
+            if (
+                not setting
+                or not setting.auto_risk_management_enabled
+                or setting.pause_auto_management
+                or position is None
+                or position.guild_id != self.guild_id
+                or position.account_ref != setting.account_ref
+                or position.average_cost is None
+                or position.quantity <= 0
+                or position.status not in ACTIVE_POSITION_STATUSES
+                or position.status == PersonalPositionStatus.PAUSED.value
+                or position.risk_stage == PersonalRiskStage.PAUSED.value
+                or position.broker_contract_code != quote.contract_code
+                or quote.bid <= 0
+                or (
+                    position.source != PersonalPositionSource.AXIS_AUTO.value
+                    and (
+                        not setting.manual_position_sync_enabled
+                        or self.execution_mode is PersonalExecutionMode.LIVE
+                    )
+                )
+                or not timedelta(0)
+                <= utc_now() - _utc(quote.observed_at)
+                <= timedelta(seconds=self.policy.max_quote_age_seconds)
+            ):
                 return
             prior_high = position.risk_high_watermark or position.average_cost
             decision = evaluate_risk(
@@ -813,6 +1165,8 @@ class PersonalExecutionService:
             if decision.order_purpose is None or decision.sell_quantity <= 0:
                 await session.commit()
                 return
+            if block := await self._sale_block(session, position, decision.sell_quantity):
+                raise PersonalExecutionError(block)
             key = _hash_key(
                 "risk",
                 position.id,
@@ -896,14 +1250,18 @@ class PersonalExecutionService:
         publication: TradePublication,
         trade: Trade,
     ) -> ExecutionOutcome:
+        account = await self.broker.read_account()
         positions = (
             await session.scalars(
-                select(PersonalPosition).where(
+                select(PersonalPosition)
+                .where(
                     PersonalPosition.guild_id == self.guild_id,
+                    PersonalPosition.account_ref == account.account_ref,
                     PersonalPosition.linked_trade_id == trade.id,
                     PersonalPosition.status.in_(ACTIVE_POSITION_STATUSES),
                     PersonalPosition.quantity > 0,
                 )
+                .with_for_update()
             )
         ).all()
         if len(positions) != 1:
@@ -911,6 +1269,10 @@ class PersonalExecutionService:
         position = positions[0]
         if position.current_price is None:
             return await self._skip(session, publication.id, "SWING_CLOSE_PRICE_MISSING")
+        if position.broker_contract_code != self._contract_code(trade):
+            return await self._skip(session, publication.id, "SWING_CLOSE_CONTRACT_MISMATCH")
+        if block := await self._sale_block(session, position, position.quantity):
+            return await self._skip(session, publication.id, block)
         key = _hash_key("swing-close", publication.id, position.id, self.execution_mode.value)
         existing = await session.scalar(
             select(PersonalOrder).where(PersonalOrder.idempotency_key == key)
@@ -1132,18 +1494,43 @@ class PersonalExecutionService:
         self,
         session: Any,
         account_ref: str,
-        broker_orders: tuple[Any, ...],
+        broker_orders: tuple[BrokerOrder, ...],
         now: datetime,
-    ) -> None:
+    ) -> tuple[list[PersonalOrder], set[str]]:
+        # Include terminal orders and orders missing from the current feed. A
+        # restart must not reclassify a FLOW holding as a legacy manual entry.
+        flow_contracts = set(
+            await session.scalars(
+                select(PersonalOrder.broker_contract_code)
+                .where(
+                    *self._order_scope(account_ref),
+                    PersonalOrder.purpose.startswith("FLOW_", autoescape=True),
+                )
+                .distinct()
+            )
+        )
+        entries = []
         for broker_order in broker_orders:
             order = await session.scalar(
-                select(PersonalOrder).where(
-                    PersonalOrder.account_ref == account_ref,
+                select(PersonalOrder)
+                .where(
+                    *self._order_scope(account_ref),
+                    PersonalOrder.status.in_(ACTIVE_ORDER_STATUSES),
                     PersonalOrder.broker_order_id == broker_order.broker_order_id,
                 )
+                .with_for_update()
             )
-            if order is None:
+            if order is None or not _matches_order(order, broker_order):
                 continue
+            if (
+                order.purpose == PersonalOrderPurpose.ENTRY.value
+                and order.broker_contract_code not in flow_contracts
+                and order.personal_position_id is None
+                and order.side == "BUY"
+                and broker_order.status in {"PARTIALLY_FILLED", "FILLED"}
+                and broker_order.filled_quantity > order.filled_quantity
+            ):
+                entries.append(order)
             order.status = broker_order.status
             order.filled_quantity = broker_order.filled_quantity
             order.average_fill_price = broker_order.average_fill_price
@@ -1155,53 +1542,105 @@ class PersonalExecutionService:
             }:
                 order.terminal_at = now
             if (
+                order.purpose.startswith("FLOW_")
+                and order.side == "SELL"
+                and (
+                    order.status in {"REJECTED", "CANCELLED"}
+                    or (
+                        order.status != "FILLED"
+                        and now - _utc(order.created_at) >= timedelta(seconds=15)
+                    )
+                )
+            ):
+                await self._event(
+                    session,
+                    event_key=f"flow-unresolved:{order.id}",
+                    event_type="FLOW_CHECK_REQUIRED",
+                    payload={
+                        "contract": order.broker_contract_code,
+                        "action": order.purpose,
+                        "mode": order.execution_mode,
+                        "reason": "FLOW_EXIT_UNFILLED",
+                    },
+                    order_id=order.id,
+                )
+            if (
                 order.personal_position_id is not None
                 and broker_order.status == PersonalOrderStatus.FILLED.value
             ):
                 position = await session.get(PersonalPosition, order.personal_position_id)
-                if position is not None:
+                if (
+                    position is not None
+                    and position.guild_id == self.guild_id
+                    and position.account_ref == account_ref
+                    and position.broker_contract_code == order.broker_contract_code
+                ):
                     if order.purpose == PersonalOrderPurpose.TP50.value:
                         position.tp50_executed = True
                     elif order.purpose == PersonalOrderPurpose.TP100.value:
                         position.tp100_executed = True
+        return entries, flow_contracts
 
-    async def _expire_axis_orders(self) -> None:
+    async def _expire_axis_orders(
+        self, account_ref: str, broker_orders: tuple[BrokerOrder, ...]
+    ) -> None:
+        if (
+            self.execution_mode is not PersonalExecutionMode.LIVE
+            or self.broker_environment is not PersonalBrokerEnvironment.REAL
+        ):
+            return
+        remote = {o.broker_order_id: o for o in broker_orders}
+        if len(remote) != len(broker_orders):
+            raise PersonalExecutionError("BROKER_ORDER_AMBIGUOUS")
         now = utc_now()
         async with self.database.session() as session:
             orders = (
                 await session.scalars(
-                    select(PersonalOrder).where(
-                        PersonalOrder.guild_id == self.guild_id,
-                        PersonalOrder.axis_owned.is_(True),
-                        PersonalOrder.status.in_(ACTIVE_ORDER_STATUSES),
+                    select(PersonalOrder)
+                    .where(
+                        *self._order_scope(account_ref),
+                        PersonalOrder.status.in_(("SUBMITTED", "PARTIALLY_FILLED")),
+                        PersonalOrder.side == "BUY",
+                        PersonalOrder.purpose.in_(
+                            (PersonalOrderPurpose.ENTRY.value, "FLOW_ENTRY", "FLOW_ADD")
+                        ),
+                        PersonalOrder.broker_order_id.is_not(None),
+                        PersonalOrder.submitted_at.is_not(None),
+                        PersonalOrder.terminal_at.is_(None),
+                        PersonalOrder.last_error_code.is_(None),
                         PersonalOrder.expires_at.is_not(None),
                         PersonalOrder.expires_at <= now,
                     )
+                    .with_for_update()
                 )
             ).all()
-            targets = [(item.id, item.broker_order_id) for item in orders]
-        for order_id, broker_order_id in targets:
-            if (
-                self.execution_mode is PersonalExecutionMode.LIVE
-                and broker_order_id is not None
-            ):
-                try:
-                    await self.broker.cancel_order(broker_order_id)
-                except PersonalBrokerError as exc:
-                    await self._mark_order_failed(order_id, exc.code)
+            for item in orders:
+                current = remote.get(item.broker_order_id)
+                if (
+                    current is None
+                    or not _matches_order(item, current)
+                    or current.status not in {"SUBMITTED", "PARTIALLY_FILLED"}
+                    or current.filled_quantity >= item.quantity
+                    or _utc(item.submitted_at).astimezone(ET).date() != now.astimezone(ET).date()
+                ):
                     continue
-            async with self.database.session() as session:
-                order = await session.get(PersonalOrder, order_id)
-                if order is not None and order.status in ACTIVE_ORDER_STATUSES:
-                    order.status = PersonalOrderStatus.EXPIRED.value
-                    order.terminal_at = now
-                    await session.commit()
+                setting = await session.get(PersonalExecutionSetting, self.guild_id)
+                if setting is None or setting.account_ref != account_ref:
+                    raise PersonalExecutionError("PERSONAL_EXECUTION_SCOPE_MISMATCH")
+                self._check_account(setting, await self.broker.read_account())
+                # Cancellation acknowledgement is not a terminal broker status.
+                # Retain the open reservation until the next broker reconciliation.
+                item.last_error_code = "CANCEL_REQUESTED"
+                await self.broker.cancel_order(current.broker_order_id)
+            await session.commit()
 
     async def _sync_fills(
         self,
         session: Any,
         account: BrokerAccount,
         broker_fills: tuple[Any, ...],
+        *,
+        manual: bool,
     ) -> None:
         for fill in broker_fills:
             existing = await session.scalar(
@@ -1216,10 +1655,14 @@ class PersonalExecutionService:
             if fill.broker_order_id:
                 order = await session.scalar(
                     select(PersonalOrder).where(
-                        PersonalOrder.account_ref == account.account_ref,
+                        *self._order_scope(account.account_ref),
                         PersonalOrder.broker_order_id == fill.broker_order_id,
+                        PersonalOrder.broker_contract_code == fill.contract_code,
+                        PersonalOrder.side == fill.side,
                     )
                 )
+            if order is None and not manual:
+                continue
             position = (
                 await session.get(PersonalPosition, order.personal_position_id)
                 if order is not None and order.personal_position_id is not None

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta
-from decimal import ROUND_DOWN, Decimal
+from decimal import ROUND_CEILING, ROUND_DOWN, Decimal
 from enum import StrEnum
 from zoneinfo import ZoneInfo
 
@@ -19,6 +19,49 @@ class PersonalExecutionMode(StrEnum):
 class PersonalBrokerEnvironment(StrEnum):
     SIMULATE = "SIMULATE"
     REAL = "REAL"
+
+
+class FlowSizeMode(StrEnum):
+    USD_200 = "USD_200"
+    USD_500 = "USD_500"
+    PCT_5 = "PCT_5"
+    PCT_10 = "PCT_10"
+    PCT_20 = "PCT_20"
+
+    def allowance(self, equity: Decimal) -> Decimal:
+        """One tranche in USD. A percentage is never rounded up to a contract."""
+        if self == self.USD_200:
+            return Decimal(200)
+        if self == self.USD_500:
+            return Decimal(500)
+        rate = {
+            self.PCT_5: Decimal("0.05"),
+            self.PCT_10: Decimal("0.10"),
+            self.PCT_20: Decimal("0.20"),
+        }[self]
+        return (equity * rate).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+
+    def entry_quantity(self, price: Decimal, equity: Decimal, available: Decimal) -> int:
+        target = self.allowance(equity)
+        cap = Decimal(300) if self == self.USD_200 else target
+        fits = PersonalExecutionPolicy.entry_quantity(min(cap, available, equity), price)
+        if not fits or self != self.USD_200:
+            return fits
+        desired = (target / (price * HUNDRED)).to_integral_value(rounding=ROUND_CEILING)
+        return min(fits, int(desired))
+
+    def add_quantity(
+        self,
+        price: Decimal,
+        entry_equity: Decimal,
+        current_equity: Decimal,
+        available: Decimal,
+        initial_filled: int,
+    ) -> int:
+        # A growing account or unspent initial allowance cannot enlarge the add.
+        cap = self.allowance(min(entry_equity, current_equity))
+        fits = PersonalExecutionPolicy.entry_quantity(min(cap, available), price)
+        return min(fits, max(0, (initial_filled + 1) // 2))
 
 
 class PersonalFollowScope(StrEnum):
@@ -172,6 +215,7 @@ class PersonalQuote:
     observed_at: datetime
     volume: int | None = None
     open_interest: int | None = None
+    ask_size: int | None = None
 
     @property
     def mid(self) -> Decimal:

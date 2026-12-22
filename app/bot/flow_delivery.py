@@ -68,7 +68,7 @@ def private_channel(
     if (
         not isinstance(channel, discord.TextChannel)
         or channel.name != name
-        or channel.category_id != ids["categories"]["members"]
+        or channel.category_id != ids["categories"]["lab" if key == "moomoo_trading" else "members"]
     ):
         raise ValueError("Unexpected FLOW channel " + key)
     manager, bot = (guild.get_role(ids["roles"][k]) for k in ("manager", "bot"))
@@ -76,7 +76,7 @@ def private_channel(
         raise PermissionError("Missing FLOW role")
     # Manager may view the research rooms, never the owner's brokerage records.
     # permissions_for also catches guild-wide Administrator bypassing local denies.
-    account = key == "one_k_challenge"
+    account = key in {"one_k_challenge", "moomoo_trading"}
     if account and (not bot.is_bot_managed() or bot.tags.bot_id != guild.me.id):
         raise PermissionError("Unverified account mirror bot role")
     allowed_roles = (bot,) if account else (manager, bot)

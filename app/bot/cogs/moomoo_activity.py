@@ -14,7 +14,7 @@ from app.bot.flow_delivery import private_channel
 from app.bot.moomoo_activity_cards import activity_event_embed, daily_summary_embeds
 from app.bot.position_watch import PositionWatch
 from app.services.daily_summary import scheduled_session_date
-from app.services.moomoo_activity import MoomooActivityService
+from app.services.moomoo_activity import MoomooActivityEvent, MoomooActivityService
 from app.services.trading_calendar import TradingCalendarService
 
 logger = logging.getLogger(__name__)
@@ -45,6 +45,7 @@ class MoomooActivityCog(commands.Cog):
         self._failure_active = False
         self._last_reconcile_attempt = 0.0
         self._last_summary_attempt = 0.0
+        self._check_recovery = True
         self.reconcile_loop.change_interval(seconds=reconcile_seconds)
         self.reconcile_loop.start()
         self.summary_loop.start()
@@ -69,7 +70,7 @@ class MoomooActivityCog(commands.Cog):
             if self.watch:
                 self.watch.schedule(self.bot, snapshot, self.calendar)
             await asyncio.wait_for(self._dispatch_pending(), timeout=45)
-            if self._failure_active:
+            if self._failure_active or self._check_recovery:
                 with suppress(Exception):
                     await asyncio.wait_for(
                         report_system_recovery(
@@ -80,6 +81,7 @@ class MoomooActivityCog(commands.Cog):
                         ),
                         timeout=15,
                     )
+                    self._check_recovery = False
                 self._failure_active = False
         except Exception as exc:
             code = str(getattr(exc, "code", type(exc).__name__))[:200]
@@ -124,6 +126,13 @@ class MoomooActivityCog(commands.Cog):
                 )
                 message_ids.append(message.id)
             await self.service.mark_summary_published(claim.id, message_ids)
+            with suppress(Exception):
+                await report_system_recovery(
+                    self.bot,
+                    service="Moomoo Real Account Mirror",
+                    error_type="MOOMOO_ACTIVITY_SUMMARY_FAILED",
+                    affected="Real account close summary",
+                )
         except Exception as exc:
             logger.warning(
                 "event=moomoo_activity_summary_failed error_type=%s", type(exc).__name__
@@ -152,32 +161,60 @@ class MoomooActivityCog(commands.Cog):
     async def _dispatch_pending(self) -> None:
         for event in await self.service.pending_events():
             embed = activity_event_embed(event)
-            message = await self._find_existing_event(self._channel(), embed)
+            message = await self._find_existing_event(self._channel(), embed, event)
             if message is None:
+                channel = self._channel()
                 message = await asyncio.wait_for(
-                    self._channel().send(
+                    channel.send(
                         embed=embed,
                         allowed_mentions=discord.AllowedMentions.none(),
+                        nonce=event.delivery_key,
                     ),
                     timeout=20,
                 )
-            await asyncio.wait_for(self.service.mark_notified(event), timeout=20)
+            # A retry of the first send may recover an earlier partial via Discord's nonce.
+            # Recheck visibility after every network wait, including before editing a receipt.
+            channel = self._channel()
+            nonce = getattr(message, "nonce", None)
+            if (
+                message.author.id != self.bot.user.id
+                or message.channel.id != channel.id
+                or (nonce is not None and event.delivery_key and str(nonce) != event.delivery_key)
+            ):
+                raise PermissionError("Unexpected account mirror receipt")
+            if message.embeds != [embed]:
+                await asyncio.wait_for(
+                    message.edit(embed=embed, allowed_mentions=discord.AllowedMentions.none()),
+                    timeout=20,
+                )
+            await asyncio.wait_for(
+                self.service.mark_notified(event, message_id=message.id), timeout=20
+            )
 
     async def _find_existing_event(
-        self, channel: discord.abc.Messageable, embed: discord.Embed
+        self,
+        channel: discord.abc.Messageable,
+        embed: discord.Embed,
+        event: MoomooActivityEvent | None = None,
     ) -> discord.Message | None:
+        if event and event.message_id:
+            try:
+                return await channel.fetch_message(event.message_id)
+            except discord.NotFound:
+                # The original was removed. Only a newly arrived fill can trigger this path.
+                return None
         history = getattr(channel, "history", None)
         if history is None:
             return None
         bot_user = self.bot.user
         async for message in history(limit=100):
-            if bot_user is not None and message.author.id != bot_user.id:
+            if bot_user is None or message.author.id != bot_user.id:
+                continue
+            if event and event.delivery_key:
+                if str(getattr(message, "nonce", None)) == event.delivery_key:
+                    return message
                 continue
             for candidate in message.embeds:
-                if candidate.title != embed.title:
-                    continue
-                if candidate.timestamp is None or embed.timestamp is None:
-                    continue
-                if abs((candidate.timestamp - embed.timestamp).total_seconds()) < 1:
+                if candidate.timestamp is not None and candidate == embed:
                     return message
         return None

@@ -14,7 +14,7 @@ AXIS 是以 Discord 为入口的交易信号、观点分析、会员权限与官
 - Legacy Swing: COMPATIBILITY MODE / 4 ACTIVE AT MIGRATION
 - Stripe Payment: LIVE ENABLED / FIRST REAL PAYMENT E2E PENDING
 - Production Stabilization: PARTIAL
-- Owner Personal Moomoo Execution: CODE COMPLETE / DRY_RUN EXTERNAL E2E BLOCKED / LIVE DISABLED
+- [个人交易控制与使用说明](docs/operations/trading/AXIS_PERSONAL_TRADING_GUIDE.md) · 真实账户只读验收中，模拟往返已通过，实盘下单关闭
 - GEX Explorer: INTERNAL RESEARCH ENGINE / STANDALONE COMMAND RETIRED
 - AXIS Stock Analyst: INTERNAL RESEARCH ENGINE / STANDALONE COMMAND RETIRED
 - AXIS Multi-Agent Research: MEMBER LOUNGE LIVE / PUBLIC SHARED CARD
