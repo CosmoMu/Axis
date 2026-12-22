@@ -411,3 +411,98 @@ def test_sync_write_boundary_rejects_live_mode_on_simulator(setup_adapter):
     ctx.get_acc_list.assert_not_called()
     ctx.place_order.assert_not_called()
     ctx.modify_order.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cash,power,expected",
+    [(310, 280, (310, 280)), (-1, 500, (0, 500)), (300, -1, (300, 0)), (None, None, (None, None))],
+)
+async def test_real_usd_cash_never_uses_other_currencies_or_margin(
+    setup_adapter, cash, power, expected
+):
+    broker, ctx = setup_adapter(real=True)
+    ctx.accinfo_query.return_value = (
+        0,
+        pd.DataFrame([dict(FUNDS, us_cash=cash, usd_net_cash_power=power, power=9000, cash=10000)]),
+    )
+    account = await broker.read_account()
+    assert (account.cash, account.buying_power) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("maximum", [0, 2, "N/A", -1, 1.5])
+async def test_contract_cash_capacity_no_margin_no_writes(setup_adapter, maximum):
+    broker, ctx = setup_adapter(real=True)
+    broker._sdk()["OrderType"] = SimpleNamespace(NORMAL="NORMAL")
+    ctx.acctradinginfo_query.return_value = (
+        0,
+        pd.DataFrame([dict(max_cash_buy=maximum, max_cash_and_margin_buy=200)]),
+    )
+    if maximum in (0, 2):
+        assert await broker.max_cash_buy(ORDER["code"], Decimal("1.06")) == maximum
+    else:
+        with pytest.raises(PersonalBrokerError, match="FLOW_CASH_CHECK_UNAVAILABLE"):
+            await broker.max_cash_buy(ORDER["code"], Decimal("1.06"))
+    ctx.acctradinginfo_query.assert_called_once_with(
+        order_type="NORMAL", trd_env="REAL", code=ORDER["code"], price=1.06, acc_id=202
+    )
+    ctx.place_order.assert_not_called()
+    ctx.modify_order.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_broker_insufficient_funds_response_not_leaked(setup_adapter):
+    broker, ctx = setup_adapter(real=True)
+    broker._sdk()["OrderType"] = SimpleNamespace(NORMAL="NORMAL")
+    broker._sdk()["TrdSide"] = SimpleNamespace(BUY="BUY")
+    broker.execution_mode = PersonalExecutionMode.LIVE
+    broker.live_write_validated = True
+    ctx.place_order.return_value = (-1, "insufficient funds private-details")
+    with pytest.raises(PersonalBrokerError, match="^FLOW_BROKER_FUNDS_REJECTED$"):
+        await broker.place_limit_order(
+            contract_code=ORDER["code"],
+            side="BUY",
+            quantity=1,
+            limit_price=Decimal("1.06"),
+            purpose="FLOW_ENTRY",
+            idempotency_key="offline",
+        )
+    ctx.order_list_query.return_value = (
+        0,
+        pd.DataFrame(
+            [
+                dict(
+                    ORDER,
+                    order_status="SUBMIT_FAILED",
+                    dealt_qty=0,
+                    dealt_avg_price=0,
+                    last_err_msg="购买力不足 private-details",
+                )
+            ]
+        ),
+    )
+    (order,) = await broker.read_orders()
+    assert order.funds_rejected and "private-details" not in repr(order)
+
+
+@pytest.mark.asyncio
+async def test_foreground_sees_manual_shorts_legs_and_fractional_stock_as_read_only(setup_adapter):
+    broker, ctx = setup_adapter(real=True)
+    broker.flow_only = True
+    ctx.position_list_query.return_value = (
+        0,
+        pd.DataFrame(
+            [
+                dict(POSITION, code="US.ONE", qty=-2, can_sell_qty=-2, position_side="SHORT"),
+                dict(POSITION, code="US.TWO", qty=0.5, can_sell_qty=0.5, position_side="LONG"),
+                dict(POSITION, code="US.THREE", position_type="LEG"),
+                dict(POSITION, code="US.FOUR", position_side="LONG"),
+            ]
+        ),
+    )
+    positions = await broker.read_positions()
+    assert [p.quantity for p in positions] == [-2, Decimal("0.5"), 1, 1]
+    assert all(p.inventory_only and p.sellable_quantity == 0 for p in positions[:3])
+    assert not positions[-1].inventory_only
+    assert ctx.position_list_query.call_args.kwargs["show_option_strategy_view"] is False

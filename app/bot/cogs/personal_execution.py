@@ -68,7 +68,7 @@ class PersonalExecutionCog(commands.Cog):
         self.daily_summary_loop.cancel()
         self._view.stop()
 
-    def _channel(self) -> discord.TextChannel:
+    def _channel(self, *, account_records: bool = False) -> discord.TextChannel:
         # Never fall back to a generic channel lookup or a DM. Re-read the guild's
         # current permissions after asynchronous work, immediately before delivery.
         try:
@@ -84,10 +84,14 @@ class PersonalExecutionCog(commands.Cog):
                 or self.bot.user.id != guild.me.id
             ):
                 raise _PrivateControlUnavailable
-            channel = private_channel(
-                guild, self.discord_ids, "moomoo_trading", "💹・交易控制", require_files=False
+            key, name = (
+                ("one_k_challenge", "💰・真实账户记录")
+                if account_records
+                else ("moomoo_trading", "💹・交易控制")
             )
-            if channel.id != self.channel_id or channel.guild.id != self.guild_id:
+            expected = self.discord_ids["channels"][key] if account_records else self.channel_id
+            channel = private_channel(guild, self.discord_ids, key, name, require_files=False)
+            if channel.id != expected or channel.guild.id != self.guild_id:
                 raise _PrivateControlUnavailable
             return channel
         except Exception:
@@ -310,7 +314,8 @@ class PersonalExecutionCog(commands.Cog):
         async with self._event_lock:
             self._channel()
             for event in await self.service.pending_events():
-                await self._channel().send(
+                destination = self._channel(account_records=event.event_type == "FLOW_FUNDS_FAILED")
+                await destination.send(
                     embed=event_embed(event.event_type, event.payload),
                     allowed_mentions=discord.AllowedMentions.none(),
                     nonce=event.id.hex[:24],

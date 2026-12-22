@@ -41,10 +41,10 @@ class FlowSizeMode(StrEnum):
         }[self]
         return (equity * rate).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
 
-    def entry_quantity(self, price: Decimal, equity: Decimal, available: Decimal) -> int:
+    def entry_quantity(self, price: Decimal, equity: Decimal) -> int:
         target = self.allowance(equity)
         cap = Decimal(300) if self == self.USD_200 else target
-        fits = PersonalExecutionPolicy.entry_quantity(min(cap, available, equity), price)
+        fits = PersonalExecutionPolicy.entry_quantity(cap, price)
         if not fits or self != self.USD_200:
             return fits
         desired = (target / (price * HUNDRED)).to_integral_value(rounding=ROUND_CEILING)
@@ -55,12 +55,11 @@ class FlowSizeMode(StrEnum):
         price: Decimal,
         entry_equity: Decimal,
         current_equity: Decimal,
-        available: Decimal,
         initial_filled: int,
     ) -> int:
         # A growing account or unspent initial allowance cannot enlarge the add.
         cap = self.allowance(min(entry_equity, current_equity))
-        fits = PersonalExecutionPolicy.entry_quantity(min(cap, available), price)
+        fits = PersonalExecutionPolicy.entry_quantity(cap, price)
         return min(fits, max(0, (initial_filled + 1) // 2))
 
 

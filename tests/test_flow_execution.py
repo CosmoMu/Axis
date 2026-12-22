@@ -83,6 +83,7 @@ async def desk(tmp_path, monkeypatch):
     b.read_orders.return_value = ()
     b.read_positions.return_value = ()
     b.read_fills.return_value = ()
+    b.max_cash_buy.return_value = 50
 
     def make():
         svc = pe.PersonalExecutionService(
@@ -156,21 +157,21 @@ async def test_guard_cash_freshness_position_private_access_and_pause(desk):
         await desk.bridge.prepare(t, "ENTRY", private_access=MagicMock(side_effect=PermissionError))
     b = desk.b
     b.read_positions.return_value = (BrokerPosition(CODE, 1, 1, D(1), D(1), None),)
-    with pytest.raises(pe.PersonalExecutionError, match="FLAT"):
+    with pytest.raises(pe.PersonalExecutionError, match="FLOW_CONTRACT_OCCUPIED"):
         await prepare(desk.bridge, t)
     b.read_positions.return_value = ()
     b.read_account.side_effect = None
     b.read_account.return_value = BrokerAccount("masked", D(2000), D(500), D(15), NOW)
-    with pytest.raises(pe.PersonalExecutionError, match="BUDGET"):
+    with pytest.raises(pe.PersonalExecutionError, match="FLOW_FUNDS_INSUFFICIENT"):
         await prepare(desk.bridge, t)
     b.read_account.return_value = BrokerAccount(
         "masked", D(2000), D(500), D(400), NOW - timedelta(seconds=40)
     )
     with pytest.raises(pe.PersonalExecutionError, match="STALE"):
-        await prepare(desk.bridge, t)
+        await prepare(desk.bridge, entry("QQQ"))
     await desk.bridge.service.update_toggle("pause_new_entries", actor_user_id=2)
     with pytest.raises(pe.PersonalExecutionError, match="PAUSED"):
-        await prepare(desk.bridge, t)
+        await prepare(desk.bridge, entry("MSFT"))
     desk.clock[0] += timedelta(minutes=1)
     with pytest.raises(pe.PersonalExecutionError, match="EXPIRED"):
         await prepare(desk.bridge, t)
@@ -405,40 +406,38 @@ async def test_panel_refresh_never_drives_broker_polling_or_shows_stale_balance(
 
 
 @pytest.mark.parametrize(
-    "preset,price,nav,available,amount",
+    "preset,price,nav,amount",
     [
-        ("USD_200", "1.06", 1000, 700, 2),
-        ("USD_200", "1.50", 1000, 700, 2),
-        ("USD_200", "1.51", 1000, 700, 1),
-        ("USD_200", "3.00", 1000, 700, 1),
-        ("USD_200", "3.01", 1000, 700, 0),
-        ("USD_200", "1.06", 1000, 211, 1),
-        ("USD_200", "1.06", 105, 700, 0),
-        ("USD_500", "1.06", 1000, 700, 4),
-        ("USD_500", "1", 1000, 700, 5),
-        ("PCT_5", "1.06", 2000, 700, 0),
-        ("PCT_10", "1", 2000, 700, 2),
-        ("PCT_20", "1", 2000, 700, 4),
-        ("PCT_20", "1", 999, 700, 1),
+        ("USD_200", "1.06", 1000, 2),
+        ("USD_200", "1.50", 1000, 2),
+        ("USD_200", "1.51", 1000, 1),
+        ("USD_200", "3.00", 1000, 1),
+        ("USD_200", "3.01", 1000, 0),
+        ("USD_500", "1.06", 1000, 4),
+        ("USD_500", "1", 1000, 5),
+        ("PCT_5", "1.06", 2000, 0),
+        ("PCT_10", "1", 2000, 2),
+        ("PCT_20", "1", 2000, 4),
+        ("PCT_20", "1", 999, 1),
     ],
 )
-def test_personal_size_entry(preset, price, nav, available, amount):
-    assert pe.FlowSizeMode(preset).entry_quantity(D(price), D(nav), D(available)) == amount
+def test_personal_size_entry(preset, price, nav, amount):
+    assert pe.FlowSizeMode(preset).entry_quantity(D(price), D(nav)) == amount
 
 
 @pytest.mark.parametrize("mode", list(pe.FlowSizeMode))
 @pytest.mark.parametrize("filled,allowed", [(0, 0), (1, 1), (2, 1), (3, 2), (4, 2), (5, 3)])
 def test_add_cap_counts_actual_initial_fills_rounded_up(mode, filled, allowed):
-    assert mode.add_quantity(D("0.55"), D(5000), D(5000), D(500), filled) == allowed
+    assert mode.add_quantity(D("0.55"), D(5000), D(5000), filled) == allowed
 
 
 def test_add_also_respects_tranche_and_funds():
     m = pe.FlowSizeMode
-    assert m.USD_200.add_quantity(D("1.06"), D(3000), D(3000), D(900), 3) == 1
-    assert m.USD_200.add_quantity(D("2.01"), D(3000), D(3000), D(900), 1) == 0
-    assert m.USD_500.add_quantity(D("1.06"), D(3000), D(3000), D(211), 3) == 1
+    assert m.USD_200.add_quantity(D("1.06"), D(3000), D(3000), 3) == 1
+    assert m.USD_200.add_quantity(D("2.01"), D(3000), D(3000), 1) == 0
+    assert m.USD_500.add_quantity(D("1.06"), D(3000), D(3000), 3) == 2
     for a, b in ((D(1999), D(3000)), (D(3000), D(1999))):
-        assert m.PCT_10.add_quantity(D(1), a, b, D(500), 4) == 1
+        assert m.PCT_10.add_quantity(D(1), a, b, 4) == 1
 
 
 @pytest.mark.parametrize(
@@ -555,7 +554,10 @@ async def test_add_reuses_entry_preset_and_filled_quantity_after_cancel_or_resta
     b.read_fills.return_value = (
         BrokerFill("fill", "entry", CODE, "BUY", filled, D(1), desk.clock[0]),
     )
-    b.read_positions.return_value = (BrokerPosition(CODE, filled, filled, D(1), D("1.08"), None),)
+    b.read_positions.return_value = (
+        BrokerPosition(CODE, filled, filled, D(1), D("1.08"), None),
+        BrokerPosition("US.MSFT", 1, 1, D(10), D(9), None),
+    )
     await bridge.service.set_flow_size("PCT_5", actor_user_id=2)
     desk.clock[0] += timedelta(seconds=1)
     restarted = desk.make()
@@ -569,3 +571,144 @@ async def test_add_reuses_entry_preset_and_filled_quantity_after_cancel_or_resta
     assert b.place_limit_order.await_args.kwargs["quantity"] == expected
     assert await prepare(restarted, t, "ADD") == "IDEMPOTENT_REUSE"
     assert b.place_limit_order.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_existing_unrelated_manual_holding_ok_same_option_isolated(desk):
+    other = BrokerPosition("US.SPY261223P726000", 2, 2, D(1), D(1), None)
+    desk.b.read_positions.return_value = (other,)
+    assert await prepare(desk.bridge, entry()) == "DRY_RUN_VALIDATED"
+    assert (await desk.bridge.service.ensure_settings()).flow_size_mode == "USD_200"
+    desk.b.read_positions.return_value = (
+        other,
+        replace(other, contract_code="US.MSFT261223P00725000"),
+    )
+    with pytest.raises(pe.PersonalExecutionError, match="FLOW_CONTRACT_OCCUPIED"):
+        await prepare(desk.make(), entry("MSFT"))
+    desk.b.place_limit_order.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("closed", [True, False])
+async def test_strategy_slot_tracks_fills_separately_from_unrelated_holdings(desk, closed):
+    bridge = await offline_armed(desk)
+    b = desk.b
+    b.place_limit_order.return_value = BrokerOrderAck("oid", "SUBMITTED", desk.clock[0])
+    assert await prepare(bridge, entry()) == "SUBMITTED"
+    async with desk.db.session() as s:
+        order = (await s.scalars(select(PersonalOrder))).one()
+        order.status = "FILLED"
+        order.filled_quantity = 2
+        s.add(
+            PersonalOrder(
+                guild_id=1,
+                account_ref=order.account_ref,
+                contract_key=order.contract_key,
+                broker_contract_code=CODE,
+                purpose="FLOW_EXIT",
+                side="SELL",
+                execution_mode=order.execution_mode,
+                broker_environment=order.broker_environment,
+                idempotency_key="other-key",
+                quantity=2,
+                filled_quantity=2 if closed else 1,
+                limit_price=D(1),
+                status="FILLED" if closed else "CANCELLED",
+                axis_owned=True,
+            )
+        )
+        await s.commit()
+    b.place_limit_order.return_value = BrokerOrderAck("oid2", "SUBMITTED", desk.clock[0])
+    b.read_positions.return_value = (BrokerPosition("US.AAPL", 1, 1, D(1), D(1), None),)
+    if closed:
+        assert await prepare(desk.make(), entry("QQQ")) == "SUBMITTED"
+    else:
+        with pytest.raises(pe.PersonalExecutionError, match="FLOW_STRATEGY_POSITION_OPEN"):
+            await prepare(desk.make(), entry("QQQ"))
+        b.place_limit_order.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cash,power,nav,max_buy",
+    [
+        (211, 800, 1000, 10),
+        (500, 211, 1000, 10),
+        (500, 500, 211, 10),
+        (500, 500, 1000, 1),
+        (500, 500, 1000, 0),
+        (0, 500, 1000, 1),
+    ],
+)
+async def test_insufficient_cash_skips_entire_plan_and_emits_one_private_failure(
+    desk, cash, power, nav, max_buy
+):
+    t = entry()
+    t["entry"] = 1.06
+    b = desk.b
+    b.read_account.side_effect = lambda: BrokerAccount(
+        "masked", D(nav), D(power), D(cash), desk.clock[0]
+    )
+    b.read_quote.side_effect = lambda code: PersonalQuote(
+        code, D("1.05"), D("1.06"), D("1.06"), desk.clock[0], ask_size=4
+    )
+    b.max_cash_buy.return_value = max_buy
+    with pytest.raises(pe.PersonalExecutionError, match="FLOW_FUNDS_INSUFFICIENT"):
+        await prepare(desk.bridge, t)
+    b.read_account.side_effect = lambda: BrokerAccount(
+        "masked", D(1000), D(900), D(800), desk.clock[0]
+    )
+    b.max_cash_buy.return_value = 10
+    assert await prepare(desk.make(), t) == "IDEMPOTENT_REUSE"
+    events = [
+        e for e in await desk.bridge.service.pending_events() if e.event_type == "FLOW_FUNDS_FAILED"
+    ]
+    assert len(events) == 1 and events[0].payload["mode"] == "DRY_RUN"
+    assert "masked" not in str(events[0].payload)
+    async with desk.db.session() as s:
+        assert not await s.scalar(select(PersonalOrder))
+    b.place_limit_order.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_explicit_broker_insufficient_cash_rejection_is_terminal(desk):
+    bridge = await offline_armed(desk)
+    desk.b.place_limit_order.side_effect = PersonalBrokerError("FLOW_BROKER_FUNDS_REJECTED")
+    with pytest.raises(PersonalBrokerError, match="FLOW_BROKER_FUNDS_REJECTED"):
+        await prepare(bridge, entry())
+    assert await prepare(bridge, entry()) == "IDEMPOTENT_REUSE"
+    async with desk.db.session() as s:
+        order = (await s.scalars(select(PersonalOrder))).one()
+        assert order.status == "FAILED" and not order.filled_quantity
+    desk.b.place_limit_order.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_delayed_funds_rejection_uses_the_private_funds_event(desk):
+    bridge = await offline_armed(desk)
+    b = desk.b
+    b.place_limit_order.return_value = BrokerOrderAck("rejected", "SUBMITTED", desk.clock[0])
+    await prepare(bridge, entry())
+    async with desk.db.session() as s:
+        order = (await s.scalars(select(PersonalOrder))).one()
+    b.read_orders.return_value = (
+        BrokerOrder(
+            "rejected",
+            CODE,
+            "BUY",
+            2,
+            0,
+            D("1"),
+            None,
+            "REJECTED",
+            f"AXIS-FLOW_ENTRY-{order.idempotency_key[:12]}",
+            desk.clock[0],
+            funds_rejected=True,
+        ),
+    )
+    await bridge.service.reconcile()
+    await bridge.service.reconcile()
+    failed = [
+        e for e in await bridge.service.pending_events() if e.event_type == "FLOW_FUNDS_FAILED"
+    ]
+    assert len(failed) == 1 and failed[0].payload["reason"] == "FLOW_BROKER_FUNDS_REJECTED"

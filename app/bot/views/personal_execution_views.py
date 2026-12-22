@@ -53,7 +53,7 @@ class PersonalExecutionControlView(discord.ui.View):
         if getattr(controller.service, "flow_only", False) is True:
             menu = discord.ui.Select(
                 custom_id="axis:personal-execution:size:v1",
-                placeholder="切换仓位 · 仅影响下一笔新开仓",
+                placeholder="切换仓位 · 持续生效，直到再次修改",
                 options=[
                     discord.SelectOption(label=label, value=mode.value, description=detail)
                     for mode, (label, detail) in SIZE_OPTIONS.items()
@@ -74,7 +74,8 @@ class PersonalExecutionControlView(discord.ui.View):
         await self.controller.service.set_flow_size(value, actor_user_id=interaction.user.id)
         await self.controller.refresh_panel()
         await self._reply(
-            interaction, content=f"下一笔新开仓使用{SIZE_OPTIONS[value][0]}。已有持仓不变。"
+            interaction,
+            content=f"已保存。以后开仓一直使用{SIZE_OPTIONS[value][0]}，直到再次修改。已有持仓不变。",
         )
 
     async def _begin(self, interaction: discord.Interaction) -> bool:

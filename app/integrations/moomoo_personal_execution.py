@@ -36,11 +36,12 @@ class BrokerAccount:
 @dataclass(frozen=True, slots=True)
 class BrokerPosition:
     contract_code: str
-    quantity: int
+    quantity: int | Decimal
     sellable_quantity: int
-    average_cost: Decimal
+    average_cost: Decimal | None
     current_price: Decimal | None
     realized_pnl: Decimal | None
+    inventory_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,6 +56,7 @@ class BrokerOrder:
     status: str
     remark: str | None
     updated_at: datetime | None
+    funds_rejected: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,6 +96,8 @@ class PersonalBroker(Protocol):
     async def read_fills(self) -> tuple[BrokerFill, ...]: ...
 
     async def read_quote(self, contract_code: str) -> PersonalQuote: ...
+
+    async def max_cash_buy(self, contract_code: str, limit_price: Decimal) -> int: ...
 
     async def place_limit_order(
         self,
@@ -202,6 +206,31 @@ def _valid_id(value: str) -> bool:
     return bool(value and value.strip().upper() not in {"", "N/A", "NAN", "NONE", "<NA>"})
 
 
+def _funds_rejected(message: object) -> bool:
+    # Only a classification crosses the adapter boundary, never the raw broker error.
+    text = str(message).casefold()
+    return any(
+        phrase in text
+        for phrase in (
+            "insufficient funds",
+            "insufficient cash",
+            "insufficient buying power",
+            "insufficient balance",
+            "not enough buying power",
+            "not enough cash",
+            "资金不足",
+            "现金不足",
+            "余额不足",
+            "购买力不足",
+            "可用资金不足",
+            "資金不足",
+            "現金不足",
+            "餘額不足",
+            "購買力不足",
+        )
+    )
+
+
 def validate_broker_order(order: BrokerOrder, *, paper: bool) -> None:
     source = "PAPER" if paper else "MOOMOO"
     qty, done = order.quantity, order.filled_quantity
@@ -245,6 +274,7 @@ class MoomooPersonalBroker:
         account_id: str | None = None,
         security_firm: str | None = None,
         live_write_validated: bool = False,
+        flow_only: bool = False,
     ) -> None:
         self.host = host
         self.port = port
@@ -253,6 +283,7 @@ class MoomooPersonalBroker:
         self.account_id = account_id.strip() if account_id else None
         self.security_firm = security_firm.strip().upper() if security_firm else None
         self.live_write_validated = live_write_validated
+        self.flow_only = flow_only
         self._resolved_account_id: int | None = None
 
     async def read_account(self) -> BrokerAccount:
@@ -271,6 +302,29 @@ class MoomooPersonalBroker:
 
     async def read_quote(self, contract_code: str) -> PersonalQuote:
         return await asyncio.to_thread(self._read_quote_sync, contract_code)
+
+    async def max_cash_buy(self, contract_code: str, limit_price: Decimal) -> int:
+        """Query the pinned account at the exact limit. Never use margin capacity."""
+
+        def query(context: Any, account_id: int, sdk: dict[str, Any]) -> int:
+            ret, result = context.acctradinginfo_query(
+                order_type=sdk["OrderType"].NORMAL,
+                code=contract_code,
+                price=float(limit_price),
+                trd_env=self._trd_env(sdk),
+                acc_id=account_id,
+            )
+            if ret != sdk["RET_OK"]:
+                if _funds_rejected(result):
+                    return 0
+                raise PersonalBrokerError("FLOW_CASH_CHECK_UNAVAILABLE")
+            rows = _rows(result)
+            value = _decimal(rows[0].get("max_cash_buy")) if len(rows) == 1 else None
+            if value is None or value != value.to_integral_value():
+                raise PersonalBrokerError("FLOW_CASH_CHECK_UNAVAILABLE")
+            return int(value)
+
+        return await asyncio.to_thread(self._with_trade, query)
 
     def _require_live_write(self) -> None:
         if self.execution_mode is not PersonalExecutionMode.LIVE:
@@ -464,6 +518,17 @@ class MoomooPersonalBroker:
         if currency != "USD":
             raise PersonalBrokerError("MOOMOO_ACCOUNT_CURRENCY_NOT_USD")
         equity = _decimal(row.get("total_assets"))
+        if self.environment is PersonalBrokerEnvironment.REAL:
+            # Total cash can aggregate other currencies. Negative USD is not spendable.
+            usd = _signed_decimal(row.get("us_cash"))
+            power = _signed_decimal(row.get("usd_net_cash_power"))
+            return BrokerAccount(
+                account_ref=mask_account_id(account_id),
+                equity=equity,
+                buying_power=max(Decimal(0), power) if power is not None else None,
+                cash=max(Decimal(0), usd) if usd is not None else None,
+                observed_at=datetime.now(UTC),
+            )
         buying_power = _decimal(row.get("power"))
         if buying_power is None:
             buying_power = _decimal(row.get("buying_power"))
@@ -490,6 +555,7 @@ class MoomooPersonalBroker:
             trd_env=self._trd_env(sdk),
             acc_id=account_id,
             refresh_cache=True,
+            show_option_strategy_view=False,
         )
         if ret != sdk["RET_OK"]:
             raise PersonalBrokerError("MOOMOO_POSITION_LIST_FAILED")
@@ -499,9 +565,38 @@ class MoomooPersonalBroker:
         output = []
         seen = set()
         for row in rows:
+            code = str(row.get("code") or "").strip().upper()
+            amount = _signed_decimal(row.get("qty"))
+            short = _enum_name(row.get("position_side")) == "SHORT"
+            if (
+                self.flow_only
+                and not paper
+                and amount
+                and (
+                    short
+                    or amount != amount.to_integral_value()
+                    or _enum_name(row.get("position_type")) == "LEG"
+                )
+            ):
+                # Retain the occupied symbol. Never grant a sellable quantity for a
+                # short, a strategy leg or fractional shares belonging to the owner.
+                if not _valid_id(code) or code in seen or (amount < 0 and not short):
+                    raise PersonalBrokerError("MOOMOO_INVALID_POSITION")
+                seen.add(code)
+                output.append(
+                    BrokerPosition(
+                        contract_code=code,
+                        quantity=-abs(amount) if short else amount,
+                        sellable_quantity=0,
+                        average_cost=_decimal(row.get("average_cost"), allow_zero=False),
+                        current_price=_decimal(row.get("nominal_price"), allow_zero=False),
+                        realized_pnl=_signed_decimal(row.get("realized_pl")),
+                        inventory_only=True,
+                    )
+                )
+                continue
             quantity = _whole_qty(row.get("qty"), paper=paper)
             sellable = _whole_qty(row.get("can_sell_qty"), paper=paper)
-            code = str(row.get("code") or "").strip().upper()
             if not _valid_id(code) or sellable > quantity or code in seen:
                 raise PersonalBrokerError(f"{source}_INVALID_POSITION")
             seen.add(code)
@@ -584,6 +679,9 @@ class MoomooPersonalBroker:
                 status=_status(row.get("order_status")),
                 remark=str(row.get("remark") or "") or None,
                 updated_at=_timestamp(row.get("updated_time")),
+                funds_rejected=(
+                    _status(raw_status) == "REJECTED" and _funds_rejected(row.get("last_err_msg"))
+                ),
             )
             validate_broker_order(order, paper=paper)
             output.append(order)
@@ -700,6 +798,8 @@ class MoomooPersonalBroker:
             )
             rows = _rows(frame)
             if ret != sdk["RET_OK"] or not rows:
+                if ret != sdk["RET_OK"] and side == "BUY" and _funds_rejected(frame):
+                    raise PersonalBrokerError("FLOW_BROKER_FUNDS_REJECTED")
                 raise PersonalBrokerError("BROKER_ORDER_REJECTED")
             row = rows[0]
             broker_order_id = str(row.get("order_id") or "").strip()

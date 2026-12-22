@@ -690,7 +690,10 @@ class FlowCog(commands.Cog):
             # A private failure must not leak to the strategy card or suppress its delivery.
             reason = getattr(exc, "code", type(exc).__name__)
             logger.warning("event=flow_execution_skipped reason=%s", reason)
-            if reason not in {"FLOW_NO_ENTRY", "FLOW_LEVEL_ONLY"}:
+            if reason not in {
+                "FLOW_NO_ENTRY", "FLOW_LEVEL_ONLY", "FLOW_FUNDS_INSUFFICIENT",
+                "FLOW_BROKER_FUNDS_REJECTED",
+            }:
                 try:
                     await bridge.report(trade, action, reason)
                 except Exception:

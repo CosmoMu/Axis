@@ -82,6 +82,7 @@ _EVENTS = {
     "FLOW_CHECK_REQUIRED": "交易检查提醒",
     "CONTROL_TOGGLE_CHANGED": "交易设置已更新",
     "FLOW_SIZE_CHANGED": "个人仓位已更新",
+    "FLOW_FUNDS_FAILED": "资金检查未通过",
     "FOLLOW_SCOPE_CHANGED": "跟随范围已更新",
     "BROKER_POSITION_IGNORED": "已跳过不支持的持仓",
     "BROKER_POSITION_IMPORTED": "已同步持仓",
@@ -95,6 +96,9 @@ _EVENTS = {
 }
 _REASONS = {
     "FLOW_ACCOUNT_NOT_FLAT": "账户已有持仓，跳过新开仓。",
+    "FLOW_CONTRACT_OCCUPIED": "该合约已有持仓，避免与手动交易混合，已跳过。",
+    "FLOW_STRATEGY_POSITION_OPEN": "已有未平或待核对的策略仓，跳过新开仓。",
+    "FLOW_CASH_CHECK_UNAVAILABLE": "无法核实该合约的现金可买张数，已跳过。",
     "FLOW_OPEN_ORDER": "还有未完成的委托，已跳过本次操作。",
     "FLOW_PENDING_ORDER": "前一笔委托尚未核实，请先核对券商记录。",
     "FLOW_PAUSED": "交易面板已暂停相关操作。",
@@ -212,8 +216,9 @@ def personal_control_embed(status: PersonalExecutionStatus) -> discord.Embed:
             allowance = size.allowance(max(Decimal(0), status.account_equity))
             detail += f"\n按当前净值，每次最多 {_money(allowance)}"
         embed.add_field(
-            name=f"下一笔仓位 · {label}",
-            value=f"{detail}\n只加一次，最多为首笔成交张数的一半，向上取整。",
+            name=f"当前仓位设置 · {label}",
+            value=f"{detail}\n只加一次，最多为首笔成交张数的一半，向上取整。"
+            "\n持续生效，直到再次修改。已有仓位沿用原设置。",
             inline=False,
         )
     else:
@@ -259,8 +264,13 @@ def help_embed() -> discord.Embed:
         ),
         (
             "⑥ 仓位下拉菜单",
-            "仅影响新开仓。默认首笔目标 200 美元，最多 300 美元。比例档按净值计算。"
+            "选一次持续生效，重启后保留。默认首笔目标 200 美元，最多 300 美元。比例档按净值计算。"
             "只加一次，最多加首笔成交张数的一半，向上取整，仍受加仓金额限制。",
+        ),
+        (
+            "⑦ 手动仓与资金不足",
+            "其他手动仓不妨碍开仓。已有相同合约或未平策略仓则跳过。"
+            "资金不足时整笔跳过，详情见「真实账户记录」。",
         ),
     ]:
         card.add_field(name=name, value=text, inline=False)
@@ -314,6 +324,21 @@ def orders_embed(rows: tuple[OrderView, ...]) -> discord.Embed:
 
 
 def event_embed(event_type: str, payload: dict[str, object]) -> discord.Embed:
+    if event_type == "FLOW_FUNDS_FAILED":
+        dry = payload.get("mode") != "LIVE"
+        headline = f"{_contract(payload.get('contract'))} · {_action(payload.get('action'))}"
+        rejected = payload.get("reason") == "FLOW_BROKER_FUNDS_REJECTED"
+        explanation = (
+            "券商提示资金不足，已拒绝委托。"
+            if rejected
+            else "资金不足或现金可买张数不足，已跳过本次操作。"
+        )
+        return discord.Embed(
+            title="只读验收 · 操作失败" if dry else "AXIS · 操作失败",
+            description=f"**{headline}**\n{explanation}\n"
+            + ("只读检查，未下单。" if dry else "不会自动重试，请核对券商记录。"),
+            color=0xD66A6A,
+        )
     if event_type in {"FLOW_CHECK_REQUIRED", "FLOW_DRY_RUN"}:
         dry = event_type == "FLOW_DRY_RUN" or payload.get("mode") == "DRY_RUN"
         title = "5/3/1 · 只读验收" if dry else "5/3/1 · 请核对券商委托"
@@ -335,7 +360,9 @@ def event_embed(event_type: str, payload: dict[str, object]) -> discord.Embed:
         embed.description = f"{label} · {'开启' if payload.get('enabled') else '关闭'}"
     elif event_type == "FLOW_SIZE_CHANGED":
         label, detail = SIZE_OPTIONS.get(str(payload.get("size")), ("请刷新面板", ""))
-        embed.description = f"下一笔 · {label}\n{detail}\n已开仓的交易沿用原设置。"
+        embed.description = (
+            f"当前仓位设置 · {label}\n{detail}\n持续生效，直到再次修改。已有仓位不变。"
+        )
     elif event_type == "FOLLOW_SCOPE_CHANGED":
         embed.description = _scope(payload.get("follow_scope"))
     else:

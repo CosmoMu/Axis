@@ -498,3 +498,161 @@ async def test_owner_private_size_menu_has_five_presets_and_rejects_stale_contro
     card = room.message.edit.await_args.kwargs["embed"]
     text = str(card.to_dict())
     assert "20%" in text and "一半" in text and "止盈止损" in text and "不会下单" in text
+
+
+def _funds_event(mode="DRY_RUN"):
+    return SimpleNamespace(
+        id=uuid4(),
+        event_type="FLOW_FUNDS_FAILED",
+        payload=dict(
+            contract="US.SPY261223P725000",
+            action="ENTRY",
+            mode=mode,
+            reason="FLOW_FUNDS_INSUFFICIENT",
+        ),
+    )
+
+
+def _account_room(room):
+    account = MagicMock(spec=discord.TextChannel, id=23, guild=room.guild)
+    account.name = "💰・真实账户记录"
+    account.category_id = room.cog.discord_ids["categories"]["members"]
+    account.overwrites = room.channel.overwrites.copy()
+    account.permissions_for.side_effect = room.permissions.get
+    room.cog.discord_ids["channels"]["one_k_challenge"] = account.id
+    room.guild.get_channel.side_effect = {account.id: account, room.channel.id: room.channel}.get
+    return account
+
+
+@pytest.mark.parametrize("mode", ["DRY_RUN", "LIVE"])
+async def test_funds_failure_only_notifies_private_account_after_delivery(room, mode):
+    account = _account_room(room)
+    event = _funds_event(mode)
+    room.service.pending_events.return_value = [event]
+
+    async def delivered(**kwargs):
+        room.service.mark_event_notified.assert_not_awaited()
+        return MagicMock(spec=discord.Message, channel=account)
+
+    account.send.side_effect = delivered
+    await room.cog._dispatch_events()
+    room.channel.send.assert_not_awaited()
+    account.send.assert_awaited_once()
+    kwargs = account.send.await_args.kwargs
+    text = str(kwargs["embed"].to_dict())
+    assert "资金不足" in text
+    assert "SPY 12/23 725 看跌" in text and "开仓" in text
+    assert "FLOW_FUNDS" not in text and mode not in text
+    if mode == "LIVE":
+        assert "只读" not in text
+    else:
+        assert "未下单" in text
+    assert kwargs["allowed_mentions"].to_dict() == discord.AllowedMentions.none().to_dict()
+    assert kwargs["nonce"] == event.id.hex[:24]
+    room.service.mark_event_notified.assert_awaited_once_with(event.id)
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "missing_channel",
+        "missing_mapping",
+        "permission_read_failed",
+        "manager_visible",
+        "member_visible",
+        "wrong_category",
+        "access_changed",
+    ],
+)
+async def test_funds_failed_account_acl_never_redirects_or_marks_notified(room, failure):
+    account = _account_room(room)
+    event = _funds_event()
+    room.service.pending_events.return_value = [event]
+    match failure:
+        case "missing_channel":
+            room.guild.get_channel.side_effect = {room.channel.id: room.channel}.get
+        case "missing_mapping":
+            del room.cog.discord_ids["channels"]["one_k_challenge"]
+        case "permission_read_failed":
+            account.permissions_for.side_effect = RuntimeError("ACL unavailable")
+        case "manager_visible":
+            account.permissions_for.side_effect = {
+                **room.permissions, room.manager: discord.Permissions.all()
+            }.get
+        case "member_visible":
+            account.overwrites[MagicMock(id=99)] = discord.PermissionOverwrite(view_channel=True)
+        case "wrong_category":
+            account.category_id = room.channel.category_id
+        case "access_changed":
+            async def expose_before_delivery():
+                account.overwrites[room.other] = discord.PermissionOverwrite(view_channel=True)
+                return [event]
+
+            room.service.pending_events.side_effect = expose_before_delivery
+
+    assert room.cog._channel() is room.channel
+    with pytest.raises(PermissionError):
+        await room.cog._dispatch_events()
+    account.send.assert_not_awaited()
+    room.channel.send.assert_not_awaited()
+    room.bot.get_channel.assert_not_called()
+    room.bot.fetch_channel.assert_not_called()
+    room.bot.get_user.assert_not_called()
+    room.bot.fetch_user.assert_not_called()
+    room.service.mark_event_notified.assert_not_awaited()
+
+
+async def test_funds_failure_rechecks_account_between_events(room):
+    account = _account_room(room)
+    first, second = _funds_event(), _funds_event()
+    room.service.pending_events.return_value = [first, second]
+
+    async def open_account_channel(*args):
+        account.overwrites[room.manager] = discord.PermissionOverwrite(view_channel=True)
+
+    room.service.mark_event_notified.side_effect = open_account_channel
+    with pytest.raises(PermissionError):
+        await room.cog._dispatch_events()
+    account.send.assert_awaited_once()
+    assert account.send.await_args.kwargs["nonce"] == first.id.hex[:24]
+    room.channel.send.assert_not_awaited()
+    room.service.mark_event_notified.assert_awaited_once_with(first.id)
+
+
+async def test_funds_failure_timeout_retries_same_account_without_false_ack(room):
+    account = _account_room(room)
+    event = _funds_event()
+    room.service.pending_events.return_value = [event]
+    account.send.side_effect = TimeoutError()
+    with pytest.raises(TimeoutError):
+        await room.cog._dispatch_events()
+    room.service.mark_event_notified.assert_not_awaited()
+    account.send.side_effect = None
+    await room.cog._dispatch_events()
+    nonces = [item.kwargs["nonce"] for item in account.send.await_args_list]
+    assert nonces == [event.id.hex[:24]] * 2
+    room.channel.send.assert_not_awaited()
+    room.service.mark_event_notified.assert_awaited_once_with(event.id)
+
+
+async def test_live_broker_rejection_distinct_from_read_only_and_control_events(room):
+    account = _account_room(room)
+    rejected = _funds_event("LIVE")
+    rejected.payload["reason"] = "FLOW_BROKER_FUNDS_REJECTED"
+    control = SimpleNamespace(
+        id=uuid4(),
+        event_type="CONTROL_TOGGLE_CHANGED",
+        payload=dict(control="pause_new_entries", enabled=True),
+    )
+    room.service.pending_events.return_value = [rejected, control]
+    await room.cog._dispatch_events()
+    account.send.assert_awaited_once()
+    text = str(account.send.await_args.kwargs["embed"].to_dict())
+    assert "资金不足" in text and "拒绝委托" in text
+    assert "只读" not in text and "未下单" not in text
+    room.channel.send.assert_awaited_once()
+    assert room.channel.send.await_args.kwargs["nonce"] == control.id.hex[:24]
+    assert [call.args[0] for call in room.service.mark_event_notified.await_args_list] == [
+        rejected.id,
+        control.id,
+    ]

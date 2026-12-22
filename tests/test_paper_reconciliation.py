@@ -198,6 +198,7 @@ async def test_probe_readability_is_not_lifecycle_and_real_requires_executions(
         assert_personal_execution_safety=Mock(),
         personal_execution_mode=broker.execution_mode,
         personal_auto_trading_enabled=False,
+        personal_flow_enabled=True,
         personal_broker_environment=broker.environment,
         personal_broker_account_id=None,
         personal_moomoo_security_firm=None,

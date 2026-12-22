@@ -541,6 +541,7 @@ async def run() -> None:
                     account_id=settings.personal_broker_account_id,
                     security_firm=settings.personal_moomoo_security_firm,
                     live_write_validated=settings.personal_dry_run_validated,
+                    flow_only=settings.personal_flow_enabled,
                 ),
                 guild_id=settings.discord_guild_id,
                 owner_user_id=settings.discord_owner_user_id,

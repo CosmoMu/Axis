@@ -51,6 +51,7 @@ async def verify(settings: Settings | None = None) -> int:
         account_id=settings.personal_broker_account_id,
         security_firm=settings.personal_moomoo_security_firm,
         live_write_validated=False,
+        flow_only=settings.personal_flow_enabled,
     )
     try:
         if settings.personal_broker_environment is PersonalBrokerEnvironment.SIMULATE:

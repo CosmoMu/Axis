@@ -112,7 +112,7 @@ class PersonalExecutionStatus:
 class PositionView:
     id: uuid.UUID
     contract_code: str
-    quantity: int
+    quantity: int | Decimal
     average_cost: Decimal | None
     current_price: Decimal | None
     return_pct: Decimal | None
@@ -656,6 +656,8 @@ class PersonalExecutionService:
                 session, account.account_ref, orders, now
             )
             for contract_code, broker_position in broker_positions.items():
+                if broker_position.inventory_only:
+                    continue
                 # A FLOW acknowledgement, partial execution or prior close never
                 # grants this coordinator ownership of inventory at that strike.
                 if contract_code in flow_contracts:
@@ -847,7 +849,7 @@ class PersonalExecutionService:
                     average_cost=p.average_cost,
                     current_price=p.current_price,
                     return_pct=return_pct(p.average_cost, p.current_price)
-                    if p.current_price
+                    if p.current_price and p.average_cost and not p.inventory_only
                     else None,
                     status="券商持仓",
                     source="只读",
@@ -1541,6 +1543,23 @@ class PersonalExecutionService:
                 PersonalOrderStatus.REJECTED.value,
             }:
                 order.terminal_at = now
+            if (
+                order.purpose in {"FLOW_ENTRY", "FLOW_ADD"}
+                and order.status == "REJECTED"
+                and broker_order.funds_rejected
+            ):
+                await self._event(
+                    session,
+                    event_key=f"flow-funds:{order.id}",
+                    event_type="FLOW_FUNDS_FAILED",
+                    payload={
+                        "contract": order.broker_contract_code,
+                        "action": order.purpose,
+                        "mode": order.execution_mode,
+                        "reason": "FLOW_BROKER_FUNDS_REJECTED",
+                    },
+                    order_id=order.id,
+                )
             if (
                 order.purpose.startswith("FLOW_")
                 and order.side == "SELL"

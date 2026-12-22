@@ -11,9 +11,15 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from decimal import ROUND_DOWN, Decimal
 
-from sqlalchemy import select
+from sqlalchemy import case, func, select
 
-from app.db.models import PersonalExecutionSetting, PersonalOrder, utc_now
+from app.db.models import (
+    PersonalExecutionEvent,
+    PersonalExecutionSetting,
+    PersonalOrder,
+    PersonalPosition,
+    utc_now,
+)
 from app.domain.personal_execution import FlowSizeMode, PersonalExecutionMode
 from app.integrations.flow_quotes import MAX_SNAPSHOT_AGE
 from app.integrations.moomoo_personal_execution import PersonalBrokerError
@@ -22,6 +28,7 @@ from app.services.flow_plan import PRIMARY
 from app.services.flow_universe import live_symbols
 from app.services.personal_execution import (
     ACTIVE_ORDER_STATUSES,
+    ACTIVE_POSITION_STATUSES,
     PersonalExecutionError,
     PersonalExecutionService,
     _hash_key,
@@ -51,6 +58,58 @@ def _price(value) -> Decimal:
 
 def _fresh(now: datetime, stamp: datetime, seconds: float) -> bool:
     return 0 <= (now - stamp).total_seconds() < seconds
+
+
+def _same_contract(left: str, right: str) -> bool:
+    if left == right:
+        return True
+    try:
+        return _parse_contract(left) == _parse_contract(right)
+    except PersonalExecutionError:
+        # A different stock holding, for example, has no option expiration.
+        return False
+
+
+async def _check_strategy_slot(session, svc, account_ref, chain, *, adding):
+    # Locking the guild settings serializes this check with all buy reservations.
+    # Only actual, scoped AXIS fills count. Independent chains must never net out.
+    net = func.sum(
+        case(
+            (PersonalOrder.side == "BUY", PersonalOrder.filled_quantity),
+            else_=-PersonalOrder.filled_quantity,
+        )
+    )
+    open_chains = dict(
+        (
+            await session.execute(
+                select(PersonalOrder.contract_key, net)
+                .where(
+                    *svc._order_scope(account_ref),
+                    PersonalOrder.purpose.startswith("FLOW_", autoescape=True),
+                    PersonalOrder.filled_quantity > 0,
+                )
+                .group_by(PersonalOrder.contract_key)
+                .having(net != 0)
+            )
+        ).all()
+    )
+    legacy = await session.scalar(
+        select(PersonalPosition.id)
+        .where(
+            PersonalPosition.guild_id == svc.guild_id,
+            PersonalPosition.account_ref == account_ref,
+            PersonalPosition.source != "MANUAL_MOOMOO",
+            PersonalPosition.status.in_(ACTIVE_POSITION_STATUSES),
+        )
+        .limit(1)
+    )
+    _require(
+        not legacy
+        and (
+            len(open_chains) == 1 and open_chains.get(chain, 0) > 0 if adding else not open_chains
+        ),
+        "FLOW_STRATEGY_POSITION_OPEN",
+    )
 
 
 def _validate(trade: dict, action: str, now: datetime) -> tuple[datetime, Decimal]:
@@ -121,7 +180,11 @@ def _validate(trade: dict, action: str, now: datetime) -> tuple[datetime, Decima
 def _owned_quantity(rows, orders, fills, code, position) -> tuple[int, Decimal]:
     """A connected chain of executions, never a submission or a net inventory guess."""
     _require(
-        rows and position and position.contract_code == code and position.quantity > 0,
+        rows
+        and position
+        and not position.inventory_only
+        and position.contract_code == code
+        and position.quantity > 0,
         "FLOW_NO_OWNED_POSITION",
     )
     now = utc_now()
@@ -287,22 +350,26 @@ class FlowExecution:
                 )
             )
 
-    async def report(self, trade, action, reason):
+    def _block_key(self, trade, action, *, funds=False):
         svc = self.service
-        key = _hash_key(
-            "flow-block",
+        return _hash_key(
+            "flow-funds" if funds else "flow-block",
             svc.guild_id,
             trade.get("code"),
-            trade.get("entry_at"),
+            trade["signal"]["ts"] if funds else trade.get("entry_at"),
             action,
             svc.execution_mode.value,
             svc.broker_environment.value,
         )
+
+    async def report(self, trade, action, reason):
+        svc = self.service
+        funds = reason in {"FLOW_FUNDS_INSUFFICIENT", "FLOW_BROKER_FUNDS_REJECTED"}
         async with svc.database.session() as session:
             await svc._event(
                 session,
-                event_key=key,
-                event_type="FLOW_CHECK_REQUIRED",
+                event_key=self._block_key(trade, action, funds=funds),
+                event_type="FLOW_FUNDS_FAILED" if funds else "FLOW_CHECK_REQUIRED",
                 payload={
                     "contract": trade.get("code"),
                     "action": action,
@@ -314,7 +381,13 @@ class FlowExecution:
 
     async def prepare(self, trade: dict, action: str, *, private_access: Callable[[], None]) -> str:
         async with self._lock:
-            return await self._prepare(trade, action, private_access)
+            try:
+                return await self._prepare(trade, action, private_access)
+            except (PersonalExecutionError, PersonalBrokerError) as exc:
+                if exc.code in {"FLOW_FUNDS_INSUFFICIENT", "FLOW_BROKER_FUNDS_REJECTED"}:
+                    # Persist the decision before another delivery of the signal can enter.
+                    await self.report(trade, action, exc.code)
+                raise
 
     async def _prepare(self, trade, action, private_access):
         svc = self.service
@@ -354,6 +427,13 @@ class FlowExecution:
             )
             if any(r.idempotency_key == key for r in rows):
                 return "IDEMPOTENT_REUSE"
+            if buying and await session.scalar(
+                select(PersonalExecutionEvent.id).where(
+                    PersonalExecutionEvent.guild_id == svc.guild_id,
+                    PersonalExecutionEvent.event_key == self._block_key(trade, action, funds=True),
+                )
+            ):
+                return "IDEMPOTENT_REUSE"
             if action != "ENTRY":
                 _require(any(r.purpose == "FLOW_ENTRY" for r in rows), "FLOW_NO_ENTRY")
                 if not live:
@@ -378,9 +458,12 @@ class FlowExecution:
         )
         held, spent = 0, Decimal(0)
         if action == "ENTRY":
-            _require(not positions, "FLOW_ACCOUNT_NOT_FLAT")
+            _require(
+                not any(_same_contract(p.contract_code, code) for p in positions),
+                "FLOW_CONTRACT_OCCUPIED",
+            )
         else:
-            matched = [p for p in positions if p.contract_code == code]
+            matched = [p for p in positions if _same_contract(p.contract_code, code)]
             _require(len(matched) == 1, "FLOW_POSITION_UNAVAILABLE")
             if any(row.status in ACTIVE_ORDER_STATUSES for row in rows):
                 # A fast TP/exit can precede the next background reconciliation.
@@ -431,17 +514,17 @@ class FlowExecution:
             )
             _require(
                 all(
-                    v is not None and v > 0
+                    v is not None and v.is_finite()
                     for v in (account.cash, account.equity, account.buying_power)
                 ),
                 "ACCOUNT_BUDGET_UNAVAILABLE",
             )
             available = min(account.cash, account.buying_power, account.equity - spent)
+            _require(available > 0, "FLOW_FUNDS_INSUFFICIENT")
             if action == "ADD":
                 _require(
                     len(rows) == 1
                     and rows[0].purpose == "FLOW_ENTRY"
-                    and len(positions) == 1
                     and q.bid > matched[0].average_cost,
                     "FLOW_ADD_UNSAFE",
                 )
@@ -452,11 +535,11 @@ class FlowExecution:
                 )
                 sizing = FlowSizeMode(rows[0].flow_size_mode)
                 # _owned_quantity confirms actual fills, including partial fills then cancel.
-                qty = sizing.add_quantity(limit, entry_equity, account.equity, available, held)
+                qty = sizing.add_quantity(limit, entry_equity, account.equity, held)
             else:
                 sizing = FlowSizeMode(setting.flow_size_mode)
                 entry_equity = account.equity.quantize(Decimal("0.01"), rounding=ROUND_DOWN)
-                qty = sizing.entry_quantity(limit, entry_equity, available)
+                qty = sizing.entry_quantity(limit, entry_equity)
             model_qty = (
                 trade["plan"]["qty"]
                 if action == "ENTRY"
@@ -467,6 +550,11 @@ class FlowExecution:
             # Never expand beyond the already screened signal size without fresh depth.
             qty = min(qty, q.ask_size if q.ask_size is not None else model_qty)
             _require(qty > 0, "FLOW_LIQUIDITY")
+            # Size the whole intended purchase first. Do not quietly shrink it to fit cash.
+            _require(limit * 100 * qty <= available, "FLOW_FUNDS_INSUFFICIENT")
+            max_cash = await broker.max_cash_buy(code, limit)
+            _require(type(max_cash) is int and max_cash >= 0, "FLOW_CASH_CHECK_UNAVAILABLE")
+            _require(qty <= max_cash, "FLOW_FUNDS_INSUFFICIENT")
         elif action == "EXIT":
             qty = held
         else:
@@ -490,6 +578,10 @@ class FlowExecution:
             if not buying:
                 pending = pending.where(PersonalOrder.broker_contract_code == code)
             _require(not await session.scalar(pending.limit(1)), "FLOW_PENDING_ORDER")
+            if buying:
+                await _check_strategy_slot(
+                    session, svc, account.account_ref, chain, adding=action == "ADD"
+                )
             private_access()
             now = utc_now()
             _validate(trade, action, now)
@@ -581,6 +673,14 @@ class FlowExecution:
                 await session.commit()
                 return "SUBMITTED"
         except Exception as exc:
+            if (
+                buying
+                and isinstance(exc, PersonalBrokerError)
+                and exc.code == "FLOW_BROKER_FUNDS_REJECTED"
+            ):
+                # A definite pre-ack rejection is terminal. Ambiguous writes stay pending.
+                await svc._mark_order_failed(order.id, exc.code)
+                raise
             raise PersonalBrokerError("FLOW_RECONCILIATION_REQUIRED") from exc
 
     def _controls(self, setting, buying, now):
