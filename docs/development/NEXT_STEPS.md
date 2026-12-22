@@ -1,6 +1,6 @@
 # AXIS Next Steps
 
-**Updated:** 2026-09-13
+**Updated:** 2026-12-22
 
 当前只做 Production live validation 和 Core 稳定化。优先级固定如下，不插入 AXIS LAB 或
 新的产品功能。
@@ -11,7 +11,7 @@
   cold latency、10/30s option-chain limiter、TP event 和 System Alert/Recovery。
 - SPX 暂时保持 `SPX_PROVIDER_UNSUPPORTED`；除非真实 OpenD entitlement/API 后续开始提供可靠
   index spot，否则不得用 SPY 或 option strike 代替。
-- Personal Moomoo Execution 继续 DRY_RUN；本次 market-data cutover 不授权 broker writes。
+- 行情数据切换与个人账户交易分开管理。个人执行的启动条件见下文。
 
 ## Production Data Lock
 
@@ -51,11 +51,12 @@ wipe、truncate、重新编号或用 Production 频道生成 Fake 数据。Synth
 - 记录真实会员请求的 latency、Massive entitlement 与移动端可读性；异常时使用独立 kill switch
   回退为 TEST，不影响 Signal / Tracking / Membership。
 
-## 优先事项 · 个人交易只读验收
+## 个人交易 · `LIVE + REAL` 待本人启动
 
-1. 保持只读。已有手动持仓由本人管理。无需全账户空仓，核对目标合约没有持仓、策略没有未平仓位、没有在途委托。
-2. 核对首个符合条件的前台信号。检查只读计划的时间、合约、价格、数量、预算和私密通知。不得补发旧信号或伪造成交。
-3. 对照[维护手册](../operations/trading/MOOMOO_PERSONAL_EXECUTION.md)完成验收记录。须由所有者另行决定是否启用实盘，交易解锁由本人操作。
+1. 按[维护手册](../operations/trading/MOOMOO_PERSONAL_EXECUTION.md)核对已部署的生产迁移 `20261222_0038`、账户范围、面板权限和两项暂停。原策略通过 4 次只读演练，新版尚无实盘成交。
+2. 首次启动须由所有者本人在「交易控制」点击「启动实盘」。确认 `flow_live_started_at` 已记录。只有此后新产生且通过全部检查的 `warning_v2` 信号才可进场。旧版待确认预警、演练、历史记录不补单。
+3. 核对 5 分钟方向、1 分钟放量突破当分钟选约。保留 15 分钟背景和 3 分钟原区间，旧版等待下一次 3 分钟收盘的逻辑只用历史日志做后台对照。
+4. 核对个人实际委托与逐笔成交。每条完整策略交易链扣估算成本，按美东平仓日排序。连续两笔净亏损后，当天停止开仓和加仓，保留离场，重启不解除。手动仓、模拟和策略报价不计入。
 
 ## Priority 0A — Simple Tracked Swing Live E2E
 

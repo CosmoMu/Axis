@@ -25,6 +25,7 @@ _MULTI = "多周期突破"
 _EQUITY_MULTI = "个股多周期突破"
 _MOMENTUM = "区间突破动量"
 _SHARED = "开盘首破 + 区间突破动量 · 同一信号"
+_PLAN_NOTICE = "行情参考价与策略计划数量均不代表实际成交"
 ROOMS = {
     "flow_market": "🧭・市场脉搏",
     TRACKER: "⚡・交易信号",
@@ -35,6 +36,12 @@ ROOMS = {
 def _multi(trade: dict) -> bool:
     # Classify by the frozen rule, never by today's universe or activation time.
     return trade.get("entry_rule") in MULTI_RULES
+
+
+def _quote_scope(trade: dict) -> str:
+    # Keep the disclosure outside the body used to recover historical receipts.
+    scope = "计划仅适用 SPY" if trade.get("spxw") else "仅行情提醒"
+    return f"{scope} · {_PLAN_NOTICE}" if _multi(trade) else scope
 
 
 def _shadow(trade: dict) -> bool:
@@ -254,7 +261,10 @@ def _option_notice(trade: dict, strategy: str, closed: bool, shared: bool) -> di
     )
     strategy = _strategy(trade, strategy, shared)
     ticker = trade["symbol"]
-    trigger_label = f"{_et(signal.ts):%H:%M} 确认" if _multi(trade) else "触发"
+    early = trade.get("entry_timing") == "warning_v2"
+    trigger_label = (
+        f"{_et(signal.ts):%H:%M} " + ("预警触发" if early else "确认") if _multi(trade) else "触发"
+    )
     summary = (
         f"{ticker} {trigger_label} ${signal.reference:,.2f} · 目标 ${signal.target:,.2f}"
         f" · 失效 ${signal.stop:,.2f}"
@@ -268,7 +278,8 @@ def _option_notice(trade: dict, strategy: str, closed: bool, shared: bool) -> di
         if level not in detail:
             detail = (
                 f"{trigger:%H:%M} 预警 · {move} {level} · 量比 {trade['rvol']:.2f} 倍\n"
-                "5 分钟方向不变 · 3 分钟收盘确认"
+                + ("5 分钟方向一致 · 1 分钟放量触发" if early
+                   else "5 分钟方向不变 · 3 分钟收盘确认")
             )
         detail = f"{trigger:%Y-%m-%d} {detail}"
     else:
@@ -320,8 +331,7 @@ def _option_notice(trade: dict, strategy: str, closed: bool, shared: bool) -> di
             else:
                 summary += f"\n继续跟踪需满足 · {_continuation(trade, signal)}"
     card.add_field(name=strategy, value=f"{summary}\n{detail}", inline=False)
-    scope = "计划仅适用 SPY" if trade.get("spxw") else "仅行情提醒"
-    card.set_footer(text=f"AXIS · {start:%m/%d} ET · {times} · {scope}")
+    card.set_footer(text=f"AXIS · {start:%m/%d} ET · {times} · {_quote_scope(trade)}")
     return card
 
 
@@ -389,7 +399,7 @@ def plan_card(trade: dict, event: dict, *, trend: bool, shared: bool) -> discord
     if _multi(trade):
         detail += f"\n{stamp:%Y-%m-%d %H:%M:%S} ET"
     card.add_field(name=label, value=detail, inline=False)
-    card.set_footer(text=f"AXIS · {stamp:%m/%d %H:%M:%S} ET · 仅行情提醒")
+    card.set_footer(text=f"AXIS · {stamp:%m/%d %H:%M:%S} ET · {_quote_scope(trade)}")
     return card
 
 
@@ -517,7 +527,8 @@ def tracking_card(day: date, state: dict, bars: dict, now: datetime, ids: dict) 
         dynamic = trade.get("hold_rule") == DYNAMIC_HOLD
         goal = "参考位" if dynamic and trade["plan"]["stage"] >= 1 else "目标"
         line = f"标的 {price}　{goal} ${signal.target:,.2f}　失效 ${signal.stop:,.2f}"
-        ref = f"{signal.ts:%H:%M} " + ("确认" if _multi(trade) else "触发")
+        delayed = _multi(trade) and trade.get("entry_timing") != "warning_v2"
+        ref = f"{signal.ts:%H:%M} " + ("确认" if delayed else "触发")
         room = trade.get("entry_channel_id") or ids.get("channels", {}).get(TRACKER)
         if room:
             ref = f"[{ref}](https://discord.com/channels/{ids['guild_id']}/{room}/{receipt})"
@@ -539,7 +550,7 @@ def tracking_card(day: date, state: dict, bars: dict, now: datetime, ids: dict) 
             name=f"{strategy} · {label} · {side} · {status}", value=f"{line}\n{ref}", inline=False
         )
         compact.setdefault(strategy, []).append(f"{label} · {side} · 标的 {price} · {status}")
-    card.set_footer(text="AXIS · 标的价格取最近已收盘的 1 分钟线 · 未向券商提交委托")
+    card.set_footer(text=f"AXIS · 标的价格取最近已收盘的 1 分钟线 · {_PLAN_NOTICE}")
     # A broad move can trigger entries across the whole universe.
     if len(card.fields) > 25 or len(card) > 5950:
         card.clear_fields()
@@ -685,7 +696,7 @@ def _quote_daily_card(
             ),
             inline=False,
         )
-    card.set_footer(text="AXIS · 仅记录期权报价变化 · 未向券商下单")
+    card.set_footer(text="AXIS · 期权参考价涨跌不代表实际成交或收益")
     _daily_rows(card, {labels.get(group, group + legacy): rows for group, rows in by_asset.items()})
     return card
 

@@ -2,12 +2,15 @@
 
 from copy import deepcopy
 from datetime import datetime, timedelta
-from unittest.mock import AsyncMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
+import discord
 import pytest
 
 from app.bot.flow_delivery import (
     daily_card,
+    find_delivery,
     plan_card,
     quote_change,
     tracking_card,
@@ -16,7 +19,7 @@ from app.bot.flow_delivery import (
     trend_trade_card,
 )
 from app.bot.flow_etf_cards import publish_etf
-from app.services.flow import ETF_RULE, signal_data
+from app.services.flow import EQUITY_RULE, ETF_RULE, signal_data
 from app.services.flow_etf import marker
 from app.services.flow_strategy import Signal
 from app.services.trading_calendar import ET
@@ -137,10 +140,66 @@ def test_live_entry_add_and_exit_keep_the_same_rule_and_original_prices():
     for card in (original, add, end):
         assert card.fields[0].name == "多周期突破"
         assert "仅行情提醒" in card.footer.text
-        assert "成交" not in str(card.to_dict())
+        assert "行情参考价与策略计划数量均不代表实际成交" in card.footer.text
+        assert "成交" not in card.description and "成交" not in card.fields[0].value
     old = _trade(entry_rule="volume_cost_v1")
     assert trend_trade_card(old).fields[0].name == "区间突破动量"
     assert trade_card(old).fields[0].name == "开盘首破"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rule,symbol", [(ETF_RULE, "QQQ"), (EQUITY_RULE, "MSFT")])
+async def test_reference_cards_keep_old_receipts_and_hide_private_execution(rule, symbol):
+    trade = _trade(
+        symbol=symbol,
+        contract=f"{symbol} 12/17 640C",
+        entry_rule=rule,
+        plan=dict(qty=2, remaining=2, basis=3.37, sl=2.69),
+        account_ref="private-account",
+        average_fill_price=3.1234,
+        broker_order_id="private-order",
+    )
+    book = dict(delivery="channels", trades=[trade], receipts={"entry0": 42})
+    cards = [
+        trend_trade_card(trade),
+        tracking_card(DAY, {"trend": book}, {}, DUE, {}),
+    ]
+    for action in ("ADD", "TP1", "TP2"):
+        event = dict(
+            action=action,
+            at=(DUE + timedelta(minutes=1)).isoformat(),
+            price=3.50,
+            qty=1,
+            remaining=1,
+            basis=3.435,
+            sl=3.10,
+        )
+        cards.append(plan_card(trade, event, trend=True, shared=False))
+    trade.update(reason="TIME", exit_at=(DUE + timedelta(minutes=15)).isoformat(), exit=3.70)
+    cards.append(trend_trade_card(trade, closed=True))
+    assert all("行情参考价与策略计划数量均不代表实际成交" in c.footer.text for c in cards)
+    daily = trend_daily_card(DAY, book)
+    assert "参考价涨跌不代表实际成交或收益" in daily.footer.text
+    assert "$3.37 → $3.70" in daily.fields[0].value
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.guild = SimpleNamespace(me=SimpleNamespace(id=10))
+    for card in [*cards, daily]:
+        rendered = str(card.to_dict())
+        assert all(
+            label not in rendered
+            for label in (
+                "未向券商",
+                "private-account",
+                "private-order",
+                "3.1234",
+                "成交均价",
+            )
+        )
+        historical = card.copy().set_footer(text="AXIS · 旧版提示")
+        channel.history.return_value.__aiter__.return_value = [
+            SimpleNamespace(id=42, author=channel.guild.me, embeds=[historical])
+        ]
+        assert (await find_delivery(channel, card)).id == 42
 
 
 def test_signal_context_is_preserved_without_repeating_the_volume_ratio():

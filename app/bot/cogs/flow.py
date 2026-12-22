@@ -135,6 +135,7 @@ class FlowCog(commands.Cog):
         opening_enabled: bool = False,
         etf_enabled: bool = False,
         multi_only: bool = False,
+        early_entry: bool = False,
         personal_flow: FlowExecution | None = None,
         reference_equity_usd: Decimal | None = None,
     ):
@@ -156,6 +157,7 @@ class FlowCog(commands.Cog):
         self.etf_enabled = etf_enabled and trend_enabled
         # An explicit release choice. No leaderboard or model can change this.
         self.multi_only = multi_only
+        self.early_entry = early_entry and self.etf_enabled
         self.personal_flow = personal_flow
         self._cut: datetime | None = None
         self._opening: dict[str, dict] = {}
@@ -193,7 +195,8 @@ class FlowCog(commands.Cog):
         if self.multi_only:
             logger.info(
                 "event=flow_front_policy primary=%s auto_switch=false",
-                "multi_531" if self.etf_enabled else "disabled",
+                ("warning_v2" if self.early_entry else "multi_531")
+                if self.etf_enabled else "disabled",
             )
         logger.info("event=flow_alerts_started mode=quotes_only strategy=%s", ACTIVE.key)
 
@@ -445,6 +448,7 @@ class FlowCog(commands.Cog):
                         now,
                         close,
                         live=True,
+                        early_entry=self.early_entry,
                         opening=snapshots,
                         started=started,
                     )
@@ -884,7 +888,10 @@ class FlowCog(commands.Cog):
                         if confirmed:
                             elapsed = monotonic() - started if started is not None else 0
                             if now + timedelta(seconds=elapsed) >= deadline:
-                                trade["missed_entry"] = True
+                                if personal and await self.personal_flow.has_live_entry(trade):
+                                    sent[marker] = "undelivered"
+                                else:
+                                    trade["missed_entry"] = True
                                 continue
                         if personal:
                             await self._before_flow_card(guild, trade, "ENTRY")

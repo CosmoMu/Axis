@@ -27,6 +27,7 @@ from app.services.flow_weighted import (
 log = logging.getLogger(__name__)
 SYMBOLS = LIVE_ETFS
 MINUTE = timedelta(minutes=1)
+WARNING_TIMING = "warning_v2"
 
 
 def marker(item: dict) -> str:
@@ -141,8 +142,9 @@ def confirmation(item: dict, rows: list[Bar]) -> Signal | None:
 async def _sample(item: dict, feed: PollQuotes, now: datetime) -> None:
     minute = now.replace(second=0, microsecond=0)
     samples = item.setdefault("samples", {})
+    origin = item["ts"] if item.get("entry_timing") == WARNING_TIMING else item["due"]
     for delay in (5, 15):
-        at = datetime.fromisoformat(item["due"]) + delay * MINUTE
+        at = datetime.fromisoformat(origin) + delay * MINUTE
         key = str(delay)
         if key in samples or minute < at:
             continue
@@ -198,7 +200,16 @@ async def _resolve(item, rows, feed, targets, now, close, state, opening):
     bar = rows[-1]
     item.update(close=bar.close, resolved_at=bar.ts.isoformat())
     d = 1 if item["side"] == "CALL" else -1
-    signal = confirmation(item, rows)
+    early = item.get("entry_timing") == WARNING_TIMING
+    if early:
+        # Only the warning just produced from this closed prefix can take this route.
+        # Keep the original due time for the separate post-close comparison.
+        if not item.get("live") or bar.ts != datetime.fromisoformat(item["ts"]):
+            item["status"] = "expired"
+            return
+        signal = _signal(rows, d)
+    else:
+        signal = confirmation(item, rows)
     if signal is None:
         item["status"] = "failed"
         return
@@ -220,11 +231,12 @@ async def _resolve(item, rows, feed, targets, now, close, state, opening):
             return
         warning_at = datetime.fromisoformat(item["ts"])
         direction = "上破" if d > 0 else "下破"
+        timing = "1 分钟放量触发" if early else "3 分钟收盘确认"
         signal = replace(
             signal,
             reason=(
                 f"{warning_at:%H:%M} 放量{direction} ${item['level']:,.2f} · {item['score']} 分\n"
-                f"15 分钟偏向 · {item['bias15']} · 5 分钟方向延续 · 3 分钟收盘确认"
+                f"15 分钟偏向 · {item['bias15']} · 5 分钟方向延续 · {timing}"
             ),
         )
         context = entry_context(symbol, signal.direction, signal.ts, opening)
@@ -235,11 +247,32 @@ async def _resolve(item, rows, feed, targets, now, close, state, opening):
             breakout_level=item["level"],
             breakout_score=item["score"],
         )
+        if early:
+            trade["entry_timing"] = WARNING_TIMING
         trades = state["trend"]["trades"]
         item.update(status="sending", entry_index=len(trades), option=reference(quote, targets))
         trades.append(trade)
     except Exception as exc:
+        if early:
+            item["skip_reason"] = "timeout" if isinstance(exc, TimeoutError) else "screen_error"
         log.warning("event=flow_etf_screen_failed error_type=%s", type(exc).__name__)
+
+
+async def _screen(item, rows, feed, targets, now, close, state, opening, screen_until):
+    # Keep the old ETF confirmation path intact. All immediate entries and deferred
+    # stock entries share a bounded screening window so later cards cannot go stale.
+    if item["symbol"] in SYMBOLS and item.get("entry_timing") != WARNING_TIMING:
+        await _resolve(item, rows, feed, targets, now, close, state, opening)
+        return
+    remaining = screen_until - monotonic()
+    if remaining > 0:
+        try:
+            async with asyncio.timeout(remaining):
+                await _resolve(item, rows, feed, targets, now, close, state, opening)
+            return
+        except TimeoutError:
+            pass
+    item.update(status="expired", resolved_at=rows[-1].ts.isoformat())
 
 
 async def advance_etf(
@@ -251,10 +284,11 @@ async def advance_etf(
     close: datetime,
     *,
     live: bool = False,
+    early_entry: bool = False,
     opening: dict | None = None,
     started: float | None = None,
 ) -> None:
-    """Validate on a closed-bar prefix. Only a delivered live warning can start a plan."""
+    """Screen a fresh warning immediately or finish a previously queued confirmation."""
     minute = now.replace(second=0, microsecond=0)
     # All stocks may confirm on the same boundary. Protect already-priced
     # entries from a queue of slow option chains sharing one OpenD connection.
@@ -273,6 +307,8 @@ async def advance_etf(
             return
         watch.setdefault("live_since", minute.isoformat())
         watch.setdefault("equity_since", minute.isoformat())
+        if early_entry:
+            watch.setdefault("warning_since", minute.isoformat())
     receipts = state.get("receipts", {})
     active = {
         t["symbol"]
@@ -295,8 +331,13 @@ async def advance_etf(
         fresh = rows and rows[-1].ts == minute and now.second < 26 and minute < close
         if current and current["status"] == "pending":
             due = datetime.fromisoformat(current["due"])
-            if bool(current.get("live")) != live:
-                # A previously observational alert cannot silently become an entry.
+            if live and early_entry:
+                # Switching the entry clock may retire old warnings, never backfill them.
+                current.update(
+                    status="expired", resolved_at=minute.isoformat(), skip_reason="timing_changed"
+                )
+            elif current.get("entry_timing") == WARNING_TIMING or bool(current.get("live")) != live:
+                # Never promote a stale immediate entry or a previous observation.
                 current.update(status="expired", resolved_at=minute.isoformat())
             elif symbol in active:
                 current.update(
@@ -307,18 +348,9 @@ async def advance_etf(
             elif minute == due and fresh:
                 receipt = receipts.get(marker(current))
                 if type(receipt) is int and receipt > 0:
-                    if symbol in SYMBOLS:
-                        await _resolve(current, rows, feed, targets, now, close, state, opening)
-                        continue
-                    remaining = screen_until - monotonic()
-                    if remaining <= 0:
-                        current.update(status="expired", resolved_at=minute.isoformat())
-                        continue
-                    try:
-                        async with asyncio.timeout(remaining):
-                            await _resolve(current, rows, feed, targets, now, close, state, opening)
-                    except TimeoutError:
-                        current.update(status="expired", resolved_at=minute.isoformat())
+                    await _screen(
+                        current, rows, feed, targets, now, close, state, opening, screen_until
+                    )
                 else:
                     current.update(status="expired", resolved_at=minute.isoformat())
             continue
@@ -333,6 +365,9 @@ async def advance_etf(
                     continue
                 item["live"] = True
             events.append(item)
+            if live and early_entry:
+                item["entry_timing"] = WARNING_TIMING
+                await _screen(item, rows, feed, targets, now, close, state, opening, screen_until)
     if not live:
         await sample_delivered(state, feed, now)
 

@@ -452,6 +452,26 @@ async def test_contract_cash_capacity_no_margin_no_writes(setup_adapter, maximum
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["please unlock trade", "交易未解锁", "交易已鎖定"])
+async def test_broker_trade_lock_does_not_leak_error(setup_adapter, reason):
+    broker, ctx = setup_adapter(real=True)
+    broker._sdk()["OrderType"] = SimpleNamespace(NORMAL="NORMAL")
+    broker._sdk()["TrdSide"] = SimpleNamespace(SELL="SELL")
+    broker.execution_mode = PersonalExecutionMode.LIVE
+    broker.live_write_validated = True
+    ctx.place_order.return_value = (-1, reason + " private details")
+    with pytest.raises(PersonalBrokerError, match="^FLOW_BROKER_LOCKED$"):
+        await broker.place_limit_order(
+            contract_code=ORDER["code"],
+            side="SELL",
+            quantity=1,
+            limit_price=Decimal("1.06"),
+            purpose="FLOW_EXIT",
+            idempotency_key="offline",
+        )
+
+
+@pytest.mark.asyncio
 async def test_broker_insufficient_funds_response_not_leaked(setup_adapter):
     broker, ctx = setup_adapter(real=True)
     broker._sdk()["OrderType"] = SimpleNamespace(NORMAL="NORMAL")

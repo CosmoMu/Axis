@@ -146,6 +146,7 @@ class AxisBot(commands.Bot):
                 opening_enabled=True,
                 etf_enabled=settings.flow_trend_enabled,
                 multi_only=True,
+                early_entry=True,
                 personal_flow=(
                     FlowExecution(personal_execution_service)
                     if personal_execution_service is not None and settings.personal_flow_enabled

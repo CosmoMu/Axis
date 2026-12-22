@@ -59,7 +59,8 @@ def entry(symbol="SPY"):
         ),
         plan=start_plan(1.0, targets=premium_targets(D(1000)), policy=PRIMARY),
         rvol=1.9,
-        etf_trigger=(NOW - timedelta(minutes=2)).isoformat(),
+        etf_trigger=NOW.replace(second=0).isoformat(),
+        entry_timing="warning_v2",
         breakout_level=726,
     )
 
@@ -76,6 +77,7 @@ async def desk(tmp_path, monkeypatch):
     for module in (fe, pe):
         monkeypatch.setattr(module, "utc_now", lambda: clock[0])
     b = AsyncMock()
+    b.live_write_validated = True
     b.execution_mode = Mode.DRY_RUN
     b.environment = Env.REAL
     b.read_account.side_effect = lambda: BrokerAccount("masked", D(2000), D(700), D(650), clock[0])
@@ -95,6 +97,7 @@ async def desk(tmp_path, monkeypatch):
             broker_environment=b.environment,
             policy=PersonalExecutionPolicy(),
             production_start_date=date(2026, 1, 1),
+            flow_only=b.execution_mode is Mode.LIVE,
         )
         return fe.FlowExecution(svc)
 
@@ -182,15 +185,41 @@ async def offline_armed(desk):
     desk.b.execution_mode = Mode.LIVE
     bridge = desk.make()
     svc = bridge.service
+    async with desk.db.session() as s:
+        (await s.get(GuildConfig, 1)).moomoo_panel_message_id = 71
+        await s.commit()
+    desk.clock[0] -= timedelta(seconds=10)
     await svc.reconcile()
-    for flag in (
-        "pause_new_entries",
-        "pause_auto_management",
-        "auto_follow_enabled",
-        "auto_risk_management_enabled",
-    ):
-        await svc.update_toggle(flag, actor_user_id=2)
+    assert await fe.start_live_flow(svc, actor_user_id=2, panel_id=71, private_access=lambda: None)
+    desk.clock[0] += timedelta(seconds=10)
     return bridge
+
+
+@pytest.mark.asyncio
+async def test_old_confirmation_cannot_start_live_entry(desk):
+    bridge = await offline_armed(desk)
+    for payload in (
+        dict(entry(), entry_timing="delayed"),
+        dict(entry(), etf_trigger=(NOW - timedelta(minutes=3)).isoformat()),
+    ):
+        with pytest.raises(pe.PersonalExecutionError, match="FLOW_INELIGIBLE"):
+            await prepare(bridge, payload)
+    desk.b.place_limit_order.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked_at", [1, 2])
+async def test_loss_lock_before_reservation_and_before_submission(desk, monkeypatch, blocked_at):
+    bridge = await offline_armed(desk)
+    allow = SimpleNamespace(blocked=False, reason=None)
+    block = SimpleNamespace(blocked=True, reason="FLOW_DAILY_LOSS_LIMIT")
+    monkeypatch.setattr(
+        fe, "daily_loss_guard", AsyncMock(side_effect=[allow] * (blocked_at - 1) + [block])
+    )
+    with pytest.raises(pe.PersonalExecutionError, match="FLOW_DAILY_LOSS_LIMIT"):
+        await prepare(bridge, entry())
+    desk.b.place_limit_order.assert_not_awaited()
+    assert not await bridge.has_live_entry(entry())
 
 
 @pytest.mark.asyncio
@@ -208,7 +237,7 @@ async def test_unknown_ack_reserved_without_retry(desk):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fast", [True, False])
-async def test_offline_531_ack_without_fill_then_exact_fills_add_tp_and_exit(desk, fast):
+async def test_offline_ack_without_fill_then_exact_fills_add_tp_and_exit(desk, fast, monkeypatch):
     bridge = await offline_armed(desk)
     b = desk.b
     t = entry()
@@ -229,6 +258,13 @@ async def test_offline_531_ack_without_fill_then_exact_fills_add_tp_and_exit(des
         b.read_quote.side_effect = None
         b.read_quote.return_value = PersonalQuote(CODE, D(bid), D(ask), D(ask), now)
         if action == "EXIT":
+            monkeypatch.setattr(
+                fe,
+                "daily_loss_guard",
+                AsyncMock(return_value=SimpleNamespace(
+                    blocked=True, reason="FLOW_DAILY_LOSS_LIMIT"
+                )),
+            )
             t.update(reason="TRAIL_SL", exit_at=now.isoformat(), exit=float(bid))
         elif action != "ENTRY":
             t["plan"]["events"].append(
@@ -286,8 +322,16 @@ async def test_offline_531_ack_without_fill_then_exact_fills_add_tp_and_exit(des
 
 
 @pytest.mark.asyncio
-async def test_publication_hook_runs_before_discord_and_keeps_private_data_out(desk, monkeypatch):
+@pytest.mark.parametrize("live", [False, True])
+async def test_publication_hook_runs_before_discord_and_keeps_private_data_out(
+    desk, monkeypatch, live
+):
     t = entry()
+    if live:
+        await offline_armed(desk)
+        desk.b.place_limit_order.return_value = BrokerOrderAck(
+            "private-order-id", "SUBMITTED", desk.clock[0]
+        )
     async with desk.db.session() as s:
         s.add(
             FlowSession(
@@ -309,7 +353,10 @@ async def test_publication_hook_runs_before_discord_and_keeps_private_data_out(d
     async def deliver(channel, card, **kwargs):
         async with desk.db.session() as s:
             order = await s.scalar(select(PersonalOrder))
-            assert order.status == "DRY_RUN_VALIDATED"
+            assert order.status == ("SUBMITTED" if live else "DRY_RUN_VALIDATED")
+            assert order.filled_quantity == 0 and order.average_fill_price is None
+        assert "private-order-id" not in str(card.to_dict())
+        assert "参考价" in card.footer.text
         assert "masked" not in str(card.to_dict()) and "FLOW_ENTRY" not in str(card.to_dict())
         calls.append(card.title)
         return SimpleNamespace(id=71)
@@ -326,7 +373,97 @@ async def test_publication_hook_runs_before_discord_and_keeps_private_data_out(d
         )
         await cog.publish(NOW.date(), {}, NOW, dashboard=False)
     assert len(calls) == 1
+    assert desk.b.place_limit_order.await_count == int(live)
+
+
+@pytest.mark.asyncio
+async def test_live_start_only_by_owner_on_current_panel_after_reset(desk):
+    from app.bot.personal_execution_cards import personal_control_embed
+    from app.bot.views.personal_execution_views import PersonalExecutionControlView
+
+    async with desk.db.session() as s:
+        (await s.get(GuildConfig, 1)).moomoo_panel_message_id = 71
+        await s.commit()
+    for name in ("auto_follow_enabled", "auto_risk_management_enabled"):
+        await desk.bridge.service.update_toggle(name, actor_user_id=2)
+    desk.b.execution_mode = Mode.LIVE
+    bridge = desk.make()
+    svc = bridge.service
+    await svc.reconcile()
+    status = await svc.status()
+    assert status.pause_new_entries and status.pause_auto_management
+    assert not status.auto_follow_enabled and not status.auto_risk_management_enabled
+    assert "待本人启动" in personal_control_embed(status).description
+    view = PersonalExecutionControlView(SimpleNamespace(service=svc))
+    view.sync_start_button(status)
+    assert not view.start_button.disabled
+    assert view.is_persistent() and len(view.to_components()) == 5
+    with pytest.raises(pe.PersonalExecutionError, match="FLOW_START_REQUIRED"):
+        await svc.update_toggle("auto_follow_enabled", actor_user_id=2)
+    with pytest.raises(pe.PersonalExecutionError, match="FLOW_PAUSED"):
+        await prepare(bridge, entry())
+    for user, panel, reason in ((3, 71, "OWNER_ONLY"), (2, 70, "STALE_PANEL")):
+        with pytest.raises(pe.PersonalExecutionError, match=reason):
+            await fe.start_live_flow(
+                svc, actor_user_id=user, panel_id=panel, private_access=lambda: None
+            )
+    opts = dict(actor_user_id=2, panel_id=71, private_access=lambda: None)
+    with pytest.raises(PermissionError):
+        await fe.start_live_flow(
+            svc, **{**opts, "private_access": MagicMock(side_effect=[None, PermissionError])}
+        )
+    assert not (await svc.status()).flow_live_started_at
+    desk.b.read_orders.return_value = (SimpleNamespace(status="SUBMITTED"),)
+    with pytest.raises(pe.PersonalExecutionError, match="FLOW_OPEN_ORDER"):
+        await fe.start_live_flow(svc, **opts)
+    desk.b.read_orders.return_value = ()
+    desk.b.live_write_validated = False
+    with pytest.raises(pe.PersonalExecutionError, match="FLOW_NOT_ARMED"):
+        await fe.start_live_flow(svc, **opts)
+    desk.b.live_write_validated = True
+    assert await fe.start_live_flow(svc, **opts)
+    assert not await fe.start_live_flow(svc, **opts)
+    status = await desk.make().service.status()
+    assert status.flow_live_started_at and status.auto_follow_enabled
+    assert status.auto_risk_management_enabled and not status.pause_new_entries
+    assert not status.pause_auto_management
+    view.sync_start_button(status)
+    assert view.start_button.disabled
+    with pytest.raises(pe.PersonalExecutionError, match="FLOW_BEFORE_START"):
+        await prepare(bridge, entry())
+    await svc.update_toggle("pause_new_entries", actor_user_id=2)
+    with pytest.raises(pe.PersonalExecutionError, match="FLOW_CONTROLS_CHANGED"):
+        await fe.start_live_flow(svc, **opts)
+    assert (await svc.status()).pause_new_entries
+    desk.b.execution_mode = Mode.DRY_RUN
+    await desk.make().service.reconcile()
+    desk.b.execution_mode = Mode.LIVE
+    await svc.reconcile()
+    assert not (await svc.status()).flow_live_started_at
     desk.b.place_limit_order.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["manual", "pending", "privacy", "locked"])
+async def test_live_preflight_fails_without_duplicate_or_stranded_reservation(desk, change):
+    bridge = await offline_armed(desk)
+    acl = MagicMock()
+    if change == "manual":
+        desk.b.read_positions.side_effect = [(), (BrokerPosition(CODE, 1, 1, D(1), D(1), None),)]
+    elif change == "pending":
+        desk.b.read_orders.side_effect = [(), (SimpleNamespace(status="PENDING"),)]
+    elif change == "privacy":
+        acl.side_effect = [None, None, PermissionError]
+    else:
+        desk.b.place_limit_order.side_effect = PersonalBrokerError("FLOW_BROKER_LOCKED")
+    with pytest.raises((pe.PersonalExecutionError, PersonalBrokerError, PermissionError)):
+        await bridge.prepare(entry(), "ENTRY", private_access=acl)
+    async with desk.db.session() as session:
+        order = (await session.scalars(select(PersonalOrder))).one()
+        assert order.status == "FAILED" and not order.broker_order_id and order.terminal_at
+    assert not await bridge.has_live_entry(entry())
+    assert await prepare(bridge, entry()) == "IDEMPOTENT_REUSE"
+    assert desk.b.place_limit_order.await_count == int(change == "locked")
 
 
 def test_paper_tool_and_live_mirror_locks(tmp_path, monkeypatch):
@@ -599,24 +736,46 @@ async def test_strategy_slot_tracks_fills_separately_from_unrelated_holdings(des
         order = (await s.scalars(select(PersonalOrder))).one()
         order.status = "FILLED"
         order.filled_quantity = 2
-        s.add(
-            PersonalOrder(
-                guild_id=1,
-                account_ref=order.account_ref,
-                contract_key=order.contract_key,
-                broker_contract_code=CODE,
-                purpose="FLOW_EXIT",
-                side="SELL",
-                execution_mode=order.execution_mode,
-                broker_environment=order.broker_environment,
-                idempotency_key="other-key",
-                quantity=2,
-                filled_quantity=2 if closed else 1,
-                limit_price=D(1),
-                status="FILLED" if closed else "CANCELLED",
-                axis_owned=True,
-            )
+        order.average_fill_price = D(1)
+        order.created_at = desk.clock[0]
+        exit_order = PersonalOrder(
+            guild_id=1,
+            account_ref=order.account_ref,
+            contract_key=order.contract_key,
+            broker_contract_code=CODE,
+            purpose="FLOW_EXIT",
+            side="SELL",
+            execution_mode=order.execution_mode,
+            broker_environment=order.broker_environment,
+            idempotency_key="other-key",
+            broker_order_id="exit-id",
+            average_fill_price=D(1),
+            created_at=desk.clock[0],
+            quantity=2,
+            filled_quantity=2 if closed else 1,
+            limit_price=D(1),
+            status="FILLED" if closed else "CANCELLED",
+            axis_owned=True,
         )
+        s.add(exit_order)
+        await s.flush()
+        for leg in (order, exit_order):
+            s.add(
+                PersonalFill(
+                    guild_id=1,
+                    personal_order_id=leg.id,
+                    account_ref=leg.account_ref,
+                    broker_fill_id=f"fill-{leg.side}",
+                    contract_key=CODE,
+                    side=leg.side,
+                    quantity=leg.filled_quantity,
+                    fill_price=D(1),
+                    cash_amount=100 * leg.filled_quantity,
+                    execution_source="AXIS",
+                    executed_at=desk.clock[0],
+                )
+            )
+            desk.clock[0] += timedelta(seconds=1)
         await s.commit()
     b.place_limit_order.return_value = BrokerOrderAck("oid2", "SUBMITTED", desk.clock[0])
     b.read_positions.return_value = (BrokerPosition("US.AAPL", 1, 1, D(1), D(1), None),)

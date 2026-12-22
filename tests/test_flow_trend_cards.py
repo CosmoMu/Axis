@@ -408,7 +408,7 @@ def test_trend_close_only_includes_delivered_priced_entries_and_never_shadow():
     assert "386/389" in card.fields[-1].value and "行情不完整 3 分钟" in card.fields[-1].value
     assert "未投递入场 3 笔 · 未定价 8 笔" in card.fields[-1].value
     assert "报价缺失或失效 2" in card.fields[-1].value
-    assert "未向券商下单" in card.footer.text
+    assert "期权参考价涨跌不代表实际成交或收益" in card.footer.text
     text = str(card.to_dict())
     assert all(trade["contract"] not in text for trade in trades[3:])
     assert all(term not in text for term in ("SHADOW", "999", "模拟", "盈亏", "费用", "胜率", "张"))

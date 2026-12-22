@@ -12,11 +12,13 @@ from pathlib import Path
 from app.config import Settings
 from app.db.session import Database
 from app.services.flow import EQUITY_RULE, ETF_RULE, LIVE_ETFS, comparison_legs
+from app.services.flow_etf import WARNING_TIMING
 from app.services.flow_etf_review import _summary
 from app.services.flow_plan import POLICIES
 from app.services.flow_universe import valid_root
 from app.services.trading_calendar import ET, TradingCalendarService
 from scripts.flow_option_comparison import GUILD_ID, LABELS, read_sessions
+from scripts.flow_warning_audit import audit, filtered_pairs
 
 WINDOW = 20
 MIN_DAYS = 5
@@ -24,14 +26,28 @@ MIN_TRADES = 10
 ENTRY = {"first_shadow": "开盘首破", "trend_shadow": "区间突破动量"}
 
 
+def _timing(state):
+    return WARNING_TIMING if state.get("etf_watch", {}).get("warning_since") else "confirmation"
+
+
 def _eligible(day, state):
     trend = state.get("trend", {})
     watch = state.get("etf_watch", {})
     enabled = watch.get("equity_since")
+    first = datetime(day.year, day.month, day.day, 9, 51, tzinfo=ET)
+    warning_since = watch.get("warning_since")
+    if warning_since and datetime.fromisoformat(warning_since).astimezone(ET) > first:
+        return False
+    # Never combine a cutover session with either full-day cohort.
+    if any(
+        (trade.get("entry_timing") == WARNING_TIMING) != bool(warning_since)
+        for trade in trend.get("trades", [])
+        if trade.get("entry_rule") in (ETF_RULE, EQUITY_RULE) and not trade.get("etf_shadow")
+    ):
+        return False
     return bool(
         enabled
-        and datetime.fromisoformat(enabled).astimezone(ET)
-        <= datetime(day.year, day.month, day.day, 9, 51, tzinfo=ET)
+        and datetime.fromisoformat(enabled).astimezone(ET) <= first
         and state.get("finished")
         and trend.get("finished")
         and trend.get("delivery") == "channels"
@@ -91,7 +107,11 @@ def _compare(pairs):
     # profitable exit or treat a lost quote as a flat day.
     front, control = [], []
     days = omitted = 0
-    for current, alternative in pairs:
+    for pair in pairs:
+        if pair is None:
+            omitted += 1
+            continue
+        current, alternative = pair
         if any(_summary(rows)["settled"] != len(rows) for rows in (current, alternative)):
             omitted += 1
             continue
@@ -109,11 +129,16 @@ def _compare(pairs):
     return dict(days=days, omitted=omitted, front=a, control=b, ahead=ahead)
 
 
-def compare(rows):
-    days = [(d, s) for d, s in rows[-WINDOW:] if _eligible(d, s)]
+def compare(rows, *, features=None):
+    timing = _timing(rows[-1][1]) if rows else None
+    days = [(d, s) for d, s in rows[-WINDOW:] if _timing(s) == timing and _eligible(d, s)]
     comparisons = {}
     for group, rule in (("SPY+QQQ", ETF_RULE), ("个股", EQUITY_RULE)):
         ledgers = [_collect(s, rule) for _, s in days]
+        # Legacy quality features use the later confirmation close.
+        if features is not None and timing != WARNING_TIMING:
+            for label, pairs in filtered_pairs(days, ledgers, features):
+                comparisons[f"{group} / 入场过滤 / {label}"] = _compare(pairs)
         for key, label in ENTRY.items():
             comparisons[f"{group} / 入场 / {label}"] = _compare(
                 [(live, shadow[key]) for live, shadow in ledgers]
@@ -130,6 +155,7 @@ def compare(rows):
         if (item := s.get("spy_lotto", {})).get("shadow") and item.get("entry")
     ]
     return dict(
+        entry_timing=timing,
         sessions=[str(day) for day, _ in days],
         leads={key: record for key, record in comparisons.items() if record["ahead"]},
         comparisons=comparisons,
@@ -152,16 +178,29 @@ async def run(runtime, now):
     finally:
         await db.dispose()
     if not rows or rows[-1][0] != day or not _eligible(*rows[-1]):
-        return {"status": "incomplete_or_prelaunch", "session": str(day)}
-    current = compare(rows)
+        result = {"status": "incomplete_or_prelaunch", "session": str(day), "auto_switch": False}
+        if rows and rows[-1][0] == day and _timing(rows[-1][1]) == WARNING_TIMING and runtime:
+            result["warning_audit"] = audit(runtime, rows[-1:])[0]
+        return result
     prior = rows[:-1]
     while prior and not _eligible(*prior[-1]):
         prior.pop()
-    previous = compare(prior)
+    window = rows[-WINDOW:]
+    observations, features = (None, None)
+    if runtime is not None:
+        observations, features = audit(runtime, window)
+        covered = {day for day, _ in window}
+        extra = [(d, s) for d, s in prior[-WINDOW:] if d not in covered]
+        if extra:
+            features.update(audit(runtime, extra)[1])
+    current = compare(rows, features=features)
+    current["warning_audit"] = observations
+    previous = compare(prior, features=features)
+    prior_leads = previous["leads"] if current["entry_timing"] == previous["entry_timing"] else {}
     current.update(
         session=str(day),
         status="ready",
-        new_leads={k: v for k, v in current["leads"].items() if k not in previous["leads"]},
+        new_leads={k: v for k, v in current["leads"].items() if k not in prior_leads},
     )
     return current
 

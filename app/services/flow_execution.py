@@ -14,16 +14,23 @@ from decimal import ROUND_DOWN, Decimal
 from sqlalchemy import case, func, select
 
 from app.db.models import (
+    GuildConfig,
     PersonalExecutionEvent,
     PersonalExecutionSetting,
     PersonalOrder,
     PersonalPosition,
     utc_now,
 )
-from app.domain.personal_execution import FlowSizeMode, PersonalExecutionMode
+from app.domain.personal_execution import (
+    FlowSizeMode,
+    PersonalBrokerEnvironment,
+    PersonalExecutionMode,
+    PersonalFollowScope,
+)
 from app.integrations.flow_quotes import MAX_SNAPSHOT_AGE
 from app.integrations.moomoo_personal_execution import PersonalBrokerError
 from app.services.flow import EQUITY_RULE, ETF_RULE, EXIT_LABELS, LIVE_ETFS
+from app.services.flow_loss_guard import daily_loss_guard
 from app.services.flow_plan import PRIMARY
 from app.services.flow_universe import live_symbols
 from app.services.personal_execution import (
@@ -110,6 +117,109 @@ async def _check_strategy_slot(session, svc, account_ref, chain, *, adding):
         ),
         "FLOW_STRATEGY_POSITION_OPEN",
     )
+
+
+def _check_open_orders(orders, *, contract: str | None = None) -> None:
+    _require(
+        all(
+            o.status in {"FILLED", "CANCELLED", "REJECTED"}
+            for o in orders
+            if contract is None or _same_contract(o.contract_code, contract)
+        ),
+        "FLOW_OPEN_ORDER",
+    )
+
+
+async def _check_losses(session, svc, account_ref):
+    guard = await daily_loss_guard(session, svc, account_ref, utc_now())
+    _require(not guard.blocked, guard.reason or "FLOW_DAILY_LOSS_UNVERIFIED")
+
+
+async def start_live_flow(
+    svc: PersonalExecutionService,
+    *,
+    actor_user_id: int,
+    panel_id: int,
+    private_access: Callable[[], None],
+) -> bool:
+    """Owner action on the current panel. Arm future signals, never place an order here."""
+    _require(actor_user_id and actor_user_id == svc.owner_user_id, "OWNER_ONLY")
+    _require(
+        svc.flow_only
+        and svc.execution_mode is PersonalExecutionMode.LIVE
+        and svc.broker_environment is PersonalBrokerEnvironment.REAL
+        and getattr(svc.broker, "live_write_validated", False) is True,
+        "FLOW_NOT_ARMED",
+    )
+    private_access()
+    account = await svc.broker.read_account()
+    orders = await svc.broker.read_orders()
+    async with svc.database.session() as session:
+        config = await session.get(GuildConfig, svc.guild_id, with_for_update=True)
+        _require(
+            panel_id and config and config.moomoo_panel_message_id == panel_id,
+            "FLOW_STALE_PANEL",
+        )
+        setting = await session.get(PersonalExecutionSetting, svc.guild_id, with_for_update=True)
+        _require(setting is not None, "FLOW_NOT_RECONCILED")
+        svc._check_account(setting, account)
+        _require(
+            not setting.manual_position_sync_enabled
+            and setting.follow_scope == PersonalFollowScope.OWNER_ONLY.value,
+            "FLOW_NOT_ARMED",
+        )
+        if setting.flow_live_started_at is not None:
+            _require(
+                setting.auto_follow_enabled
+                and setting.auto_risk_management_enabled
+                and not setting.pause_new_entries
+                and not setting.pause_auto_management
+                and setting.updated_by == actor_user_id,
+                "FLOW_CONTROLS_CHANGED",
+            )
+            return False
+        # Never undo a later selective pause or resume management of an existing position.
+        _require(
+            not setting.auto_follow_enabled
+            and not setting.auto_risk_management_enabled
+            and setting.pause_new_entries
+            and setting.pause_auto_management,
+            "FLOW_CONTROLS_CHANGED",
+        )
+        _check_open_orders(orders)
+        _require(
+            not await session.scalar(
+                select(PersonalOrder.id)
+                .where(
+                    *svc._order_scope(account.account_ref),
+                    PersonalOrder.status.in_(ACTIVE_ORDER_STATUSES),
+                )
+                .limit(1)
+            ),
+            "FLOW_PENDING_ORDER",
+        )
+        await _check_strategy_slot(session, svc, account.account_ref, "", adding=False)
+        await _check_losses(session, svc, account.account_ref)
+        now = utc_now()
+        _require(
+            setting.last_reconciled_at
+            and _fresh(now, _utc(setting.last_reconciled_at), 60)
+            and _fresh(now, account.observed_at, svc.policy.max_quote_age_seconds),
+            "FLOW_NOT_RECONCILED",
+        )
+        await svc._event(
+            session,
+            event_key=_hash_key("start-flow", svc.guild_id, account.account_ref, now),
+            event_type="FLOW_LIVE_STARTED",
+            payload={"size": setting.flow_size_mode},
+        )
+        private_access()
+        setting.updated_by = actor_user_id
+        setting.flow_live_started_at = now
+        setting.auto_follow_enabled = setting.auto_risk_management_enabled = True
+        setting.pause_new_entries = setting.pause_auto_management = False
+        await session.commit()
+        return True
 
 
 def _validate(trade: dict, action: str, now: datetime) -> tuple[datetime, Decimal]:
@@ -220,7 +330,7 @@ def _owned_quantity(rows, orders, fills, code, position) -> tuple[int, Decimal]:
     hits = {oid: [] for oid in by_id}
     for f in fills:
         oid = f.broker_order_id
-        if f.contract_code != code and oid not in by_id:
+        if oid not in by_id and not _same_contract(f.contract_code, code):
             continue
         _require(f.executed_at.tzinfo, "FLOW_AMBIGUOUS_FILLS")
         at = _utc(f.executed_at)
@@ -324,31 +434,40 @@ class FlowExecution:
         self.calendar = calendar or TradingCalendarService()
         self._lock = asyncio.Lock()
 
-    async def has_live_entry(self, trade: dict) -> bool:
-        """Don't abandon an owned position if Discord lost the entry receipt."""
+    def _chain(self, account_ref, trade):
         svc = self.service
-        if svc.execution_mode is not PersonalExecutionMode.LIVE:
-            return False
-        setting = await svc.ensure_settings()
-        chain = _hash_key(
+        return _hash_key(
             "flow531",
             svc.guild_id,
-            setting.account_ref,
+            account_ref,
             svc.execution_mode.value,
             svc.broker_environment.value,
             trade["code"],
             _stamp(trade["signal"]["ts"]),
         )
-        async with svc.database.session() as session:
-            return bool(
-                await session.scalar(
-                    select(PersonalOrder.id).where(
-                        *svc._order_scope(setting.account_ref),
-                        PersonalOrder.contract_key == chain,
-                        PersonalOrder.purpose == "FLOW_ENTRY",
-                    )
-                )
+
+    async def _live_entry_id(self, session, trade):
+        svc = self.service
+        if svc.execution_mode is not PersonalExecutionMode.LIVE:
+            return None
+        setting = await session.get(PersonalExecutionSetting, svc.guild_id)
+        if not setting or not setting.account_ref:
+            return None
+        return await session.scalar(
+            select(PersonalOrder.id).where(
+                *svc._order_scope(setting.account_ref),
+                PersonalOrder.contract_key == self._chain(setting.account_ref, trade),
+                PersonalOrder.purpose == "FLOW_ENTRY",
+                (PersonalOrder.status.in_(ACTIVE_ORDER_STATUSES))
+                | (PersonalOrder.filled_quantity > 0),
             )
+        )
+
+    async def has_live_entry(self, trade: dict) -> bool:
+        """Don't abandon an owned position if Discord lost the entry receipt."""
+        svc = self.service
+        async with svc.database.session() as session:
+            return bool(await self._live_entry_id(session, trade))
 
     def _block_key(self, trade, action, *, funds=False):
         svc = self.service
@@ -370,6 +489,7 @@ class FlowExecution:
                 session,
                 event_key=self._block_key(trade, action, funds=funds),
                 event_type="FLOW_FUNDS_FAILED" if funds else "FLOW_CHECK_REQUIRED",
+                order_id=await self._live_entry_id(session, trade) if action == "EXIT" else None,
                 payload={
                     "contract": trade.get("code"),
                     "action": action,
@@ -403,19 +523,17 @@ class FlowExecution:
         code = trade["code"]
         if action == "ENTRY":
             stamp, reference = _validate(trade, action, now)
+            if live:
+                _require(
+                    trade.get("entry_timing") == "warning_v2"
+                    and trade.get("etf_trigger") == trade["signal"]["ts"],
+                    "FLOW_INELIGIBLE",
+                )
         buying = action in {"ENTRY", "ADD"}
         purpose = "FLOW_" + action
         setting = await svc.ensure_settings()
         _require(setting.account_ref, "FLOW_NOT_RECONCILED")
-        chain = _hash_key(
-            "flow531",
-            svc.guild_id,
-            setting.account_ref,
-            svc.execution_mode.value,
-            svc.broker_environment.value,
-            code,
-            _stamp(trade["signal"]["ts"]),
-        )
+        chain = self._chain(setting.account_ref, trade)
         key = _hash_key(chain, purpose)
         async with svc.database.session() as session:
             rows = list(
@@ -448,14 +566,7 @@ class FlowExecution:
         svc._check_account(setting, account)
         orders = await broker.read_orders()
         positions = await broker.read_positions()
-        _require(
-            not any(
-                o.status not in {"FILLED", "CANCELLED", "REJECTED"}
-                for o in orders
-                if buying or o.contract_code == code
-            ),
-            "FLOW_OPEN_ORDER",
-        )
+        _check_open_orders(orders, contract=None if buying else code)
         held, spent = 0, Decimal(0)
         if action == "ENTRY":
             _require(
@@ -465,16 +576,28 @@ class FlowExecution:
         else:
             matched = [p for p in positions if _same_contract(p.contract_code, code)]
             _require(len(matched) == 1, "FLOW_POSITION_UNAVAILABLE")
+            fills = await broker.read_fills()
             if any(row.status in ACTIVE_ORDER_STATUSES for row in rows):
                 # A fast TP/exit can precede the next background reconciliation.
                 # Only reconcile this exact chain, then still require the individual fills.
                 ids = {row.broker_order_id for row in rows}
                 async with svc.database.session() as session:
+                    verified: set[str] = set()
                     await svc._sync_orders(
                         session,
                         account.account_ref,
                         tuple(o for o in orders if o.broker_order_id in ids),
                         utc_now(),
+                        broker_fills=fills,
+                        verified_flow_ids=verified,
+                        complete_snapshot=False,
+                    )
+                    await svc._sync_fills(
+                        session,
+                        account,
+                        tuple(f for f in fills if f.broker_order_id in verified),
+                        manual=False,
+                        verified_flow_ids=verified,
                     )
                     await session.flush()
                     rows = list(
@@ -486,7 +609,7 @@ class FlowExecution:
                         )
                     )
                     await session.commit()
-            held, spent = _owned_quantity(rows, orders, await broker.read_fills(), code, matched[0])
+            held, spent = _owned_quantity(rows, orders, fills, code, matched[0])
         q = await broker.read_quote(code)
         _require(
             q.contract_code == code
@@ -567,6 +690,11 @@ class FlowExecution:
             self._controls(locked, buying, utc_now())
             if action == "ENTRY":
                 _require(locked.flow_size_mode == sizing.value, "FLOW_SIZE_CHANGED_DURING_ENTRY")
+                if live:
+                    _require(
+                        _stamp(trade["signal"]["ts"]) > _utc(locked.flow_live_started_at),
+                        "FLOW_BEFORE_START",
+                    )
             if await session.scalar(
                 select(PersonalOrder.id).where(PersonalOrder.idempotency_key == key)
             ):
@@ -579,6 +707,8 @@ class FlowExecution:
                 pending = pending.where(PersonalOrder.broker_contract_code == code)
             _require(not await session.scalar(pending.limit(1)), "FLOW_PENDING_ORDER")
             if buying:
+                if live:
+                    await _check_losses(session, svc, account.account_ref)
                 await _check_strategy_slot(
                     session, svc, account.account_ref, chain, adding=action == "ADD"
                 )
@@ -632,13 +762,38 @@ class FlowExecution:
 
         # Commit the reservation before any external write. A timeout leaves PENDING
         # for manual reconciliation; never retry an ambiguous broker operation.
+        attempted = False
         try:
+            # A manual trade may have landed while checking depth and reserving the slot.
+            fresh_orders = await broker.read_orders()
+            _check_open_orders(fresh_orders, contract=None if buying else code)
+            inventory = [
+                p for p in await broker.read_positions() if _same_contract(p.contract_code, code)
+            ]
+            if action == "ENTRY":
+                _require(not inventory, "FLOW_CONTRACT_OCCUPIED")
+            else:
+                _require(len(inventory) == 1, "FLOW_POSITION_UNAVAILABLE")
+                _require(
+                    _owned_quantity(
+                        rows, fresh_orders, await broker.read_fills(), code, inventory[0]
+                    )
+                    == (held, spent)
+                    and inventory[0].average_cost == matched[0].average_cost,
+                    "FLOW_POSITION_MISMATCH",
+                )
             async with svc.database.session() as session:
                 locked = await session.get(
                     PersonalExecutionSetting, svc.guild_id, with_for_update=True
                 )
                 svc._check_account(locked, account)
                 self._controls(locked, buying, utc_now())
+                if buying:
+                    await _check_losses(session, svc, account.account_ref)
+                _require(
+                    _utc(locked.flow_live_started_at) == _utc(setting.flow_live_started_at),
+                    "FLOW_CONTROLS_CHANGED",
+                )
                 if action == "ENTRY" and locked.flow_size_mode != sizing.value:
                     # The reservation exists, but we have not yet contacted the broker.
                     saved = await session.get(PersonalOrder, order.id)
@@ -656,6 +811,7 @@ class FlowExecution:
                     and self.calendar.is_market_open(now),
                     "FLOW_STALE_SNAPSHOT",
                 )
+                attempted = True
                 ack = await broker.place_limit_order(
                     contract_code=code,
                     side=order.side,
@@ -673,10 +829,17 @@ class FlowExecution:
                 await session.commit()
                 return "SUBMITTED"
         except Exception as exc:
-            if (
-                buying
-                and isinstance(exc, PersonalBrokerError)
-                and exc.code == "FLOW_BROKER_FUNDS_REJECTED"
+            if not attempted:
+                reason = (
+                    exc.code
+                    if isinstance(exc, (PersonalExecutionError, PersonalBrokerError))
+                    else "FLOW_PREFLIGHT_FAILED"
+                )
+                await svc._mark_order_failed(order.id, reason)
+                raise
+            if isinstance(exc, PersonalBrokerError) and (
+                exc.code == "FLOW_BROKER_LOCKED"
+                or (buying and exc.code == "FLOW_BROKER_FUNDS_REJECTED")
             ):
                 # A definite pre-ack rejection is terminal. Ambiguous writes stay pending.
                 await svc._mark_order_failed(order.id, exc.code)
@@ -690,7 +853,10 @@ class FlowExecution:
         )
         if self.service.execution_mode is PersonalExecutionMode.LIVE:
             _require(
-                setting.auto_risk_management_enabled
+                self.service.flow_only
+                and setting.flow_live_started_at
+                and _utc(setting.flow_live_started_at) <= now
+                and setting.auto_risk_management_enabled
                 and (not buying or setting.auto_follow_enabled)
                 and not setting.manual_position_sync_enabled
                 and setting.updated_by == self.service.owner_user_id

@@ -25,7 +25,7 @@ from app.services.flow_universe import ACTIVE_ETFS, valid_root
 TARGETS = premium_targets(Decimal(1000))
 
 
-def read_polls(path):
+def read_polls(path, *, include_etfs=False):
     day = date.fromisoformat(path.stem)
     bars, polls = defaultdict(dict), defaultdict(dict)
     quotes = defaultdict(lambda: defaultdict(dict))
@@ -37,7 +37,7 @@ def read_polls(path):
         minute = at.replace(second=0, microsecond=0)
         if raw["kind"] == "bars":
             for symbol, chunk in raw["series"].items():
-                if symbol in ACTIVE_ETFS or not valid_root(symbol):
+                if (symbol in ACTIVE_ETFS and not include_etfs) or not valid_root(symbol):
                     continue
                 if "universe" in raw and symbol not in raw["universe"]:
                     continue
@@ -50,7 +50,7 @@ def read_polls(path):
         elif raw["kind"] in ("multi", "candidate", "held", "sample"):
             for book in raw["books"]:
                 q = decode_book(book)
-                if q.symbol in ACTIVE_ETFS or not q.received_at:
+                if (q.symbol in ACTIVE_ETFS and not include_etfs) or not q.received_at:
                     continue
                 quotes[q.symbol, minute][at].setdefault(q.code, q)
     return day, bars, polls, quotes

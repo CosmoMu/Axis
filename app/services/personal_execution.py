@@ -9,7 +9,7 @@ from decimal import ROUND_DOWN, Decimal
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import case, func, or_, select
 
 from app.db.models import (
     PersonalAccountSnapshot,
@@ -51,6 +51,7 @@ from app.integrations.moomoo_personal_execution import (
     PersonalBroker,
     PersonalBrokerError,
 )
+from app.services.flow_loss_guard import daily_loss_guard
 from app.services.paper_reconciliation import PaperReconciler
 
 ET = ZoneInfo("America/New_York")
@@ -106,6 +107,9 @@ class PersonalExecutionStatus:
     error_code: str | None = None
     flow_only: bool = False
     flow_size_mode: str = FlowSizeMode.USD_200.value
+    flow_live_started_at: datetime | None = None
+    daily_losses: int = 0
+    daily_block: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,14 +149,18 @@ def _utc(value: datetime) -> datetime:
     return value.astimezone(UTC) if value.tzinfo else value.replace(tzinfo=UTC)
 
 
-def _matches_order(order: PersonalOrder, remote: BrokerOrder) -> bool:
+def _matches_order(order: PersonalOrder, remote: BrokerOrder, *, recovering: bool = False) -> bool:
     """Broker IDs alone do not prove that this is the AXIS order we submitted."""
     return bool(
-        order.broker_order_id
+        remote.broker_order_id
         and order.idempotency_key
         and remote.updated_at is not None
         and remote.updated_at.tzinfo is not None
-        and order.broker_order_id == remote.broker_order_id
+        and (
+            order.broker_order_id is None
+            if recovering
+            else order.broker_order_id == remote.broker_order_id
+        )
         and order.broker_contract_code == remote.contract_code
         and order.side == remote.side
         and order.quantity == remote.quantity
@@ -167,6 +175,49 @@ def _matches_order(order: PersonalOrder, remote: BrokerOrder) -> bool:
             "REJECTED": remote.filled_quantity == 0,
         }.get(remote.status, False)
     )
+
+
+def _flow_receipts_match(
+    order: PersonalOrder, remote: BrokerOrder, fills: tuple[BrokerFill, ...], now: datetime
+) -> bool:
+    """Validate the cumulative report against individual broker executions."""
+    hits = [f for f in fills if f.broker_order_id == remote.broker_order_id]
+    if not hits and remote.status == "REJECTED" and remote.filled_quantity == 0:
+        # A confirmed rejection moves no inventory. Recovering an unknown ID
+        # additionally requires the broker timestamp to fall in the original session.
+        return remote.average_fill_price in (None, Decimal(0))
+    start = _utc(order.created_at).replace(microsecond=0)
+    if (
+        len({f.broker_fill_id for f in hits}) != len(hits)
+        or remote.updated_at is None
+        or not start <= remote.updated_at <= now
+        or any(
+            not f.broker_fill_id
+            or f.contract_code != order.broker_contract_code
+            or f.side != order.side
+            or type(f.quantity) is not int
+            or f.quantity <= 0
+            or not f.fill_price.is_finite()
+            or f.fill_price <= 0
+            or (
+                f.fill_price > order.limit_price
+                if f.side == "BUY"
+                else f.fill_price < order.limit_price
+            )
+            or not f.executed_at.tzinfo
+            or not start <= f.executed_at <= remote.updated_at
+            for f in hits
+        )
+    ):
+        return False
+    done = sum(f.quantity for f in hits)
+    if done != remote.filled_quantity:
+        return False
+    if not done:
+        return remote.average_fill_price in (None, Decimal(0))
+    avg = remote.average_fill_price
+    total = sum(f.quantity * f.fill_price for f in hits)
+    return avg is not None and avg.is_finite() and abs(avg - total / done) <= Decimal("0.0005")
 
 
 def _entry_matches(
@@ -285,6 +336,7 @@ class PersonalExecutionService:
         async with self.database.session() as session:
             setting = await session.get(PersonalExecutionSetting, self.guild_id)
             if setting is None:
+                live_flow = self.flow_only and self.execution_mode is PersonalExecutionMode.LIVE
                 setting = PersonalExecutionSetting(
                     guild_id=self.guild_id,
                     execution_mode=self.execution_mode.value,
@@ -293,8 +345,8 @@ class PersonalExecutionService:
                     follow_scope=PersonalFollowScope.OWNER_ONLY.value,
                     manual_position_sync_enabled=False,
                     auto_risk_management_enabled=False,
-                    pause_new_entries=False,
-                    pause_auto_management=False,
+                    pause_new_entries=live_flow,
+                    pause_auto_management=live_flow,
                     entry_max_chase_pct=self.policy.entry_max_chase_pct,
                     position_equity_pct=self.policy.position_equity_pct,
                     position_budget_min=self.policy.position_budget_min,
@@ -319,6 +371,8 @@ class PersonalExecutionService:
                 setting.broker_environment = self.broker_environment.value
                 setting.account_ref = None
                 setting.last_reconciled_at = None
+                setting.flow_live_started_at = None
+                setting.updated_by = None
                 setting.auto_follow_enabled = False
                 setting.manual_position_sync_enabled = False
                 setting.auto_risk_management_enabled = False
@@ -346,6 +400,12 @@ class PersonalExecutionService:
             setting = await session.get(PersonalExecutionSetting, self.guild_id)
             if setting is None:
                 raise PersonalExecutionError("PERSONAL_SETTINGS_MISSING")
+            if (
+                self.flow_only
+                and self.execution_mode is PersonalExecutionMode.LIVE
+                and (setting.execution_mode != "LIVE" or setting.flow_live_started_at is None)
+            ):
+                raise PersonalExecutionError("FLOW_START_REQUIRED")
             new_value = not bool(getattr(setting, name))
             setattr(setting, name, new_value)
             setting.updated_by = actor_user_id
@@ -652,8 +712,14 @@ class PersonalExecutionService:
             if len(known_positions) != len(active):
                 raise PersonalExecutionError("PERSONAL_POSITION_AMBIGUOUS")
             broker_positions = {item.contract_code: item for item in positions if item.quantity > 0}
+            verified_flow_ids: set[str] = set()
             entries, flow_contracts = await self._sync_orders(
-                session, account.account_ref, orders, now
+                session,
+                account.account_ref,
+                orders,
+                now,
+                broker_fills=fills if not paper else None,
+                verified_flow_ids=verified_flow_ids,
             )
             for contract_code, broker_position in broker_positions.items():
                 if broker_position.inventory_only:
@@ -744,9 +810,29 @@ class PersonalExecutionService:
                     account,
                     fills,
                     manual=setting.manual_position_sync_enabled and not self.flow_only,
+                    verified_flow_ids=verified_flow_ids,
                 )
+                if self.execution_mode is PersonalExecutionMode.LIVE:
+                    await self._flow_risk_reminders(
+                        session, account.account_ref, positions, now, verified_flow_ids
+                    )
+                    if self.flow_only:
+                        await session.flush()
+                        guard = await daily_loss_guard(session, self, account.account_ref, now)
+                        if guard.reason == "FLOW_DAILY_LOSS_LIMIT":
+                            day = now.astimezone(ET).date()
+                            await self._event(
+                                session,
+                                event_key=_hash_key(
+                                    "daily-loss", self.guild_id, account.account_ref, day
+                                ),
+                                event_type="FLOW_DAILY_STOPPED",
+                                payload={"day": str(day)},
+                            )
             await session.commit()
-        await self._expire_axis_orders(account.account_ref, orders)
+        await self._expire_axis_orders(
+            account.account_ref, orders, verified_flow_ids=verified_flow_ids
+        )
         if setting.auto_risk_management_enabled and not setting.pause_auto_management:
             await self.evaluate_positions()
         # Only the panel may reuse the last *successful* reconciliation.
@@ -797,22 +883,38 @@ class PersonalExecutionService:
             except PersonalBrokerError as exc:
                 error_code = exc.code
         async with self.database.session() as session:
-            active_positions = len(
-                (
-                    await session.scalars(
-                        select(PersonalPosition.id).where(
-                            PersonalPosition.guild_id == self.guild_id,
-                            PersonalPosition.status.in_(ACTIVE_POSITION_STATUSES),
-                        )
-                    )
-                ).all()
+            scope = (PersonalOrder.guild_id == self.guild_id,)
+            guard = None
+            if (
+                self.flow_only
+                and setting.account_ref
+                and self.execution_mode is PersonalExecutionMode.LIVE
+            ):
+                guard = await daily_loss_guard(session, self, setting.account_ref, utc_now())
+            positions = select(PersonalPosition.id).where(
+                PersonalPosition.guild_id == self.guild_id,
+                PersonalPosition.status.in_(ACTIVE_POSITION_STATUSES),
             )
+            if self.flow_only:
+                scope = self._flow_scope(setting)
+                net = func.sum(
+                    case(
+                        (PersonalOrder.side == "BUY", PersonalOrder.filled_quantity),
+                        else_=-PersonalOrder.filled_quantity,
+                    )
+                )
+                positions = (
+                    select(PersonalOrder.contract_key)
+                    .where(*scope)
+                    .group_by(PersonalOrder.contract_key)
+                    .having(net != 0)
+                )
+            active_positions = len((await session.scalars(positions)).all())
             active_orders = len(
                 (
                     await session.scalars(
                         select(PersonalOrder.id).where(
-                            PersonalOrder.guild_id == self.guild_id,
-                            PersonalOrder.status.in_(ACTIVE_ORDER_STATUSES),
+                            *scope, PersonalOrder.status.in_(ACTIVE_ORDER_STATUSES)
                         )
                     )
                 ).all()
@@ -835,6 +937,9 @@ class PersonalExecutionService:
             error_code=error_code,
             flow_only=self.flow_only,
             flow_size_mode=setting.flow_size_mode,
+            flow_live_started_at=setting.flow_live_started_at,
+            daily_losses=guard.streak if guard else 0,
+            daily_block=guard.reason if guard else None,
         )
 
     async def positions(self) -> tuple[PositionView, ...]:
@@ -881,12 +986,21 @@ class PersonalExecutionService:
                 for item in rows
             )
 
+    def _flow_scope(self, setting: PersonalExecutionSetting | None) -> tuple[Any, ...]:
+        return (
+            *self._order_scope(setting.account_ref if setting and setting.account_ref else ""),
+            PersonalOrder.purpose.startswith("FLOW_", autoescape=True),
+        )
+
     async def orders(self) -> tuple[OrderView, ...]:
         async with self.database.session() as session:
+            scope = (PersonalOrder.guild_id == self.guild_id,)
+            if self.flow_only:
+                scope = self._flow_scope(await session.get(PersonalExecutionSetting, self.guild_id))
             rows = (
                 await session.scalars(
                     select(PersonalOrder)
-                    .where(PersonalOrder.guild_id == self.guild_id)
+                    .where(*scope)
                     .order_by(PersonalOrder.created_at.desc())
                     .limit(25)
                 )
@@ -909,16 +1023,24 @@ class PersonalExecutionService:
 
     async def pending_events(self) -> tuple[PersonalExecutionEvent, ...]:
         async with self.database.session() as session:
+            query = select(PersonalExecutionEvent).where(
+                PersonalExecutionEvent.guild_id == self.guild_id,
+                PersonalExecutionEvent.notified_at.is_(None),
+            )
+            if self.flow_only:
+                setting = await session.get(PersonalExecutionSetting, self.guild_id)
+                scoped_orders = select(PersonalOrder.id).where(*self._flow_scope(setting))
+                query = query.where(
+                    or_(
+                        PersonalExecutionEvent.personal_order_id.is_(None),
+                        PersonalExecutionEvent.personal_order_id.in_(scoped_orders),
+                    ),
+                    PersonalExecutionEvent.payload["mode"].as_string() == self.execution_mode.value,
+                )
             return tuple(
                 (
                     await session.scalars(
-                        select(PersonalExecutionEvent)
-                        .where(
-                            PersonalExecutionEvent.guild_id == self.guild_id,
-                            PersonalExecutionEvent.notified_at.is_(None),
-                        )
-                        .order_by(PersonalExecutionEvent.created_at)
-                        .limit(50)
+                        query.order_by(PersonalExecutionEvent.created_at).limit(50)
                     )
                 ).all()
             )
@@ -1492,13 +1614,183 @@ class PersonalExecutionService:
             )
         )
 
+    async def _flow_alert(
+        self,
+        session: Any,
+        order: PersonalOrder,
+        reason: str,
+        now: datetime,
+        *,
+        action: str | None = None,
+    ) -> None:
+        """One private reminder per unresolved order every five minutes, including after restart."""
+        last = await session.scalar(
+            select(PersonalExecutionEvent)
+            .where(
+                PersonalExecutionEvent.guild_id == self.guild_id,
+                PersonalExecutionEvent.personal_order_id == order.id,
+                PersonalExecutionEvent.event_type == "FLOW_CHECK_REQUIRED",
+            )
+            .order_by(PersonalExecutionEvent.created_at.desc())
+            .limit(1)
+        )
+        if last and now - _utc(last.created_at) < timedelta(minutes=5):
+            return
+        await self._event(
+            session,
+            event_key=f"flow-risk:{order.id}:{int(now.timestamp()) // 300}",
+            event_type="FLOW_CHECK_REQUIRED",
+            payload={
+                "contract": order.broker_contract_code,
+                "action": action or order.purpose,
+                "mode": order.execution_mode,
+                "reason": reason,
+            },
+            order_id=order.id,
+        )
+
+    async def _recover_flow_orders(
+        self, session, account_ref, broker_orders, broker_fills, now
+    ) -> None:
+        """Read-only broker recovery. Never resubmit, infer a fill or match by ticker alone."""
+        pending = (
+            await session.scalars(
+                select(PersonalOrder)
+                .where(
+                    *self._order_scope(account_ref),
+                    PersonalOrder.purpose.startswith("FLOW_", autoescape=True),
+                    PersonalOrder.status == "PENDING",
+                    PersonalOrder.broker_order_id.is_(None),
+                    PersonalOrder.terminal_at.is_(None),
+                )
+                .with_for_update()
+            )
+        ).all()
+        for order in pending:
+            start = _utc(order.created_at).replace(microsecond=0)
+            tag = f"AXIS-{order.purpose}-{order.idempotency_key[:12]}"
+            candidates = [o for o in broker_orders if o.remark == tag]
+            reason = "FLOW_ACK_AMBIGUOUS"
+            if not candidates:
+                if now - start < timedelta(seconds=15):
+                    continue
+                reason = "FLOW_ACK_MISSING"
+            elif len(candidates) == 1 and len(order.idempotency_key) >= 12:
+                remote = candidates[0]
+                # The broker tag contains a truncated key. Check for collisions
+                # across all local ledgers bound to this account, not only pending rows.
+                conflict = await session.scalar(
+                    select(PersonalOrder.id)
+                    .where(
+                        PersonalOrder.id != order.id,
+                        PersonalOrder.account_ref == account_ref,
+                        or_(
+                            PersonalOrder.broker_order_id == remote.broker_order_id,
+                            (PersonalOrder.execution_mode == order.execution_mode)
+                            & (PersonalOrder.broker_environment == order.broker_environment)
+                            & (PersonalOrder.purpose == order.purpose)
+                            & PersonalOrder.idempotency_key.startswith(
+                                order.idempotency_key[:12], autoescape=True
+                            ),
+                        ),
+                    )
+                    .limit(1)
+                )
+                if (
+                    not conflict
+                    and _matches_order(order, remote, recovering=True)
+                    and start <= remote.updated_at <= now
+                    and start.astimezone(ET).date() == remote.updated_at.astimezone(ET).date()
+                ):
+                    if _flow_receipts_match(order, remote, broker_fills, now):
+                        order.broker_order_id = remote.broker_order_id
+                        # updated_at is not the original submission time.
+                        order.last_error_code = None
+                        continue
+                    reason = "FLOW_FILL_MISMATCH"
+            await self._flow_alert(session, order, reason, now)
+        await session.flush()
+
+    async def _flow_risk_reminders(self, session, account_ref, positions, now, verified_ids):
+        """Keep unresolved exits visible independently of public card delivery."""
+        held = {p.contract_code for p in positions if p.quantity > 0 and not p.inventory_only}
+        rows = (
+            await session.scalars(
+                select(PersonalOrder)
+                .where(
+                    *self._order_scope(account_ref),
+                    PersonalOrder.purpose.startswith("FLOW_", autoescape=True),
+                    or_(
+                        PersonalOrder.status.in_(ACTIVE_ORDER_STATUSES),
+                        PersonalOrder.broker_contract_code.in_(held),
+                    ),
+                )
+                .order_by(PersonalOrder.created_at.desc())
+            )
+        ).all()
+        net = {}
+        for order in rows:
+            sign = 1 if order.side == "BUY" else -1
+            net[order.contract_key] = net.get(order.contract_key, 0) + sign * order.filled_quantity
+            if (
+                order.status in ACTIVE_ORDER_STATUSES
+                and order.broker_order_id
+                and order.broker_order_id not in verified_ids
+                and now - _utc(order.created_at) >= timedelta(seconds=15)
+            ):
+                await self._flow_alert(session, order, "FLOW_ORDER_UNVERIFIED", now)
+        reminded = set()
+        for order in rows:
+            chain = order.contract_key
+            if chain in reminded or net[chain] <= 0 or order.broker_contract_code not in held:
+                continue
+            if order.side == "SELL":
+                if order.status == "FILLED":
+                    continue
+                reminded.add(chain)
+                if order.status in ACTIVE_ORDER_STATUSES and (
+                    not order.broker_order_id
+                    or now - _utc(order.created_at) < timedelta(seconds=15)
+                ):
+                    continue
+                await self._flow_alert(session, order, "FLOW_EXIT_UNFILLED", now)
+            elif order.purpose == "FLOW_ENTRY":
+                # A rejected EXIT can fail before a sell reservation exists.
+                checks = await session.scalars(
+                    select(PersonalExecutionEvent).where(
+                        PersonalExecutionEvent.guild_id == self.guild_id,
+                        PersonalExecutionEvent.personal_order_id == order.id,
+                        PersonalExecutionEvent.event_type == "FLOW_CHECK_REQUIRED",
+                    )
+                )
+                if any(
+                    e.payload.get("action") == "EXIT"
+                    and e.payload.get("mode") == order.execution_mode
+                    for e in checks
+                ):
+                    await self._flow_alert(session, order, "FLOW_EXIT_UNFILLED", now, action="EXIT")
+
     async def _sync_orders(
         self,
         session: Any,
         account_ref: str,
         broker_orders: tuple[BrokerOrder, ...],
         now: datetime,
+        *,
+        broker_fills: tuple[BrokerFill, ...] | None = None,
+        verified_flow_ids: set[str] | None = None,
+        complete_snapshot: bool = True,
     ) -> tuple[list[PersonalOrder], set[str]]:
+        # A fast pre-exit sync receives only a subset of orders. Never use it
+        # as evidence of uniqueness or absence for missing acknowledgements.
+        if (
+            complete_snapshot
+            and broker_fills is not None
+            and verified_flow_ids is not None
+            and self.execution_mode is PersonalExecutionMode.LIVE
+            and self.broker_environment is PersonalBrokerEnvironment.REAL
+        ):
+            await self._recover_flow_orders(session, account_ref, broker_orders, broker_fills, now)
         # Include terminal orders and orders missing from the current feed. A
         # restart must not reclassify a FLOW holding as a legacy manual entry.
         flow_contracts = set(
@@ -1517,12 +1809,19 @@ class PersonalExecutionService:
                 select(PersonalOrder)
                 .where(
                     *self._order_scope(account_ref),
-                    PersonalOrder.status.in_(ACTIVE_ORDER_STATUSES),
                     PersonalOrder.broker_order_id == broker_order.broker_order_id,
                 )
                 .with_for_update()
             )
             if order is None or not _matches_order(order, broker_order):
+                continue
+            if order.purpose.startswith("FLOW_") and broker_fills is not None:
+                if not _flow_receipts_match(order, broker_order, broker_fills, now):
+                    await self._flow_alert(session, order, "FLOW_FILL_MISMATCH", now)
+                    continue
+                if verified_flow_ids is not None:
+                    verified_flow_ids.add(broker_order.broker_order_id)
+            if order.status not in ACTIVE_ORDER_STATUSES:
                 continue
             if (
                 order.purpose == PersonalOrderPurpose.ENTRY.value
@@ -1561,29 +1860,6 @@ class PersonalExecutionService:
                     order_id=order.id,
                 )
             if (
-                order.purpose.startswith("FLOW_")
-                and order.side == "SELL"
-                and (
-                    order.status in {"REJECTED", "CANCELLED"}
-                    or (
-                        order.status != "FILLED"
-                        and now - _utc(order.created_at) >= timedelta(seconds=15)
-                    )
-                )
-            ):
-                await self._event(
-                    session,
-                    event_key=f"flow-unresolved:{order.id}",
-                    event_type="FLOW_CHECK_REQUIRED",
-                    payload={
-                        "contract": order.broker_contract_code,
-                        "action": order.purpose,
-                        "mode": order.execution_mode,
-                        "reason": "FLOW_EXIT_UNFILLED",
-                    },
-                    order_id=order.id,
-                )
-            if (
                 order.personal_position_id is not None
                 and broker_order.status == PersonalOrderStatus.FILLED.value
             ):
@@ -1601,7 +1877,11 @@ class PersonalExecutionService:
         return entries, flow_contracts
 
     async def _expire_axis_orders(
-        self, account_ref: str, broker_orders: tuple[BrokerOrder, ...]
+        self,
+        account_ref: str,
+        broker_orders: tuple[BrokerOrder, ...],
+        *,
+        verified_flow_ids: set[str] | None = None,
     ) -> None:
         if (
             self.execution_mode is not PersonalExecutionMode.LIVE
@@ -1621,10 +1901,16 @@ class PersonalExecutionService:
                         PersonalOrder.status.in_(("SUBMITTED", "PARTIALLY_FILLED")),
                         PersonalOrder.side == "BUY",
                         PersonalOrder.purpose.in_(
-                            (PersonalOrderPurpose.ENTRY.value, "FLOW_ENTRY", "FLOW_ADD")
+                            ("FLOW_ENTRY", "FLOW_ADD")
+                            if self.flow_only
+                            else (PersonalOrderPurpose.ENTRY.value, "FLOW_ENTRY", "FLOW_ADD")
                         ),
                         PersonalOrder.broker_order_id.is_not(None),
-                        PersonalOrder.submitted_at.is_not(None),
+                        or_(
+                            PersonalOrder.submitted_at.is_not(None),
+                            PersonalOrder.purpose.in_(("FLOW_ENTRY", "FLOW_ADD"))
+                            & PersonalOrder.last_broker_sync_at.is_not(None),
+                        ),
                         PersonalOrder.terminal_at.is_(None),
                         PersonalOrder.last_error_code.is_(None),
                         PersonalOrder.expires_at.is_not(None),
@@ -1638,9 +1924,14 @@ class PersonalExecutionService:
                 if (
                     current is None
                     or not _matches_order(item, current)
+                    or (
+                        item.purpose.startswith("FLOW_")
+                        and current.broker_order_id not in (verified_flow_ids or set())
+                    )
                     or current.status not in {"SUBMITTED", "PARTIALLY_FILLED"}
                     or current.filled_quantity >= item.quantity
-                    or _utc(item.submitted_at).astimezone(ET).date() != now.astimezone(ET).date()
+                    or _utc(item.submitted_at or item.created_at).astimezone(ET).date()
+                    != now.astimezone(ET).date()
                 ):
                     continue
                 setting = await session.get(PersonalExecutionSetting, self.guild_id)
@@ -1660,6 +1951,7 @@ class PersonalExecutionService:
         broker_fills: tuple[Any, ...],
         *,
         manual: bool,
+        verified_flow_ids: set[str],
     ) -> None:
         for fill in broker_fills:
             existing = await session.scalar(
@@ -1680,6 +1972,12 @@ class PersonalExecutionService:
                         PersonalOrder.side == fill.side,
                     )
                 )
+            if (
+                order is not None
+                and order.purpose.startswith("FLOW_")
+                and order.broker_order_id not in verified_flow_ids
+            ):
+                continue
             if order is None and not manual:
                 continue
             position = (
@@ -1777,11 +2075,16 @@ class PersonalExecutionService:
             session.add(
                 PersonalExecutionEvent(
                     guild_id=self.guild_id,
+                    created_at=utc_now(),
                     personal_position_id=position_id,
                     personal_order_id=order_id,
                     event_key=event_key[:160],
                     event_type=event_type,
-                    payload=payload,
+                    payload=(
+                        {"mode": self.execution_mode.value, **payload}
+                        if self.flow_only
+                        else payload
+                    ),
                 )
             )
 

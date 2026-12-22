@@ -90,6 +90,23 @@ def test_lotto_has_separate_one_contract_result():
     assert result["comparisons"][OPENING]["front"]["samples"] == 2
 
 
+def test_warning_v2_restarts_comparison_window_without_hindsight():
+    rows = sessions(6)
+    day, current = rows[-1]
+    current["etf_watch"]["warning_since"] = current["etf_watch"]["equity_since"]
+    for trade in current["trend"]["trades"]:
+        trade["entry_timing"] = "warning_v2"
+    result = watch.compare(rows, features={})
+    assert result["entry_timing"] == "warning_v2" and result["sessions"] == [str(day)]
+    assert not result["leads"] and not result["auto_switch"]
+    assert all("入场过滤" not in k for k in result["comparisons"])
+    current["trend"]["trades"][0].pop("entry_timing")
+    assert not watch.compare(rows)["sessions"]
+    current["trend"]["trades"][0]["entry_timing"] = "warning_v2"
+    current["etf_watch"]["warning_since"] = f"{day}T10:15:00-05:00"
+    assert not watch.compare(rows)["sessions"]
+
+
 @pytest.mark.asyncio
 async def test_comparison_notifies_only_on_transition(monkeypatch):
     rows = sessions()

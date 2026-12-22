@@ -798,6 +798,24 @@ class MoomooPersonalBroker:
             )
             rows = _rows(frame)
             if ret != sdk["RET_OK"] or not rows:
+                if ret != sdk["RET_OK"] and any(
+                    phrase in str(frame).casefold()
+                    for phrase in (
+                        "unlock trade",
+                        "please unlock",
+                        "trading is locked",
+                        "unlock needed",
+                        "解锁交易",
+                        "交易未解锁",
+                        "交易解锁",
+                        "交易已锁定",
+                        "解鎖交易",
+                        "交易未解鎖",
+                        "交易解鎖",
+                        "交易已鎖定",
+                    )
+                ):
+                    raise PersonalBrokerError("FLOW_BROKER_LOCKED")
                 if ret != sdk["RET_OK"] and side == "BUY" and _funds_rejected(frame):
                     raise PersonalBrokerError("FLOW_BROKER_FUNDS_REJECTED")
                 raise PersonalBrokerError("BROKER_ORDER_REJECTED")

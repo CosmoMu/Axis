@@ -3,13 +3,20 @@ from __future__ import annotations
 import discord
 
 from app.bot.ephemeral import ERROR_DELETE_AFTER, send_temporary_ephemeral
+from app.bot.flow_delivery import TRACKER, private_room
 from app.bot.personal_execution_cards import (
     SIZE_OPTIONS,
+    awaiting_live_start,
+    control_error,
     event_name,
     help_embed,
     orders_embed,
     positions_embed,
 )
+from app.domain.personal_execution import PersonalExecutionMode
+from app.integrations.moomoo_personal_execution import PersonalBrokerError
+from app.services.flow_execution import start_live_flow
+from app.services.personal_execution import PersonalExecutionError
 from app.services.trading_calendar import ET
 
 
@@ -17,6 +24,20 @@ class PersonalExecutionControlView(discord.ui.View):
     def __init__(self, controller) -> None:
         super().__init__(timeout=None)
         self.controller = controller
+        self.start_button = None
+        if (
+            getattr(controller.service, "flow_only", False) is True
+            and controller.service.execution_mode is PersonalExecutionMode.LIVE
+        ):
+            self.start_button = discord.ui.Button(
+                label="启动实盘",
+                custom_id="axis:personal-execution:start-live:v1",
+                style=discord.ButtonStyle.danger,
+                row=0,
+                disabled=True,
+            )
+            self.start_button.callback = self.start_live
+            self.add_item(self.start_button)
         definitions = (
             ("自动跟随", "auto-follow", discord.ButtonStyle.primary, self.auto_follow, 0),
             ("跟随范围", "scope", discord.ButtonStyle.secondary, self.follow_scope, 0),
@@ -63,6 +84,48 @@ class PersonalExecutionControlView(discord.ui.View):
             menu.callback = self.choose_size
             self.add_item(menu)
 
+    def sync_start_button(self, status) -> None:
+        if self.start_button is not None:
+            self.start_button.disabled = not (
+                status.connected and not status.daily_block and awaiting_live_start(status)
+            )
+            for item in self.children:
+                if item.callback in (
+                    self.auto_follow,
+                    self.auto_risk,
+                    self.pause_entries,
+                    self.pause_management,
+                ):
+                    item.disabled = status.flow_live_started_at is None
+
+    async def start_live(self, interaction: discord.Interaction) -> None:
+        if not await self._begin(interaction):
+            return
+        controller = self.controller
+
+        def check():
+            control = controller._channel()
+            controller._channel(account_records=True)
+            private_room(control.guild, controller.discord_ids, TRACKER)
+
+        try:
+            changed = await start_live_flow(
+                controller.service,
+                actor_user_id=interaction.user.id,
+                panel_id=interaction.message.id,
+                private_access=check,
+            )
+        except (PersonalExecutionError, PersonalBrokerError) as exc:
+            await self._reply(interaction, content="未更改设置。" + control_error(exc.code))
+            return
+        await controller.refresh_panel()
+        await self._reply(
+            interaction,
+            content="实盘自动交易已启用。仅跟随后续合格信号。"
+            if changed
+            else "实盘已经启动，保留原设置。",
+        )
+
     async def choose_size(self, interaction: discord.Interaction) -> None:
         if not await self._begin(interaction):
             return
@@ -93,7 +156,11 @@ class PersonalExecutionControlView(discord.ui.View):
     async def _toggle(self, interaction: discord.Interaction, name: str) -> None:
         if not await self._begin(interaction):
             return
-        await self.controller.service.update_toggle(name, actor_user_id=interaction.user.id)
+        try:
+            await self.controller.service.update_toggle(name, actor_user_id=interaction.user.id)
+        except PersonalExecutionError as exc:
+            await self._reply(interaction, content=control_error(exc.code))
+            return
         await self.controller.refresh_panel()
         await self._reply(interaction, content="设置已更新。")
 

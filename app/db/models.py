@@ -1877,6 +1877,7 @@ class PersonalExecutionSetting(TimestampMixin, Base):
     flow_size_mode: Mapped[str] = mapped_column(
         String(12), server_default="USD_200", nullable=False
     )
+    flow_live_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     trailing_stop_pct: Mapped[Decimal] = mapped_column(
         Numeric(8, 4), default=Decimal("0.30"), nullable=False
     )

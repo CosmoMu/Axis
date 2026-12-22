@@ -265,7 +265,9 @@ class PersonalExecutionCog(commands.Cog):
         """Publish first, commit the active ID, then retire only our old control panels."""
         async with self._panel_lock:
             self._channel()
-            embed = personal_control_embed(await self.service.status())
+            status = await self.service.status()
+            embed = personal_control_embed(status)
+            self._view.sync_start_button(status)
             async with self.service.database.session() as session:
                 config = await session.get(GuildConfig, self.guild_id, with_for_update=True)
                 if config is None:

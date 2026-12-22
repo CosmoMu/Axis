@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 import discord
 
 from app.integrations.flow_quotes import MAX_SNAPSHOT_AGE
-from app.services.flow_etf import MINUTE, marker
+from app.services.flow_etf import MINUTE, WARNING_TIMING, marker
 from app.services.flow_universe import ACTIVE_ETFS
 from app.services.trading_calendar import ET
 
@@ -26,6 +26,14 @@ _LIVE_STATES = {
     "blocked": ("未通过风控", 0x8994A2),
     "official": ("已确认", 0x79CABF),
 }
+_EARLY_SKIPS = {
+    "expired": "已错过有效入场时段。",
+    "blocked": "未通过策略风控检查。",
+    "failed": "未通过突破条件复核。",
+    "unpriced": "触发时未筛到合格的期权报价。",
+    "timeout": "触发时查询期权报价超时。",
+    "screen_error": "触发时未能完成期权筛选。",
+}
 
 
 def _et(value: str) -> datetime:
@@ -40,6 +48,7 @@ def etf_card(item: dict) -> discord.Embed:
     level = f"${item['level']:,.2f}"
     status = item["status"]
     live = item.get("live", False)
+    early = live and item.get("entry_timing") == WARNING_TIMING
     option = item.get("option")
     if status == "confirmed" and not (
         option
@@ -51,13 +60,23 @@ def etf_card(item: dict) -> discord.Embed:
     trigger = _et(item["ts"])
     due = _et(item["due"])
     lines = [f"**{direction} {level}** · 触发 ${item['price']:,.2f} · 量比 {item['rvol']:.2f} 倍"]
-    if status == "pending":
+    if early:
+        if status == "official":
+            label = "跟踪中"
+            lines.append("入场信号已发送，后续提醒请看 **⚡・交易信号**。")
+        else:
+            label = "已跳过"
+            lines.append(_EARLY_SKIPS.get(item.get("skip_reason", status), "未能核实入场条件。"))
+    elif status == "pending":
         condition = "高于" if up else "低于"
         lines.append(
             f"**{due:%H:%M} ET** 看 3 分钟收盘，{condition} {level} 且 5 分钟方向不变才确认。"
         )
     elif status == "expired":
-        lines.append("行情已过时，跳过本次确认。")
+        if item.get("skip_reason") == "timing_changed":
+            lines.append("入场时点已调整，本条旧预警不补发入场。")
+        else:
+            lines.append("行情已过时，跳过本次确认。")
     else:
         if item.get("close") is not None:
             lines.append(f"{due:%H:%M} ET · 3 分钟收盘 **${item['close']:,.2f}**")
@@ -116,7 +135,7 @@ def etf_card(item: dict) -> discord.Embed:
 
 
 async def publish_etf(state: dict, send, clock) -> None:
-    """Edit live warnings in place. Only legacy observations can post a second card."""
+    """Immediate entries get a status only. Deferred entries edit their original warning."""
     receipts = state.get("receipts", {})
     for item in state.get("etf_watch", {}).get("events", []):
         # Edits must return to the original room even after the daily ranking changes.
@@ -126,6 +145,21 @@ async def publish_etf(state: dict, send, clock) -> None:
         due = datetime.fromisoformat(item["due"])
         status = item["status"]
         if status == "sending" or (item.get("live") and status not in _LIVE_STATES):
+            continue
+        if item.get("live") and item.get("entry_timing") == WARNING_TIMING:
+            if status == "pending" or receipts.get(key + "_slot") == status:
+                continue
+            if status == "official":
+                # A reference to the entry may be posted only after the tracker acknowledged it.
+                entries = state.get("trend", {}).get("receipts", {})
+                entry = entries.get(f"entry{item.get('entry_index')}")
+                if type(entry) is not int or entry <= 0:
+                    continue
+            if key not in receipts and (
+                state.get("finished") or not stamp <= clock() < stamp + MINUTE
+            ):
+                continue
+            await send(room, key, etf_card(item), slot=status, silent=True)
             continue
         if status == "pending" and (
             state.get("finished") or clock() >= due + timedelta(seconds=26)

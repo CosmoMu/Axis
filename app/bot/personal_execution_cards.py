@@ -79,6 +79,8 @@ _CONTROLS = {
 }
 _EVENTS = {
     "FLOW_DRY_RUN": "只读校验通过",
+    "FLOW_LIVE_STARTED": "实盘自动交易已启用",
+    "FLOW_DAILY_STOPPED": "连续两笔亏损 · 今天停止开仓与加仓",
     "FLOW_CHECK_REQUIRED": "交易检查提醒",
     "CONTROL_TOGGLE_CHANGED": "交易设置已更新",
     "FLOW_SIZE_CHANGED": "个人仓位已更新",
@@ -95,6 +97,16 @@ _EVENTS = {
     "ENTRY_PENDING_BROKER_ACK": "开仓等待券商回执",
 }
 _REASONS = {
+    "FLOW_DAILY_LOSS_LIMIT": "已连续两笔净亏，今天不再开仓或加仓。保留原有离场风控。",
+    "FLOW_DAILY_LOSS_UNVERIFIED": "成交明细尚未核对完整。暂停开仓和加仓，请核对券商记录。",
+    "FLOW_BROKER_LOCKED": "交易已锁定。请在本机 OpenD 解锁并核对持仓，系统不会补单。",
+    "FLOW_ACK_MISSING": "未收到唯一的委托回执。请在券商核对，不会自动重发。",
+    "FLOW_ACK_AMBIGUOUS": "回执存在冲突，无法确认委托归属。请立即到券商核对。",
+    "FLOW_BEFORE_START": "信号早于实盘启动时间，已跳过。",
+    "FLOW_START_REQUIRED": "请先核对金额，在最新面板点击「启动实盘」。",
+    "FLOW_PREFLIGHT_FAILED": "提交前检查未完成，未发送委托。请核对持仓。",
+    "FLOW_STALE_PANEL": "面板已更新，请使用频道底部的最新面板。",
+    "FLOW_CONTROLS_CHANGED": "控制项已变更，保留当前设置。请逐项核对开关。",
     "FLOW_ACCOUNT_NOT_FLAT": "账户已有持仓，跳过新开仓。",
     "FLOW_CONTRACT_OCCUPIED": "该合约已有持仓，避免与手动交易混合，已跳过。",
     "FLOW_STRATEGY_POSITION_OPEN": "已有未平或待核对的策略仓，跳过新开仓。",
@@ -170,15 +182,53 @@ def event_name(event_type: str) -> str:
     return _EVENTS.get(event_type, "交易状态更新")
 
 
+def awaiting_live_start(status: PersonalExecutionStatus) -> bool:
+    return (
+        status.flow_only
+        and status.execution_mode == "LIVE"
+        and status.broker_environment == "REAL"
+        and status.flow_live_started_at is None
+        and not status.auto_follow_enabled
+        and not status.auto_risk_management_enabled
+        and status.pause_new_entries
+        and status.pause_auto_management
+        and not status.manual_position_sync_enabled
+    )
+
+
+def control_error(reason: str) -> str:
+    return _REASONS.get(reason, "请检查账户连接与交易权限，并刷新对账。")
+
+
 def personal_control_embed(status: PersonalExecutionStatus) -> discord.Embed:
     dry = status.execution_mode == "DRY_RUN"
     only = status.flow_only
     env = "真实账户" if status.broker_environment == "REAL" else "模拟账户"
+    if dry:
+        state = "只读验收 · 不会下单"
+    elif status.daily_block:
+        state = (
+            "实盘 · 今日停止开仓和加仓"
+            if status.daily_block == "FLOW_DAILY_LOSS_LIMIT"
+            else "实盘 · 等待核对成交"
+        )
+    elif awaiting_live_start(status):
+        state = "实盘模式 · 待本人启动"
+    elif only and status.flow_live_started_at is None:
+        state = "实盘未启动 · 请检查控制项"
+    elif not status.connected:
+        state = "实盘模式 · 等待对账，请核对券商持仓"
+    elif status.pause_auto_management or not status.auto_risk_management_enabled:
+        state = "实盘模式 · 自动交易与风控暂停"
+    elif status.pause_new_entries or not status.auto_follow_enabled:
+        state = "实盘模式 · 暂停开仓和加仓，风控开启"
+    else:
+        state = "实盘自动交易已启用 · 仅限价委托"
     embed = discord.Embed(
         title=PANEL_TITLE,
-        description=("**只读验收 · 不会下单**" if dry else "**实盘模式 · 仅限价委托**")
+        description=f"**{state}**"
         + (
-            "\n仅限本人 · 5/3/1 前台策略 · 手动仓不接管"
+            "\n仅限本人 · 1 分钟放量预警入场 · 手动仓不接管"
             if only
             else "\n仅限本人 · " + _scope(status.follow_scope)
         ),
@@ -192,7 +242,10 @@ def personal_control_embed(status: PersonalExecutionStatus) -> discord.Embed:
         name="自动风控", value="开启" if status.auto_risk_management_enabled else "关闭"
     )
     embed.add_field(name="策略待处理委托", value=str(status.active_orders))
-    embed.add_field(name="暂停开仓 · 含加仓", value="是" if status.pause_new_entries else "否")
+    embed.add_field(
+        name="暂停开仓 · 含加仓",
+        value="是" if status.pause_new_entries or status.daily_block else "否",
+    )
     embed.add_field(
         name="暂停管理 · 含止盈止损", value="是" if status.pause_auto_management else "否"
     )
@@ -201,7 +254,24 @@ def personal_control_embed(status: PersonalExecutionStatus) -> discord.Embed:
         value=_when(status.last_reconciled_at) if status.last_reconciled_at else "等待首次对账",
     )
     if only:
-        if status.pause_auto_management:
+        if not dry:
+            embed.add_field(
+                name=f"今日连亏 · {status.daily_losses} / 2",
+                value=control_error(status.daily_block)
+                if status.daily_block
+                else "按美东平仓日统计，扣估算费用。连亏两笔当天停止开仓和加仓。",
+                inline=False,
+            )
+        if not dry and status.flow_live_started_at:
+            embed.add_field(name="本人启动时间", value=_when(status.flow_live_started_at))
+        if awaiting_live_start(status) and not status.daily_block:
+            embed.add_field(
+                name="下一步 · 启动实盘",
+                value="请先核对下方仓位。点击后同时开启跟随和风控，解除两项暂停。"
+                "后续合格信号将使用真实资金自动下单，不补旧单。",
+                inline=False,
+            )
+        elif status.pause_auto_management:
             embed.add_field(
                 name="全部自动操作已暂停",
                 value="不再开仓、加仓、止盈或止损。请自行核对持仓及未完成委托。",
@@ -239,7 +309,8 @@ def help_embed() -> discord.Embed:
     card = discord.Embed(
         title="📖 AXIS · 交易控制使用说明",
         color=AXIS_GREEN,
-        description="**先看顶部状态。** 显示「只读验收」时，即使开启跟随也不会下单。",
+        description="**先看顶部状态。** 显示「只读验收」时，即使开启跟随也不会下单。"
+        "显示「待本人启动」时，请核对仓位再点「启动实盘」。此后新信号可自动使用真实资金。",
     )
     for name, text in [
         (
@@ -248,7 +319,8 @@ def help_embed() -> discord.Embed:
         ),
         (
             "② 区分委托和成交",
-            "「委托」显示策略记录。已提交仍可能未成交。实际成交看「真实账户记录」。",
+            "符合条件时先提交限价委托，再发策略参考卡。已提交仍可能未成交。"
+            "仅「真实账户记录」显示逐笔成交汇总的均价。",
         ),
         (
             "③ 两个自动开关",
@@ -271,6 +343,11 @@ def help_embed() -> discord.Embed:
             "⑦ 手动仓与资金不足",
             "其他手动仓不妨碍开仓。已有相同合约或未平策略仓则跳过。"
             "资金不足时整笔跳过，详情见「真实账户记录」。",
+        ),
+        (
+            "⑧ 连续两笔亏损",
+            "只统计本策略实际平仓，按整笔扣估算费用后计算。连亏两笔当天不再买入，"
+            "仍可止盈止损。手动仓、只读计划和未成交委托不计入，重启不能解除当日限制。",
         ),
     ]:
         card.add_field(name=name, value=text, inline=False)
@@ -307,9 +384,7 @@ def orders_embed(rows: tuple[OrderView, ...]) -> discord.Embed:
         embed.description = "暂无策略委托或通过校验的计划。"
     for item in rows[:12]:
         actual = (
-            f"成交 {item.filled} 张 · 均价 {_money(item.average)}"
-            if item.filled and item.average
-            else "暂无已确认成交"
+            f"成交 {item.filled} 张 · 均价见「真实账户记录」" if item.filled else "暂无已确认成交"
         )
         embed.add_field(
             name=f"{_action(item.side)} · {_contract(item.contract_code)}",
@@ -355,7 +430,17 @@ def event_embed(event_type: str, payload: dict[str, object]) -> discord.Embed:
             color=AXIS_GREEN if not reason else 0xE9B870,
         )
     embed = discord.Embed(title=f"AXIS · {event_name(event_type)}", color=AXIS_GREEN)
-    if event_type == "CONTROL_TOGGLE_CHANGED":
+    if event_type == "FLOW_DAILY_STOPPED":
+        embed.description = (
+            f"{payload.get('day')} 美东 · 仅统计策略实盘平仓，已扣估算费用。"
+            "\n今天不再开仓或加仓，离场风控不受此限制。下个交易日重新计数。"
+        )
+    elif event_type == "FLOW_LIVE_STARTED":
+        label, _ = SIZE_OPTIONS.get(str(payload.get("size")), ("请核对面板", ""))
+        embed.description = (
+            f"仓位 · {label}\n自动跟随和风控已开启。仅处理启动后的新信号，手动仓由你管理。"
+        )
+    elif event_type == "CONTROL_TOGGLE_CHANGED":
         label = _CONTROLS.get(str(payload.get("control")), "交易设置")
         embed.description = f"{label} · {'开启' if payload.get('enabled') else '关闭'}"
     elif event_type == "FLOW_SIZE_CHANGED":

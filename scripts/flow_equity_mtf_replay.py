@@ -35,7 +35,7 @@ START = date(2026, 11, 6)
 STOCKS = tuple(s for s in coverage_symbols(END) if s not in ACTIVE_ETFS and valid_root(s))
 
 
-def archive():
+def archive(*, include_etfs=False):
     paths = files()
     for path in (DATA / "single/prints").glob("US.*-????-??-??.json"):
         if path.name in paths:
@@ -47,7 +47,11 @@ def archive():
     for name, path in sorted(paths.items()):
         day = date.fromisoformat(path.stem[-10:])
         meta = _parse_contract(path.stem[:-11], day)
-        if not meta or meta[0] not in STOCKS or not START <= day <= END:
+        if not meta or not START <= day <= END:
+            continue
+        if meta[0] not in STOCKS and (
+            not include_etfs or meta[0] not in ACTIVE_ETFS or meta[1].weekday() != 4
+        ):
             continue
         if meta[1].weekday() != 4:
             raise ValueError("Expected next-Friday option archive")
@@ -84,7 +88,7 @@ def _rank(signal, strike, price):
     )
 
 
-def select(item: dict, signal: Signal, tape: dict) -> OptionQuote | None:
+def select(item: dict, signal: Signal, tape: dict, *, prior_minute=False) -> OptionQuote | None:
     day = signal.ts.date()
     options = []
     status = "no_contract_day"
@@ -94,7 +98,7 @@ def select(item: dict, signal: Signal, tape: dict) -> OptionQuote | None:
             continue
         if status == "no_contract_day":
             status = "no_selection_print"
-        price = first_print(prices, signal.ts)
+        price = first_print(prices, signal.ts - MINUTE if prior_minute else signal.ts)
         if price is None:
             continue
         status = "outside_budget"
@@ -149,9 +153,20 @@ def follow(item, signal, rows, index, quote, prices, close):
     raise ValueError("Session ended before mandatory close")
 
 
-def replay(symbol: str, rows: list[Bar], tape: dict, *, delay: bool = True) -> list[dict]:
+def replay(
+    symbol: str,
+    rows: list[Bar],
+    tape: dict,
+    *,
+    delay: bool = True,
+    include_etfs: bool = False,
+    decision=None,
+    prior_minute=False,
+) -> list[dict]:
     """Process one validated, contiguous RTH session from the hashed stock archive."""
-    if symbol in ACTIVE_ETFS or not valid_root(symbol):
+    if delay and prior_minute:
+        raise ValueError("Use either a prior-minute contract lock or a delayed entry, not both")
+    if (symbol in ACTIVE_ETFS and not include_etfs) or not valid_root(symbol):
         return []
     day = rows[0].ts.date()
     close = _close(day)
@@ -170,18 +185,23 @@ def replay(symbol: str, rows: list[Bar], tape: dict, *, delay: bool = True) -> l
         available = bar.ts + 15 * MINUTE
         due = datetime.fromisoformat(item["due"])
         index = i + (due - bar.ts) // MINUTE
-        signal = flow_etf.confirmation(item, rows[: index + 1])
+        if decision is None:
+            signal = flow_etf.confirmation(item, rows[: index + 1])
+        else:
+            index, signal = decision(item, rows, i, index)
+            if signal is not None:
+                item["decision_at"] = signal.ts.isoformat()
         if signal is None:
             item.update(status="failed_confirmation")
             continue
-        quote = select(item, signal, tape)
+        quote = select(item, signal, tape, prior_minute=prior_minute)
         if not quote:
             continue
         prices = tape[f"{quote.code}-{day}.json"]
-        if delay:
-            index += 1
+        if delay or prior_minute:
+            index += int(delay)
             at = rows[index].ts
-            if exit_check(signal, rows[index]):
+            if delay and exit_check(signal, rows[index]):
                 item.update(status="invalid_before_entry")
                 continue
             price = first_print(prices, at)
