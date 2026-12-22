@@ -10,6 +10,7 @@ import discord
 from discord.ext import commands, tasks
 
 from app.bot.cogs.system_alerts import report_system_failure, report_system_recovery
+from app.bot.flow_delivery import private_channel
 from app.bot.moomoo_activity_cards import activity_event_embed, daily_summary_embeds
 from app.bot.position_watch import PositionWatch
 from app.services.daily_summary import scheduled_session_date
@@ -25,8 +26,9 @@ class MoomooActivityCog(commands.Cog):
         bot: commands.Bot,
         *,
         service: MoomooActivityService,
+        discord_ids: dict,
         guild_id: int,
-        channel_id: int,
+        owner_id: int | None,
         reconcile_seconds: int,
         summary_hhmm: str,
         watch: PositionWatch | None = None,
@@ -34,7 +36,8 @@ class MoomooActivityCog(commands.Cog):
         self.bot = bot
         self.service = service
         self.guild_id = guild_id
-        self.channel_id = channel_id
+        self.discord_ids = discord_ids
+        self.owner_id = owner_id
         self.summary_hhmm = summary_hhmm
         self.watch = watch
         self.reconcile_seconds = reconcile_seconds
@@ -113,10 +116,9 @@ class MoomooActivityCog(commands.Cog):
             claim = await self.service.prepare_daily_summary(session_date)
             if claim is None:
                 return
-            channel = await self._channel()
             message_ids = []
             for embed in daily_summary_embeds(claim.snapshot):
-                message = await channel.send(
+                message = await self._channel().send(
                     embed=embed,
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
@@ -139,19 +141,21 @@ class MoomooActivityCog(commands.Cog):
     async def before_summary_loop(self) -> None:
         await self.bot.wait_until_ready()
 
-    async def _channel(self):
-        return self.bot.get_channel(self.channel_id) or await self.bot.fetch_channel(
-            self.channel_id
+    def _channel(self) -> discord.TextChannel:
+        guild = self.bot.get_guild(self.guild_id)
+        if guild is None or not self.owner_id or guild.owner_id != self.owner_id:
+            raise PermissionError("Account mirror owner unavailable")
+        return private_channel(
+            guild, self.discord_ids, "one_k_challenge", "💰・真实账户记录", require_files=False
         )
 
     async def _dispatch_pending(self) -> None:
-        channel = await self._channel()
         for event in await self.service.pending_events():
             embed = activity_event_embed(event)
-            message = await self._find_existing_event(channel, embed)
+            message = await self._find_existing_event(self._channel(), embed)
             if message is None:
                 message = await asyncio.wait_for(
-                    channel.send(
+                    self._channel().send(
                         embed=embed,
                         allowed_mentions=discord.AllowedMentions.none(),
                     ),

@@ -202,9 +202,12 @@ def test_blueprint_encodes_member_upload_and_manager_moderation() -> None:
     assert manager_lounge["member"]["view_channel"] is False
     assert one_k_challenge["everyone"]["view_channel"] is False
     assert one_k_challenge["member"]["view_channel"] is False
-    assert one_k_challenge["manager"]["view_channel"] is True
-    assert one_k_challenge["manager"]["send_messages"] is True
-    assert "bot" not in one_k_challenge
+    for key in ("manager", "newcomer", "member", "everyone"):
+        for perm in ("view_channel", "send_messages", "read_message_history"):
+            assert one_k_challenge[key][perm] is False
+    for key in ("owner", "bot"):
+        for perm in ("view_channel", "send_messages", "read_message_history"):
+            assert one_k_challenge[key][perm] is True
     assert card_testing["everyone"]["view_channel"] is False
     assert card_testing["member"]["view_channel"] is False
     assert card_testing["manager"]["view_channel"] is False

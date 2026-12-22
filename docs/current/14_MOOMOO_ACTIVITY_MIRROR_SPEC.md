@@ -3,15 +3,16 @@
 ## Purpose
 
 `💰・真实账户记录` is a private, read-only record under `🟢・会员专区`. It mirrors the Owner's real-account
-orders, fills, current positions, and a post-close daily summary into Discord so the Owner and AXIS
-  Managers can follow the challenge without operating the broker from Discord.
+orders, fills, current positions, and a post-close daily summary into Discord for the Owner.
 
 ## Access
 
-- Visible only to Owner, `Manager`, and `AXIS BOT`.
-- `@everyone`, `Newcomer`, and `Member` are explicitly denied access.
-- Owner and Manager may write; the Bot publishes compact AXIS-style Discord embeds with paginated
-  summaries.
+- Only the guild Owner and `AXIS BOT` may access the channel.
+- Deny `@everyone`, `Newcomer`, `Member`, and `Manager` access, including history.
+- Before sending fills, position alerts or daily summaries, check the effective role permissions and
+  individual overwrites. Block delivery if another role or user can view the channel.
+- Discord Administrator bypasses local denies. A role with Administrator can read existing history
+  even while AXIS blocks new messages. Verify effective permissions after every role change.
 
 ## Broker boundary
 

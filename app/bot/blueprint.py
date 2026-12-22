@@ -325,7 +325,7 @@ def desired_channel_permissions(channel: ChannelSpec) -> dict[str, dict[str, boo
         ),
         "bot": (True, channel.permissions.get("bot_send", True)),
     }
-    if channel.key.startswith("flow_"):
+    if channel.key.startswith("flow_") or channel.key == "one_k_challenge":
         defaults.pop("bot")
         result["bot"] = {
             "view_channel": True,

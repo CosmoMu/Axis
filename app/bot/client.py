@@ -393,8 +393,9 @@ class AxisBot(commands.Bot):
             MoomooActivityCog(
                 self,
                 service=moomoo_activity_service,
+                discord_ids=discord_ids,
                 guild_id=settings.discord_guild_id,
-                channel_id=_required_snowflake(channels, "one_k_challenge"),
+                owner_id=settings.discord_owner_user_id,
                 reconcile_seconds=settings.moomoo_activity_reconcile_seconds,
                 summary_hhmm=settings.moomoo_activity_summary_time_et,
                 watch=PositionWatch(

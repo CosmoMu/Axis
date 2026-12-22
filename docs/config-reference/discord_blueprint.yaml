@@ -160,11 +160,16 @@ categories:
         member_send: false
         newcomer_view: false
         newcomer_send: false
-        manager_view: true
-        manager_send: true
-        manager_attach: true
-        manager_interact: true
-        bot_inherit: true
+        manager_view: false
+        manager_send: false
+        manager_attach: false
+        manager_interact: false
+        owner_view: true
+        owner_send: true
+        owner_attach: true
+        owner_interact: true
+        owner_manage_messages: true
+        bot_send: true
       - key: manual_alerts
         name: "📣・人工喊单"
         type: text

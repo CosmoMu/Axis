@@ -391,7 +391,7 @@ async def _create_or_reuse_channels(
                 # create request that includes the complete overwrite matrix even
                 # when the same overwrites are accepted individually afterwards.
                 options = {}
-                if spec.key.startswith("flow_"):
+                if spec.key.startswith("flow_") or spec.key == "one_k_challenge":
                     # Members can see the category. Set private overrides atomically.
                     options["overwrites"] = {
                         subjects[key]: discord.PermissionOverwrite(**permissions)

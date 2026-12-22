@@ -104,8 +104,8 @@ LIVE_MODE_CHECKLIST.md 为准。
 
 ## Moomoo Real Account Activity Mirror
 
-- `🟢・会员专区` 下的私密 `💰・真实账户记录`：仅 Owner、Manager、AXIS BOT 可见，普通 Member/Newcomer/@everyone
-  明确 deny。
+- `🟢・会员专区` 下的 `💰・真实账户记录` 仅允许 Owner 和 AXIS BOT 访问。拒绝 Manager、Member、Newcomer 和
+  @everyone 查看。发现其他角色或个人可以查看时，阻止新账户卡片发送。
 - 只读扫描唯一 FUTUCA REAL MARGIN（Owner 标识 8070）账户；CASH、TFSA、SIMULATE 被排除；
   支持股票和期权，不要求操作来自 AXIS，可镜像 KLY、手动或
   其他 broker-side 操作。

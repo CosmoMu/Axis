@@ -30,6 +30,11 @@ later only through `.env`; never commit it.
 
 ## Validation
 
+Only the guild Owner and AXIS BOT may view `one_k_challenge`. Verify the live role permissions
+and individual overwrites with `scripts/verify_discord_runtime.py`. An Administrator role bypasses
+channel denies and prevents private delivery. Remove the bypass before resuming. Never synchronize
+the channel with its member-visible category.
+
 1. Confirm OpenD is running on `MOOMOO_OPEND_HOST:MOOMOO_OPEND_PORT`.
 2. Run Discord Bootstrap dry-run and verify only `one_k_challenge` is missing.
 3. Apply the forward Alembic migration.

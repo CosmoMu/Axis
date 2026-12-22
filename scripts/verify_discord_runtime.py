@@ -17,7 +17,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 os.environ.setdefault("SSL_CERT_FILE", certifi.where())
 
-from app.bot.flow_delivery import ROOMS, private_room  # noqa: E402
+from app.bot.flow_delivery import ROOMS, private_channel, private_room  # noqa: E402
 from app.config import Settings  # noqa: E402
 from app.db.bootstrap import load_discord_ids  # noqa: E402
 from app.db.models import GuildConfig  # noqa: E402
@@ -252,7 +252,11 @@ async def verify() -> list[str]:
                     "flow_research_commands",
                     failures,
                 )
+        private_channel(
+            guild, discord_ids, "one_k_challenge", "💰・真实账户记录", require_files=False
+        )
         for key, owner_only in (
+            ("one_k_challenge", channel("one_k_challenge")),
             ("system_alerts", system_alerts),
             ("card_testing", card_testing),
             ("moomoo_trading", moomoo_trading),

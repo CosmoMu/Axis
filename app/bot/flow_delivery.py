@@ -74,23 +74,25 @@ def private_channel(
     manager, bot = (guild.get_role(ids["roles"][k]) for k in ("manager", "bot"))
     if manager is None or bot is None or bot not in guild.me.roles:
         raise PermissionError("Missing FLOW role")
+    # Manager may view the research rooms, never the owner's brokerage records.
+    # permissions_for also catches guild-wide Administrator bypassing local denies.
+    account = key == "one_k_challenge"
+    if account and (not bot.is_bot_managed() or bot.tags.bot_id != guild.me.id):
+        raise PermissionError("Unverified account mirror bot role")
+    allowed_roles = (bot,) if account else (manager, bot)
     if any(
         channel.permissions_for(role).view_channel
         for role in guild.roles
-        if role not in (manager, bot)
+        if role not in allowed_roles
     ):
         raise PermissionError("FLOW exposed to another role " + key)
+    allowed_targets = {guild.owner_id, guild.me.id, *(role.id for role in allowed_roles)}
     for target, permissions in channel.overwrites.items():
-        if permissions.view_channel and target.id not in {
-            manager.id,
-            bot.id,
-            guild.owner_id,
-            guild.me.id,
-        }:
+        if permissions.view_channel and target.id not in allowed_targets:
             raise PermissionError("Unexpected FLOW access " + key)
     p = channel.permissions_for(guild.me)
     if not (
-        channel.permissions_for(manager).view_channel
+        (account or channel.permissions_for(manager).view_channel)
         and p.view_channel
         and p.send_messages
         and p.read_message_history

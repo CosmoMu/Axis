@@ -7,6 +7,7 @@ import discord
 import pytest
 
 from app.bot.cogs import flow
+from app.bot.cogs.moomoo_activity import MoomooActivityCog
 from app.bot.cogs.research import research_authorization_error
 from app.bot.flow_delivery import ROOMS, private_channel, private_room
 from app.db.models import FlowSession, GuildConfig
@@ -33,6 +34,68 @@ def test_research_room_is_private_and_existing_lounge_unchanged():
     assert research_authorization_error(channel_id=4, is_manager=True, **base) is None
     assert research_authorization_error(channel_id=4, **{**base, "user_id": 11}) is None
     assert research_authorization_error(channel_id=4, is_manager=True, **{**base, "guild_id": 2})
+
+
+@pytest.mark.asyncio
+async def test_real_account_records_allow_only_owner_and_verified_bot(monkeypatch):
+    guild = MagicMock(id=1, owner_id=10)
+    guild.me.id = 20
+    manager = MagicMock(id=2)
+    bot_role = MagicMock(id=3)
+    bot_role.tags.bot_id = guild.me.id
+    guild.roles = [manager, bot_role, MagicMock(id=4)]
+    guild.me.roles = [bot_role]
+    guild.get_role.side_effect = {r.id: r for r in guild.roles}.get
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.name = "💰・真实账户记录"
+    channel.category_id = 55
+    guild.get_channel.return_value = channel
+    channel.overwrites = {
+        MagicMock(id=10): discord.PermissionOverwrite(view_channel=True),
+        bot_role: discord.PermissionOverwrite(view_channel=True),
+        manager: discord.PermissionOverwrite(view_channel=False),
+    }
+    flags = {r: discord.Permissions.none() for r in guild.roles}
+    flags[guild.me] = discord.Permissions(
+        view_channel=True, send_messages=True, read_message_history=True, embed_links=True
+    )
+    flags[bot_role] = flags[guild.me]
+    channel.permissions_for.side_effect = flags.get
+    cog = object.__new__(MoomooActivityCog)
+    cog.bot = MagicMock()
+    cog.bot.get_guild.return_value = guild
+    cog.guild_id, cog.owner_id = 1, 10
+    cog.discord_ids = dict(
+        guild_id=1, roles=dict(manager=2, bot=3), categories=dict(members=55),
+        channels=dict(one_k_challenge=8),
+    )
+    assert cog._channel() is channel
+    for actor in (manager, guild.roles[-1]):
+        flags[actor] = discord.Permissions.all()
+        with pytest.raises(PermissionError):
+            cog._channel()
+        flags[actor] = discord.Permissions.none()
+    guild.owner_id = 11
+    with pytest.raises(PermissionError):
+        cog._channel()
+    guild.owner_id = 10
+    bot_role.tags.bot_id = 21
+    with pytest.raises(PermissionError):
+        cog._channel()
+    bot_role.tags.bot_id = guild.me.id
+
+    # An access change while looking for a duplicate receipt must block the send.
+    async def change_access(*args):
+        channel.overwrites[MagicMock(id=9)] = discord.PermissionOverwrite(view_channel=True)
+
+    cog._find_existing_event = change_access
+    cog.service = AsyncMock()
+    cog.service.pending_events.return_value = [object()]
+    monkeypatch.setattr("app.bot.cogs.moomoo_activity.activity_event_embed", lambda e: e)
+    with pytest.raises(PermissionError):
+        await cog._dispatch_pending()
+    channel.send.assert_not_called()
+    cog.service.mark_notified.assert_not_awaited()
 
 
 def test_no_delivery_when_role_or_member_gains_visibility():
