@@ -11,12 +11,16 @@ from app.integrations.flow_quotes import (
     FlowQuotes,
     OptionQuote,
     PollQuotes,
+    budget_codes,
     commission,
     entry_codes,
     entry_rank,
     near_codes,
 )
+from app.services.flow_etf_quotes import pick_etf
+from app.services.flow_plan import premium_targets
 from app.services.flow_strategy import Bar, Signal
+from app.services.flow_universe import session_symbols
 from app.services.flow_weighted import breakout_volume
 from app.services.trading_calendar import ET
 from scripts import flow_entry_replay as replay
@@ -73,6 +77,65 @@ def test_expanded_grid_keeps_existing_strikes_without_itm_or_duplicates():
     assert "US.NVDA261211P117500" not in near_codes("NVDA", "PUT", 121.4, DAY)
     assert "US.NVDA261211C122000" in entry_codes("NVDA", "CALL", 121.4, DAY)
     assert not entry_codes("NVDA", "PUT", 121.4, DAY, expiry=DAY)
+
+
+@pytest.mark.parametrize(
+    ("side", "spot", "expected"),
+    [("CALL", 52.538, "C53000"), ("PUT", 47.1, "P47000")],
+)
+def test_empty_coarse_grid_keeps_nearby_whole_dollar_strike(side, spot, expected):
+    args = ("CRWV", side, spot, DAY)
+    assert budget_codes(*args) == ()
+    assert near_codes(*args) == entry_codes(*args) == (f"US.CRWV261211{expected}",)
+    for offset in (-1, 0, 8):
+        expiry = DAY + timedelta(days=offset)
+        assert not near_codes(*args, expiry=expiry)
+        assert not entry_codes(*args, expiry=expiry)
+
+
+def test_no_integer_fallback_for_invalid_search_or_outside_one_percent():
+    for symbol, side, spot in (
+        ("SPXW", "CALL", 52.538),
+        ("CRWV", "BAD", 52.538),
+        ("CRWV", "CALL", 50.2),
+        ("CRWV", "PUT", 47.49),
+        ("CRWV", "CALL", 0),
+        ("CRWV", "CALL", float("nan")),
+        ("CRWV", "PUT", float("inf")),
+    ):
+        assert not entry_codes(symbol, side, spot, DAY)
+        assert not near_codes(symbol, side, spot, DAY)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response", ["fresh", "missing", "pre_trigger", "low_delta"])
+async def test_hot_stock_uses_confirmed_expiry_and_requires_real_eligible_book(response):
+    now = datetime(2026, 12, 22, 14, 12, 9, tzinfo=ET)
+    close = now.replace(hour=16, minute=0, second=0)
+    expiry = date(2026, 12, 24)
+    signal = Signal("trend", now.replace(second=0), "CALL", 52.538, 52.2, 53.1, 15, "")
+    book = replace(
+        Q,
+        code="US.CRWV261224C53000",
+        symbol="CRWV",
+        expiry=expiry,
+        strike=53,
+        side="CALL",
+        delta=0.28 if response == "low_delta" else 0.45,
+        timestamp=now - timedelta(seconds=10) if response == "pre_trigger" else now,
+        received_at=now,
+    )
+    source = AsyncMock(spec=FlowQuotes)
+    source.expirations.return_value = (expiry, date(2026, 12, 29))
+    source.quotes.return_value = {} if response == "missing" else {book.code: book}
+    args = (PollQuotes(source), premium_targets(Decimal(1000)), "CRWV", signal, now, close)
+    assert await pick_etf(*args) is None
+    source.expirations.assert_not_awaited()
+    with session_symbols(("CRWV",)):
+        result = await pick_etf(*args)
+        assert result == (book if response == "fresh" else None)
+    source.expirations.assert_awaited_once_with("CRWV", now)
+    source.quotes.assert_awaited_once_with([book.code, "US.CRWV261229C53000"], now)
 
 
 @pytest.mark.parametrize(

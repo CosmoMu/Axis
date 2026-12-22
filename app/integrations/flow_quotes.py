@@ -14,7 +14,7 @@ from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal, InvalidOperation
 from time import monotonic
-from typing import Any
+from typing import Any, Literal
 
 from app.integrations.flow_spxw import comparison_codes, match_delta, weekly_listings
 from app.integrations.massive_market_data import MarketDataProviderError, massive_option_ticker
@@ -103,24 +103,7 @@ def near_codes(
     symbol: str, side: str, spot: float, day: date, *, expiry: date | None = None
 ) -> tuple[str, ...]:
     """Near ATM only. A generated search key is never evidence of a listing."""
-    symbol, side = symbol.strip().upper(), side.strip().upper()
-    candidates = budget_codes(symbol, side, spot, day, expiry=expiry)
-    if not candidates:
-        return ()
-    price = Decimal(str(spot))
-    expiry = expiry or day + timedelta(days=(4 - day.weekday()) % 7 or 7)
-    keys = [
-        code
-        for code in candidates
-        if abs(Decimal(_OPTION.fullmatch(code)[4]) / 1000 - price) <= price / 100
-    ]
-    if symbol not in ETF_FUTURES and price < 200:
-        up = side == "CALL"
-        strike = price.to_integral_value(rounding=ROUND_CEILING if up else ROUND_FLOOR)
-        while strike > 0 and abs(price - strike) <= price / 100:
-            keys.append(moomoo_option_code(massive_option_ticker(symbol, expiry, strike, side)))
-            strike += 1 if up else -1
-    return tuple(dict.fromkeys(keys))
+    return _strike_codes(symbol, side, spot, day, expiry, "near")
 
 
 def commission(qty: int) -> Decimal:
@@ -132,9 +115,7 @@ def entry_codes(
     symbol: str, side: str, spot: float, day: date, *, expiry: date | None = None
 ) -> tuple[str, ...]:
     """Keep the original search range and also check nearby whole-dollar strikes."""
-    original = budget_codes(symbol, side, spot, day, expiry=expiry)
-    extra = near_codes(symbol, side, spot, day, expiry=expiry)
-    return tuple(dict.fromkeys(original + extra))
+    return _strike_codes(symbol, side, spot, day, expiry, "entry")
 
 
 def lotto_codes(spot: float, side: str, day: date) -> tuple[str, ...]:
@@ -226,6 +207,17 @@ def budget_codes(
     symbol: str, side: str, spot: float, day: date, *, expiry: date | None = None
 ) -> tuple[str, ...]:
     """Near-to-far search keys only. A key never establishes that a contract is listed."""
+    return _strike_codes(symbol, side, spot, day, expiry, "budget")
+
+
+def _strike_codes(
+    symbol: str,
+    side: str,
+    spot: float,
+    day: date,
+    expiry: date | None,
+    mode: Literal["budget", "near", "entry"],
+) -> tuple[str, ...]:
     symbol, side = symbol.strip().upper(), side.strip().upper()
     if (symbol not in SYMBOLS and not valid_root(symbol)) or side not in {"CALL", "PUT"}:
         return ()
@@ -235,19 +227,25 @@ def budget_codes(
         return ()
     if not price.is_finite() or not 0 < price < 100_000:
         return ()
-    step = Decimal(1) if symbol in ETF_FUTURES else Decimal("2.5")
-    direction = 1 if side == "CALL" else -1
-    rounding = ROUND_CEILING if direction == 1 else ROUND_FLOOR
-    strike = (price / step).to_integral_value(rounding=rounding) * step
-    limit = price * _budget_distance(symbol)
     expiry = expiry or day + timedelta(days=(4 - day.weekday()) % 7 or 7)
     if not 1 <= (expiry - day).days <= 7:
         return ()
+    direction = 1 if side == "CALL" else -1
+    rounding = ROUND_CEILING if direction == 1 else ROUND_FLOOR
+    step = Decimal(1) if symbol in ETF_FUTURES else Decimal("2.5")
+    grids = [(step, price / 100 if mode == "near" else price * _budget_distance(symbol))]
+    # A $2.50 grid may be empty even when a whole-dollar strike is within 1%.
+    if mode != "budget" and symbol not in ETF_FUTURES and price < 200:
+        grids.append((Decimal(1), price / 100))
     codes = []
-    while 0 < strike < 100_000 and abs(strike - price) <= limit and len(codes) < 32:
-        codes.append(moomoo_option_code(massive_option_ticker(symbol, expiry, strike, side)))
-        strike += direction * step
-    return tuple(codes)
+    for interval, limit in grids:
+        strike = (price / interval).to_integral_value(rounding=rounding) * interval
+        for _ in range(32):
+            if not 0 < strike < 100_000 or abs(strike - price) > limit:
+                break
+            codes.append(moomoo_option_code(massive_option_ticker(symbol, expiry, strike, side)))
+            strike += direction * interval
+    return tuple(dict.fromkeys(codes))
 
 
 def selection_note(quote: OptionQuote) -> str:
